@@ -1,19 +1,28 @@
-import redisClient from "../config/redis.js"
+import redisClient, { ConnectRedis } from "../config/redis.js"
+
+const ensureConnection = async () => {
+    if (!redisClient.isOpen) {
+        await ConnectRedis()
+    }
+}
 
 export const setCache = async (key, value, ttlInSeconds = null) => {
     try {
+        await ensureConnection()
         const stringValue = typeof value === "object" ? JSON.stringify(value) : String(value)
         if (ttlInSeconds) {
             return await redisClient.set(key, stringValue, { EX: ttlInSeconds })
         }
         return await redisClient.set(key, stringValue)
-    } catch {
+    } catch (error) {
+        console.error(`Redis setCache failed for key [${key}]:`, error.message)
         return null
     }
 }
 
 export const getCache = async (key) => {
     try {
+        await ensureConnection()
         const data = await redisClient.get(key)
         if (!data) return null
         try {
@@ -21,24 +30,29 @@ export const getCache = async (key) => {
         } catch {
             return data
         }
-    } catch {
+    } catch (error) {
+        console.error(`Redis getCache failed for key [${key}]:`, error.message)
         return null
     }
 }
 
 export const deleteCache = async (key) => {
     try {
+        await ensureConnection()
         return await redisClient.del(key)
-    } catch {
+    } catch (error) {
+        console.error(`Redis deleteCache failed for key [${key}]:`, error.message)
         return null
     }
 }
 
 export const checkCacheExists = async (key) => {
     try {
+        await ensureConnection()
         const exists = await redisClient.exists(key)
         return exists === 1
-    } catch {
+    } catch (error) {
+        console.error(`Redis checkCacheExists failed for key [${key}]:`, error.message)
         return false
     }
 }

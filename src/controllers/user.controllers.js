@@ -53,7 +53,12 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
 
     const otp = crypto.randomInt(100000, 999999).toString()
 
-    await setCache(`otp:${email}`, otp, 300)
+    const cached = await setCache(`otp:${email}`, otp, 600)
+    if (!cached) {
+        throw new ApiError(500, "Unable to save verification session in Redis. Please try again.")
+    }
+
+    console.log(`[AUTH] OTP for ${email}: ${otp} (valid for 10 minutes)`)
 
     dispatchNotificationWithFallback({
         to: email,
@@ -63,7 +68,7 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
                 <h2 style="color: #4CAF50;">Verify Your Email</h2>
                 <p>Your one-time verification code for EventHub registration is:</p>
                 <h1 style="color: #4CAF50; letter-spacing: 6px; font-size: 32px;">${otp}</h1>
-                <p>This code will expire in <strong>5 minutes</strong>. If you did not request this, please ignore this email.</p>
+                <p>This code will expire in <strong>10 minutes</strong>. If you did not request this, please ignore this email.</p>
                 <br/>
                 <p>Best regards,<br/>EventHub Security Team</p>
             </div>

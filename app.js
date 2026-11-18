@@ -4,6 +4,7 @@ import cors from "cors"
 import cookieParser from "cookie-parser"
 import helmet from "helmet"
 import { connect_db } from "./src/models/db.js"
+import { ConnectRedis } from "./src/config/redis.js"
 import userRouter from "./src/routes/user.routes.js"
 import eventRouter from "./src/routes/event.routes.js"
 import teamRouter from "./src/routes/team.routes.js"
@@ -32,12 +33,13 @@ app.use(express.static("public"))
 app.use(async (req, res, next) => {
     try {
         await connect_db()
+        await ConnectRedis()
         next()
     } catch (error) {
-        console.error("Database connection error:", error)
+        console.error("Database or Redis connection error:", error)
         return res.status(500).json({
             success: false,
-            message: "Database connection failed"
+            message: "Database or Redis connection failed"
         })
     }
 })
