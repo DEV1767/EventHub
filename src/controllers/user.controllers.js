@@ -12,6 +12,7 @@ import {
      SendOtpSchema,
      VerifyOtpSchema,
      RegisterUserSchema,
+     CreateStaffUserSchema,
      LoginUserSchema,
      UpdateUserProfileSchema,
      changePasswordSchema,
@@ -113,7 +114,7 @@ export const registerUser = asyncHandler(async (req, res) => {
         throw new ApiError(400, error.details[0].message)
     }
 
-    const { name, email, phonenumber, collegename, password, role, department, otp } = value
+    const { name, email, phonenumber, collegename, password, department, otp } = value
 
     const cachedOtp = await getCache(`otp:${email}`)
     if (!cachedOtp) {
@@ -138,7 +139,7 @@ export const registerUser = asyncHandler(async (req, res) => {
         phonenumber,
         collegename,
         password,
-        role: role || "student",
+        role: "student",
         department: department || "",
         isVerified: true
     })
@@ -548,5 +549,36 @@ export const onboardCoordinator = asyncHandler(async (req, res) => {
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Coordinator onboarded and verified successfully")
+    )
+})
+
+export const createPrivilegedUser = asyncHandler(async (req, res) => {
+    const { error, value } = CreateStaffUserSchema.validate(req.body)
+    if (error) {
+        throw new ApiError(400, error.details[0].message)
+    }
+
+    const { name, email, phonenumber, collegename, password, role, department } = value
+    const existingUser = await User.findOne({
+        $or: [{ email }, { phonenumber }]
+    })
+    if (existingUser) {
+        throw new ApiError(409, "User with this email or phone number already exists.")
+    }
+
+    const created = await User.create({
+        name,
+        email,
+        phonenumber,
+        collegename,
+        password,
+        role,
+        department: department || "",
+        isVerified: true
+    })
+
+    const safeUser = await User.findById(created._id).select("-password -refreshToken")
+    return res.status(201).json(
+        new ApiResponse(201, safeUser, `${role} account created successfully`)
     )
 })
