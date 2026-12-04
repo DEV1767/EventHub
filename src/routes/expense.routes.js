@@ -9,7 +9,7 @@ import {
     getExpenseById,
     getExpenseSettlementBankDetails
 } from "../controllers/expense.controllers.js"
-import { verifyJWT, verifyInternalSignatureOrAdmin } from "../middlewares/auth.middleware.js"
+import { verifyJWT, authorizeRoles, verifyInternalSignatureOrAdmin } from "../middlewares/auth.middleware.js"
 import { upload } from "../middlewares/multer.middlewares.js"
 import { uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
 
@@ -23,16 +23,16 @@ router.route("/events/:eventId/expenses")
     .get(verifyJWT, getEventExpenses)
 
 router.route("/approver-queue")
-    .get(verifyJWT, getApproverQueue)
+    .get(verifyJWT, authorizeRoles("faculty", "principal", "admin"), getApproverQueue)
 
 router.route("/:expenseId")
     .get(verifyJWT, getExpenseById)
 
 router.route("/:expenseId/decision")
-    .patch(verifyJWT, approveOrRejectExpense)
+    .patch(verifyJWT, authorizeRoles("faculty", "principal", "admin"), approveOrRejectExpense)
 
 router.route("/:expenseId/settle")
-    .patch(verifyJWT, settleExpensePayment)
+    .patch(verifyJWT, authorizeRoles("faculty", "principal", "admin"), settleExpensePayment)
 
 router.route("/:expenseId/ocr")
     .patch(verifyInternalSignatureOrAdmin, updateExpenseOcrData)

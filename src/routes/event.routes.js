@@ -17,7 +17,7 @@ import {
     uploadEventDocument,
     syncEventToAi
 } from "../controllers/event.controllers.js"
-import { verifyJWT } from "../middlewares/auth.middleware.js";
+import { verifyJWT, authorizeRoles } from "../middlewares/auth.middleware.js";
 import { upload } from "../middlewares/multer.middlewares.js"
 import { uploadRateLimiter, aiOpsRateLimiter, analyticsRateLimiter } from "../middlewares/rateLimiter.middlewares.js";
 
@@ -30,7 +30,7 @@ const eventUploadFields = upload.fields([
 
 router.route("/")
     .get(getAllEvents)
-    .post(verifyJWT, uploadRateLimiter, eventUploadFields, createEvent)
+    .post(verifyJWT, authorizeRoles("faculty", "admin"), uploadRateLimiter, eventUploadFields, createEvent)
 
 router.route("/:id")
     .get(getEventById)
@@ -38,7 +38,7 @@ router.route("/:id")
     .delete(verifyJWT, deleteEvent)
 
 router.route("/:id/load-event-data")
-    .post(verifyJWT, analyticsRateLimiter, loadEventDataToRedis)
+    .post(verifyJWT, authorizeRoles("faculty", "principal", "admin"), analyticsRateLimiter, loadEventDataToRedis)
 
 router.route("/:id/event-day-data")
     .get(verifyJWT, getEventDayData)

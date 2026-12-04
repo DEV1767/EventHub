@@ -1138,16 +1138,25 @@ export const loadEventDataToRedis = asyncHandler(async (req, res) => {
 
 export const getEventDayData = asyncHandler(async (req, res) => {
     const { id } = req.params
+    const event = await Event.findById(id)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
 
-    const metaKey = `event:${id}:meta`
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        errorMessage: "Access denied: Insufficient permissions to view event day operations"
+    })
+
+    const metaKey = `event:${event._id}:meta`
     const meta = await redisClient.hGetAll(metaKey)
 
     if (!meta || !meta.eventId) {
         throw new ApiError(404, "Event data is not loaded in Redis yet. Please click 'Ready for Event' first.")
     }
 
-    const checkedInCount = await redisClient.sCard(`event:${id}:checked_in`)
-    const pendingCount = await redisClient.sCard(`event:${id}:pending_checkin`)
+    const checkedInCount = await redisClient.sCard(`event:${event._id}:checked_in`)
+    const pendingCount = await redisClient.sCard(`event:${event._id}:pending_checkin`)
 
     return res.status(200).json(
         new ApiResponse(200, {
