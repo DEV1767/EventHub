@@ -152,8 +152,20 @@ export const createEventSchema = joi.object({
             finalParticipationFee: joi.number().min(0).max(1000000).default(0)
         }),
         joi.string()
-    ).optional()
-}).unknown(true)
+    ).optional(),
+
+    facultyNote: joi.string().trim().allow("").optional(),
+    banner: joi.alternatives().try(joi.object(), joi.string()).optional(),
+    bannerUrl: joi.string().trim().allow("").optional(),
+    advertisementBanner: joi.alternatives().try(joi.object(), joi.string()).optional(),
+    advertisementRedirectUrl: joi.string().trim().allow("").optional(),
+    foodSlots: joi.alternatives().try(joi.array(), joi.string()).optional(),
+    customQuestions: joi.alternatives().try(joi.array(), joi.string()).optional(),
+    isAiChatEnabled: joi.alternatives().try(joi.boolean(), joi.string(), joi.number().valid(0, 1)).optional(),
+    isMealDistributionEnabled: joi.alternatives().try(joi.boolean(), joi.string(), joi.number().valid(0, 1)).optional(),
+    prizes: joi.alternatives().try(joi.object(), joi.string()).optional(),
+    collectWinnerBankDetails: joi.alternatives().try(joi.boolean(), joi.string(), joi.number().valid(0, 1)).optional()
+}).unknown(false)
 
 
 export default {

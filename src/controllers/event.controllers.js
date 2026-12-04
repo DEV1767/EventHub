@@ -199,17 +199,31 @@ export const createEvent = asyncHandler(async (req, res) => {
         parsedTerms = termsAndConditions
     }
 
-    let parsedBudget = { totalAllocated: 0, totalSpent: 0, categories: [] }
+    let rawBudget = { totalAllocated: 0, categories: [] }
     if (typeof budget === "number") {
-        parsedBudget.totalAllocated = budget
+        rawBudget.totalAllocated = budget
     } else if (typeof budget === "string") {
         try {
-            parsedBudget = JSON.parse(budget)
+            rawBudget = JSON.parse(budget)
         } catch {
-            parsedBudget = { totalAllocated: Number(budget) || 0, totalSpent: 0, categories: [] }
+            rawBudget = { totalAllocated: Number(budget) || 0, categories: [] }
         }
     } else if (typeof budget === "object" && budget !== null) {
-        parsedBudget = budget
+        rawBudget = budget
+    }
+    const parsedBudget = {
+        totalAllocated: Math.max(0, Number.isFinite(Number(rawBudget?.totalAllocated)) ? Number(rawBudget.totalAllocated) : 0),
+        totalSpent: 0,
+        categories: Array.isArray(rawBudget?.categories)
+            ? rawBudget.categories
+                .filter(c => c && c.name)
+                .map(c => ({
+                    name: String(c.name).trim(),
+                    allocatedAmount: Math.max(0, Number.isFinite(Number(c.allocatedAmount ?? c.allocated)) ? Number(c.allocatedAmount ?? c.allocated) : 0),
+                    spentAmount: 0,
+                    otherCategoryDetails: String(c.otherCategoryDetails || "")
+                }))
+            : []
     }
 
     let parsedSubmissionSettings = {
@@ -640,16 +654,19 @@ export const updateEvent = asyncHandler(async (req, res) => {
             }
         }
         if (typeof parsedBudget === "object" && parsedBudget !== null) {
-            const totalAllocated = Math.max(0, Number(parsedBudget.totalAllocated) || 0)
-            const totalSpent = Math.max(0, Number(parsedBudget.totalSpent ?? event.budget?.totalSpent) || 0)
+            const totalAllocated = Math.max(0, Number.isFinite(Number(parsedBudget.totalAllocated)) ? Number(parsedBudget.totalAllocated) : 0)
+            const totalSpent = event.budget?.totalSpent || 0
+            const existingCatSpent = new Map(
+                (event.budget?.categories || []).map(c => [c.name, c.spentAmount || 0])
+            )
             const categories = Array.isArray(parsedBudget.categories)
                 ? parsedBudget.categories
                     .filter(c => c && c.name)
                     .map(c => ({
-                        name: c.name,
-                        allocatedAmount: Math.max(0, Number(c.allocatedAmount ?? c.allocated) || 0),
-                        spentAmount: Math.max(0, Number(c.spentAmount ?? c.spent) || 0),
-                        otherCategoryDetails: c.otherCategoryDetails || ""
+                        name: String(c.name).trim(),
+                        allocatedAmount: Math.max(0, Number.isFinite(Number(c.allocatedAmount ?? c.allocated)) ? Number(c.allocatedAmount ?? c.allocated) : 0),
+                        spentAmount: existingCatSpent.get(String(c.name).trim()) || 0,
+                        otherCategoryDetails: String(c.otherCategoryDetails || "")
                     }))
                 : []
 
