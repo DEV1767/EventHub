@@ -479,6 +479,51 @@ export const handleGetEventKnowledgeBase = asyncHandler(async (req, res) => {
     )
 })
 
+export const handleGetPublicEventNotices = asyncHandler(async (req, res) => {
+    const { eventId } = req.params
+    const event = await findEventSafely(eventId)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    let notices = []
+    try {
+        if (mongoose.connection?.db) {
+            const idList = [String(eventId), String(event._id)].filter(Boolean)
+            const rawNotices = await mongoose.connection.db
+                .collection("event_notices")
+                .find({ eventId: { $in: idList } })
+                .sort({ createdAt: -1 })
+                .limit(20)
+                .toArray()
+
+            notices = rawNotices.map(n => ({
+                title: n.title || "Live Event Update",
+                text: n.text || "",
+                priority: n.priority || "info",
+                createdAt: n.createdAt
+            }))
+        }
+    } catch (dbErr) {
+        console.warn("Public notices fetch warning:", dbErr.message)
+    }
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                event: {
+                    id: event._id,
+                    title: event.title,
+                    isAiChatEnabled: event.isAiChatEnabled !== false
+                },
+                notices
+            },
+            "Public event notices retrieved successfully"
+        )
+    )
+})
+
 export const handleToggleAiChat = asyncHandler(async (req, res) => {
     const { eventId } = req.body
 
