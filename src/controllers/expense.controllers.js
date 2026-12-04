@@ -1,3 +1,4 @@
+import mongoose from "mongoose"
 import Expense from "../models/expense.models.js"
 import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
@@ -5,6 +6,8 @@ import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { qstashClient } from "../config/qstash.js"
+import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
+import { findEventSafely } from "./ai.controllers.js"
 
 export const submitExpenseClaim = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -14,23 +17,32 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         otherCategoryDetails,
         requestedAmount,
         assignedApproverRole,
-        coordinatorUpiId
+        coordinatorUpiId,
+        coordinatorBankDetails
     } = req.body
 
-    const event = await Event.findById(eventId)
+    const event = await findEventSafely(eventId)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = await Coordinator.exists({
-        eventId,
-        userId: req.user._id,
-        invitationStatus: "accepted"
-    })
+    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
+    const isCoordinator = (event.coordinators && event.coordinators.some(c => c && c.toString() === req.user._id?.toString())) ||
+        await Coordinator.exists({
+            eventId: event._id,
+            userId: req.user._id,
+            invitationStatus: { $in: ["accepted", "pending"] }
+        })
+    const isFaculty = req.user.role === "faculty"
+    const isOrganiser = req.user.role === "Organiser"
 
-    if (!isCreator && !isCoordinator && req.user.role !== "admin") {
+    if (!isCreator && !isCoordinator && !isFaculty && !isOrganiser && req.user.role !== "admin") {
         throw new ApiError(403, "Only appointed event coordinators or faculty can file expense claims")
+    }
+
+    const isEnded = event.status === "Ended" || event.status === "Closed" || event.registrationStatus === "Closed"
+    if (isEnded && !isCreator && !isFaculty && req.user.role !== "admin") {
+        throw new ApiError(403, "This event has concluded. Coordinator filing access has expired; only faculty conveners can manage event accounts.")
     }
 
     if (!title || !requestedAmount || Number(requestedAmount) <= 0) {
@@ -48,6 +60,54 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         throw new ApiError(500, "Failed to upload bill receipt")
     }
 
+    let parsedCoordBank = {
+        accountHolderName: "",
+        accountNumber: "",
+        accountNumberLast4: "",
+        ifscCode: "",
+        bankName: ""
+    }
+    let hasValidCoordBank = false
+    if (coordinatorBankDetails) {
+        let rawBank = coordinatorBankDetails
+        if (typeof rawBank === "string") {
+            try {
+                rawBank = JSON.parse(rawBank)
+            } catch {
+                rawBank = {}
+            }
+        }
+        const holder = (rawBank?.accountHolderName || "").trim()
+        const rawAcct = String(rawBank?.accountNumber || "").replace(/\s+/g, "").trim()
+        const ifsc = String(rawBank?.ifscCode || "").trim().toUpperCase()
+        const bName = (rawBank?.bankName || "").trim()
+
+        if (rawAcct || ifsc || holder) {
+            if (holder.length < 2) {
+                throw new ApiError(400, "Account holder name is required for bank settlement")
+            }
+            if (!/^[0-9]{9,18}$/.test(rawAcct)) {
+                throw new ApiError(400, "Bank account number must be 9-18 digits for settlement")
+            }
+            if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+                throw new ApiError(400, "Valid 11-character IFSC code (e.g., SBIN0001234) is required for settlement")
+            }
+            parsedCoordBank = {
+                accountHolderName: holder,
+                accountNumber: encryptAccountNumber(rawAcct),
+                accountNumberLast4: rawAcct.slice(-4),
+                ifscCode: ifsc,
+                bankName: bName
+            }
+            hasValidCoordBank = true
+        }
+    }
+
+    const trimmedUpi = coordinatorUpiId?.trim() || ""
+    if (!trimmedUpi && !hasValidCoordBank) {
+        throw new ApiError(400, "Provide a valid receiving UPI ID or bank account + IFSC code for settlement")
+    }
+
     const categoryDoc = event.budget?.categories?.find(c => c.name === category)
 
     const expense = await Expense.create({
@@ -61,7 +121,8 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         categoryId: categoryDoc?._id,
         assignedApproverRole: assignedApproverRole || "faculty",
         requestedAmount: Number(requestedAmount),
-        coordinatorUpiId: coordinatorUpiId?.trim() || "",
+        coordinatorUpiId: trimmedUpi,
+        coordinatorBankDetails: parsedCoordBank,
         bill: {
             url: uploadRes.url,
             public_id: uploadRes.public_id,
@@ -131,22 +192,29 @@ export const getEventExpenses = asyncHandler(async (req, res) => {
     const { eventId } = req.params
     const { approvalStatus, category, assignedApproverRole } = req.query
 
-    const event = await Event.findById(eventId)
+    const event = await findEventSafely(eventId)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = await Coordinator.exists({
-        eventId,
-        userId: req.user._id,
-        invitationStatus: "accepted"
-    })
+    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
+    const isCoordinator = (event.coordinators && event.coordinators.some(c => c && c.toString() === req.user._id?.toString())) ||
+        await Coordinator.exists({
+            eventId: event._id,
+            userId: req.user._id,
+            invitationStatus: { $in: ["accepted", "pending"] }
+        })
     const isPrincipal = req.user.role === "principal" && req.user.collegename === event.collegename
+    const isCollegeFaculty = req.user.role === "faculty" && req.user.collegename === event.collegename
     const isAdmin = req.user.role === "admin"
 
-    if (!isCreator && !isCoordinator && !isPrincipal && !isAdmin) {
+    if (!isCreator && !isCoordinator && !isPrincipal && !isAdmin && !isCollegeFaculty) {
         throw new ApiError(403, "Access denied: Insufficient permissions to view event expenses")
+    }
+
+    const isEnded = event.status === "Ended" || event.status === "Closed" || event.registrationStatus === "Closed"
+    if (isEnded && !isCreator && !isPrincipal && !isAdmin && !isCollegeFaculty) {
+        throw new ApiError(403, "This event has concluded. Coordinator access is revoked; only faculty conveners can view historical expense ledgers.")
     }
 
     const filter = { eventId }
@@ -406,5 +474,48 @@ export const getExpenseById = asyncHandler(async (req, res) => {
 
     return res.status(200).json(
         new ApiResponse(200, responseData, "Expense details fetched successfully")
+    )
+})
+
+export const getExpenseSettlementBankDetails = asyncHandler(async (req, res) => {
+    const { expenseId } = req.params
+    if (!mongoose.Types.ObjectId.isValid(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
+
+    const expense = await Expense.findById(expenseId).select("+coordinatorBankDetails.accountNumber")
+    if (!expense) {
+        throw new ApiError(404, "Expense claim not found")
+    }
+
+    const expenseCollege = (expense.collegename || "").trim().toLowerCase()
+    const userCollege = (req.user.collegename || "").trim().toLowerCase()
+    const isAdmin = req.user.role === "admin"
+    const isCoordinatorOwner = expense.coordinatorId?.toString() === req.user._id.toString()
+    const isSameCollegeApprover =
+        ["faculty", "principal"].includes(req.user.role) &&
+        expenseCollege &&
+        userCollege &&
+        expenseCollege === userCollege
+
+    if (!isAdmin && !isCoordinatorOwner && !isSameCollegeApprover) {
+        throw new ApiError(403, "Access denied: Insufficient permissions to view coordinator settlement bank details")
+    }
+
+    const cb = expense.coordinatorBankDetails
+    if (!cb || (!cb.accountNumber && !cb.ifscCode)) {
+        throw new ApiError(404, "No bank account details attached to this expense claim")
+    }
+
+    const accountNumber = cb.accountNumber ? decryptAccountNumber(cb.accountNumber) : ""
+
+    return res.status(200).json(
+        new ApiResponse(200, {
+            accountHolderName: cb.accountHolderName || "",
+            accountNumber,
+            accountNumberLast4: cb.accountNumberLast4 || accountNumber.slice(-4),
+            ifscCode: cb.ifscCode || "",
+            bankName: cb.bankName || ""
+        }, "Coordinator settlement bank details retrieved")
     )
 })

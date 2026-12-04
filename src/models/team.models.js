@@ -178,6 +178,24 @@ const TeamSchema=new mongoose.Schema({
             type: Date
         }
     },
+    submissionDriveUrl: {
+        type: String,
+        trim: true,
+        default: ""
+    },
+    customAnswers: [{
+        questionId: {
+            type: String,
+            trim: true
+        },
+        questionLabel: {
+            type: String,
+            trim: true
+        },
+        answer: {
+            type: mongoose.Schema.Types.Mixed
+        }
+    }],
     submissionStatus: {
         type: String,
         enum: ["not_required", "pending", "shortlisted", "rejected"],
@@ -226,6 +244,34 @@ const TeamSchema=new mongoose.Schema({
         },
         verifiedAt: {
             type: Date
+        }
+    },
+    winnerBankDetails: {
+        accountHolderName: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+        accountNumber: {
+            type: String,
+            select: false,
+            default: ""
+        },
+        accountNumberLast4: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+        ifscCode: {
+            type: String,
+            uppercase: true,
+            trim: true,
+            default: ""
+        },
+        bankName: {
+            type: String,
+            trim: true,
+            default: ""
         }
     }
 },{ timestamps: true })

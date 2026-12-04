@@ -1,6 +1,7 @@
 import mongoose from "mongoose"
 import Team from "../models/team.models.js"
 import Event from "../models/event.models.js"
+import User from "../models/user.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
@@ -8,12 +9,14 @@ import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { dispatchNotificationWithFallback } from "../utils/email.js"
 import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
+import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
+import { findEventSafely } from "./ai.controllers.js"
 
 export const registerTeam = asyncHandler(async (req, res) => {
     const { eventId } = req.params
     const { teamName, members, paymentMethod, transactionId } = req.body
 
-    const event = await Event.findById(eventId)
+    const event = await findEventSafely(eventId)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
@@ -84,22 +87,89 @@ export const registerTeam = asyncHandler(async (req, res) => {
         throw new ApiError(409, "You have already registered for this event or team name is taken")
     }
 
+    let leaderIdCard = {
+        url: req.user.idCard?.url || "",
+        public_id: req.user.idCard?.public_id || ""
+    }
+
     const leaderIdCardPath = req.files?.leaderIdCard?.[0]?.path || req.files?.idCard?.[0]?.path
-    if (!leaderIdCardPath) {
-        throw new ApiError(400, "Team leader's college ID card image is required")
+    if (leaderIdCardPath) {
+        const leaderIdCardUpload = await uploadOnCloudinary(leaderIdCardPath, "eventhub/id_cards")
+        if (leaderIdCardUpload?.url) {
+            leaderIdCard = {
+                url: leaderIdCardUpload.url,
+                public_id: leaderIdCardUpload.public_id
+            }
+            // Automatically save to student profile so they never need to re-upload for future events
+            try {
+                await User.findByIdAndUpdate(req.user._id, { idCard: leaderIdCard })
+            } catch (_) {}
+        }
     }
 
-    const leaderIdCardUpload = await uploadOnCloudinary(leaderIdCardPath, "eventhub/id_cards")
-    if (!leaderIdCardUpload?.url) {
-        throw new ApiError(500, "Failed to upload team leader's ID card image")
-    }
-
-    const leaderIdCard = {
-        url: leaderIdCardUpload.url,
-        public_id: leaderIdCardUpload.public_id
+    if (!leaderIdCard.url) {
+        throw new ApiError(400, "Team leader's college ID card is required. Please upload your ID card in your profile or attach it here.")
     }
 
     let submissionDocument = { url: "", public_id: "", originalName: "", submittedAt: undefined }
+    let submissionDriveUrl = req.body?.submissionDriveUrl || req.body?.driveUrl || ""
+    if (typeof submissionDriveUrl === "string") {
+        submissionDriveUrl = submissionDriveUrl.trim()
+    } else {
+        submissionDriveUrl = ""
+    }
+
+    let customAnswers = []
+    if (req.body.customAnswers) {
+        try {
+            customAnswers = typeof req.body.customAnswers === "string" ? JSON.parse(req.body.customAnswers) : req.body.customAnswers
+        } catch {
+            customAnswers = []
+        }
+    }
+
+    const eventHasPrize = (event.prizes?.totalPool || 0) > 0 ||
+        (event.prizes?.tiers || []).some(t => Number(t.amount) > 0)
+    let winnerBankDetailsPayload = {
+        accountHolderName: "",
+        accountNumber: "",
+        accountNumberLast4: "",
+        ifscCode: "",
+        bankName: ""
+    }
+    if (event.collectWinnerBankDetails && eventHasPrize) {
+        let rawBank = req.body.winnerBankDetails
+        if (typeof rawBank === "string") {
+            try {
+                rawBank = JSON.parse(rawBank)
+            } catch {
+                rawBank = {}
+            }
+        }
+        const holder = (rawBank?.accountHolderName || "").trim()
+        const rawAcct = String(rawBank?.accountNumber || "").replace(/\s+/g, "").trim()
+        const ifsc = String(rawBank?.ifscCode || "").trim().toUpperCase()
+        const bName = (rawBank?.bankName || "").trim()
+
+        if (holder.length < 2) {
+            throw new ApiError(400, "Account holder name is required for prize payout")
+        }
+        if (!/^[0-9]{9,18}$/.test(rawAcct)) {
+            throw new ApiError(400, "A valid bank account number (9-18 digits) is required for prize payout")
+        }
+        if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+            throw new ApiError(400, "A valid 11-character IFSC code (e.g., SBIN0001234) is required for prize payout")
+        }
+
+        winnerBankDetailsPayload = {
+            accountHolderName: holder,
+            accountNumber: encryptAccountNumber(rawAcct),
+            accountNumberLast4: rawAcct.slice(-4),
+            ifscCode: ifsc,
+            bankName: bName
+        }
+    }
+
     let submissionStatus = "not_required"
     let effectiveFee = event.registrationFee || 0
     let paymentStatus = "not_required"
@@ -109,26 +179,35 @@ export const registerTeam = asyncHandler(async (req, res) => {
 
     if (event.submissionSettings?.isRequired) {
         const submissionDocPath = req.files?.submissionDocument?.[0]?.path || req.file?.path
-        if (!submissionDocPath) {
-            throw new ApiError(400, "Project presentation document (PPT or PDF) is required for this event")
+        if (!submissionDocPath && !submissionDriveUrl) {
+            throw new ApiError(400, "Project presentation document (PPT file or Google Drive link) is required for this event")
         }
 
-        const maxBytes = (event.submissionSettings.maxSizeMB || 15) * 1024 * 1024
-        const docSize = req.files?.submissionDocument?.[0]?.size || req.file?.size
-        if (docSize && docSize > maxBytes) {
-            throw new ApiError(400, `Presentation file size exceeds the allowed limit of ${event.submissionSettings.maxSizeMB} MB`)
-        }
+        if (submissionDocPath) {
+            const maxBytes = (event.submissionSettings.maxSizeMB || 15) * 1024 * 1024
+            const docSize = req.files?.submissionDocument?.[0]?.size || req.file?.size
+            if (docSize && docSize > maxBytes) {
+                throw new ApiError(400, `Presentation file size exceeds the allowed limit of ${event.submissionSettings.maxSizeMB} MB`)
+            }
 
-        const docUpload = await uploadOnCloudinary(submissionDocPath, "eventhub/submissions")
-        if (!docUpload?.url) {
-            throw new ApiError(500, "Failed to upload presentation document")
-        }
+            const docUpload = await uploadOnCloudinary(submissionDocPath, "eventhub/submissions")
+            if (!docUpload?.url) {
+                throw new ApiError(500, "Failed to upload presentation document")
+            }
 
-        submissionDocument = {
-            url: docUpload.url,
-            public_id: docUpload.public_id,
-            originalName: req.files?.submissionDocument?.[0]?.originalname || req.file?.originalname || "presentation",
-            submittedAt: new Date()
+            submissionDocument = {
+                url: docUpload.url,
+                public_id: docUpload.public_id,
+                originalName: req.files?.submissionDocument?.[0]?.originalname || req.file?.originalname || "presentation",
+                submittedAt: new Date()
+            }
+        } else if (submissionDriveUrl) {
+            submissionDocument = {
+                url: submissionDriveUrl,
+                public_id: "",
+                originalName: "Google Drive Presentation Link",
+                submittedAt: new Date()
+            }
         }
         submissionStatus = "pending"
         registrationStatus = "pending"
@@ -185,7 +264,10 @@ export const registerTeam = asyncHandler(async (req, res) => {
         registrationStatus,
         registrationNumber: regNumber,
         submissionDocument,
-        submissionStatus
+        submissionDriveUrl,
+        customAnswers,
+        submissionStatus,
+        winnerBankDetails: winnerBankDetailsPayload
     })
 
     await Event.findByIdAndUpdate(eventId, {
@@ -239,7 +321,7 @@ export const getEventTeams = asyncHandler(async (req, res) => {
     const { eventId } = req.params
     const { paymentStatus, registrationStatus, checkedIn, search } = req.query
 
-    const event = await Event.findById(eventId)
+    const event = await findEventSafely(eventId)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
@@ -880,7 +962,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
 export const getMealStats = asyncHandler(async (req, res) => {
     const { eventId, slotId } = req.params
 
-    const event = await Event.findById(eventId)
+    const event = await findEventSafely(eventId)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
@@ -923,7 +1005,7 @@ export const getMealStats = asyncHandler(async (req, res) => {
 export const toggleMealSlot = asyncHandler(async (req, res) => {
     const { eventId, slotId } = req.params
 
-    const event = await Event.findById(eventId)
+    const event = await findEventSafely(eventId)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
@@ -970,7 +1052,7 @@ export const toggleMealSlot = asyncHandler(async (req, res) => {
 export const toggleEventMealDistribution = asyncHandler(async (req, res) => {
     const { eventId } = req.params
 
-    const event = await Event.findById(eventId)
+    const event = await findEventSafely(eventId)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
@@ -999,5 +1081,51 @@ export const toggleEventMealDistribution = asyncHandler(async (req, res) => {
             eventId,
             isMealDistributionEnabled: event.isMealDistributionEnabled
         }, `Event meal distribution has been ${event.isMealDistributionEnabled ? "enabled" : "disabled"} successfully`)
+    )
+})
+
+export const getTeamWinnerBankDetails = asyncHandler(async (req, res) => {
+    const { teamId } = req.params
+    if (!mongoose.Types.ObjectId.isValid(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
+
+    const team = await Team.findById(teamId)
+        .select("+winnerBankDetails.accountNumber")
+        .populate("eventId")
+    if (!team) {
+        throw new ApiError(404, "Team registration not found")
+    }
+
+    const event = team.eventId
+    const eventCollege = (event?.collegename || "").trim().toLowerCase()
+    const userCollege = (req.user.collegename || "").trim().toLowerCase()
+    const isAdmin = req.user.role === "admin"
+    const isCreator = event?.createdBy && event.createdBy.toString() === req.user._id.toString()
+    const isSameCollegeStaff =
+        ["faculty", "principal"].includes(req.user.role) &&
+        eventCollege &&
+        userCollege &&
+        eventCollege === userCollege
+
+    if (!isAdmin && !isCreator && !isSameCollegeStaff) {
+        throw new ApiError(403, "Only authorized faculty or event creator can view winner bank payout details")
+    }
+
+    const wb = team.winnerBankDetails
+    if (!wb || (!wb.accountNumber && !wb.ifscCode)) {
+        throw new ApiError(404, "No prize payout bank details submitted by this team")
+    }
+
+    const accountNumber = wb.accountNumber ? decryptAccountNumber(wb.accountNumber) : ""
+
+    return res.status(200).json(
+        new ApiResponse(200, {
+            accountHolderName: wb.accountHolderName || "",
+            accountNumber,
+            accountNumberLast4: wb.accountNumberLast4 || accountNumber.slice(-4),
+            ifscCode: wb.ifscCode || "",
+            bankName: wb.bankName || ""
+        }, "Winner bank payout details retrieved")
     )
 })

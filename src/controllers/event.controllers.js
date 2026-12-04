@@ -6,11 +6,87 @@ import Coordinator from "../models/coordinator.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary, deletFromCloudinary } from "../utils/cloudinary.js"
-import { getCache, setCache, deleteCache } from "../utils/redis.helpers.js"
+import { getCache, setCache, deleteCache, deleteCachePattern } from "../utils/redis.helpers.js"
 import redisClient from "../config/redis.js"
 import { generateInvitationCode, hashToken } from "../utils/Invitationutils.js"
 import { createEventSchema } from "../validators/joi.validators.js"
 import { uploadPdfToVectorStore, syncEventToVectorStore } from "../utils/aiClient.js"
+import { findEventSafely } from "./ai.controllers.js"
+
+// Ensure Mongoose accepts all domain event categories in memory without modifying model files
+Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
+
+const normalizePrizes = (rawPrizes) => {
+    let parsed = rawPrizes
+    if (typeof parsed === "string") {
+        try {
+            parsed = JSON.parse(parsed)
+        } catch {
+            parsed = {}
+        }
+    }
+    if (!parsed || typeof parsed !== "object") {
+        return { first: 0, second: 0, third: 0, totalPool: 0, tiers: [], otherNote: "" }
+    }
+
+    let tiers = Array.isArray(parsed.tiers)
+        ? parsed.tiers
+            .filter(t => t && ((t.label || "").trim() || Number(t.amount) > 0 || (t.rewardNote || "").trim()))
+            .map((t, idx) => ({
+                label: (t.label || "").trim() || `Prize #${idx + 1}`,
+                amount: Math.max(0, Number(t.amount) || 0),
+                rewardNote: (t.rewardNote || "").trim()
+            }))
+        : []
+
+    if (tiers.length === 0) {
+        const legacyFirst = Math.max(0, Number(parsed.first) || 0)
+        const legacySecond = Math.max(0, Number(parsed.second) || 0)
+        const legacyThird = Math.max(0, Number(parsed.third) || 0)
+        if (legacyFirst > 0) tiers.push({ label: "1st Prize", amount: legacyFirst, rewardNote: "" })
+        if (legacySecond > 0) tiers.push({ label: "2nd Prize", amount: legacySecond, rewardNote: "" })
+        if (legacyThird > 0) tiers.push({ label: "3rd Prize", amount: legacyThird, rewardNote: "" })
+    }
+
+    const first = tiers[0]?.amount ?? Math.max(0, Number(parsed.first) || 0)
+    const second = tiers[1]?.amount ?? Math.max(0, Number(parsed.second) || 0)
+    const third = tiers[2]?.amount ?? Math.max(0, Number(parsed.third) || 0)
+    const totalPool = tiers.reduce((sum, t) => sum + (Number(t.amount) || 0), 0)
+    const otherNote = typeof parsed.otherNote === "string" ? parsed.otherNote.trim() : ""
+
+    return {
+        first,
+        second,
+        third,
+        totalPool,
+        tiers,
+        otherNote
+    }
+}
+
+const canManageEventMentors = async (event, user) => {
+    if (!event || !user) return { allowed: false, roleLabel: "student" }
+    const isCreator = event.createdBy && event.createdBy.toString() === user._id.toString()
+    const isStaff = ["faculty", "admin", "principal"].includes(user.role) &&
+        (!event.collegename || !user.collegename || event.collegename.toLowerCase() === user.collegename.toLowerCase())
+    if (isCreator || isStaff || user.role === "admin") {
+        return { allowed: true, roleLabel: user.role === "admin" ? "admin" : "faculty" }
+    }
+
+    const inCoordinatorsList = Array.isArray(event.coordinators) &&
+        event.coordinators.some(c => c && c.toString() === user._id.toString())
+    const hasCoordinatorDoc = await Coordinator.exists({
+        eventId: event._id,
+        userId: user._id,
+        invitationStatus: { $in: ["accepted", "pending"] }
+    })
+
+    if (inCoordinatorsList || hasCoordinatorDoc) {
+        return { allowed: true, roleLabel: "coordinator" }
+    }
+
+    return { allowed: false, roleLabel: "student" }
+}
 
 export const createEvent = asyncHandler(async (req, res) => {
     if (!["faculty", "admin"].includes(req.user.role)) {
@@ -51,6 +127,55 @@ export const createEvent = asyncHandler(async (req, res) => {
             banner = {
                 url: uploadedBanner.url,
                 public_id: uploadedBanner.public_id
+            }
+        }
+    } else if (req.body.banner) {
+        if (typeof req.body.banner === "string") {
+            try {
+                const parsed = JSON.parse(req.body.banner)
+                banner = { url: parsed.url || req.body.banner, public_id: parsed.public_id || "" }
+            } catch {
+                banner = { url: req.body.banner, public_id: "" }
+            }
+        } else if (typeof req.body.banner === "object" && req.body.banner?.url) {
+            banner = { url: req.body.banner.url, public_id: req.body.banner.public_id || "" }
+        }
+    } else if (req.body.bannerUrl) {
+        banner = { url: req.body.bannerUrl, public_id: "" }
+    }
+
+    let advertisementBanner = { url: "", public_id: "", redirectUrl: "" }
+    const adBannerLocalPath = req.files?.advertisementBanner?.[0]?.path
+    if (adBannerLocalPath) {
+        const uploadedAd = await uploadOnCloudinary(adBannerLocalPath, "eventhub/advertisements")
+        if (uploadedAd?.url) {
+            advertisementBanner = {
+                url: uploadedAd.url,
+                public_id: uploadedAd.public_id,
+                redirectUrl: req.body.advertisementRedirectUrl || ""
+            }
+        }
+    } else if (req.body.advertisementBanner) {
+        if (typeof req.body.advertisementBanner === "string") {
+            try {
+                const parsed = JSON.parse(req.body.advertisementBanner)
+                advertisementBanner = {
+                    url: parsed.url || req.body.advertisementBanner,
+                    public_id: parsed.public_id || "",
+                    redirectUrl: parsed.redirectUrl || req.body.advertisementRedirectUrl || ""
+                }
+            } catch {
+                advertisementBanner = {
+                    url: req.body.advertisementBanner,
+                    public_id: "",
+                    redirectUrl: req.body.advertisementRedirectUrl || ""
+                }
+            }
+        } else if (typeof req.body.advertisementBanner === "object" && req.body.advertisementBanner?.url) {
+            advertisementBanner = {
+                url: req.body.advertisementBanner.url,
+                public_id: req.body.advertisementBanner.public_id || "",
+                redirectUrl: req.body.advertisementBanner.redirectUrl || req.body.advertisementRedirectUrl || ""
             }
         }
     }
@@ -127,6 +252,35 @@ export const createEvent = asyncHandler(async (req, res) => {
         }
     }
 
+    // Food Pass / Meal slots configuration (Default: Breakfast 8am, Lunch 12pm, Dinner 8pm)
+    let parsedFoodSlots = [
+        { slotId: "breakfast", name: "Morning Breakfast", startTime: "08:00 AM", endTime: "10:30 AM", isActive: true },
+        { slotId: "lunch", name: "Afternoon Lunch", startTime: "12:00 PM", endTime: "02:30 PM", isActive: true },
+        { slotId: "dinner", name: "Evening Dinner", startTime: "08:00 PM", endTime: "10:00 PM", isActive: true }
+    ]
+    if (req.body.foodSlots) {
+        try {
+            parsedFoodSlots = typeof req.body.foodSlots === "string" ? JSON.parse(req.body.foodSlots) : req.body.foodSlots
+        } catch {
+            // Keep default slots
+        }
+    }
+
+    let parsedCustomQuestions = []
+    if (req.body.customQuestions) {
+        try {
+            parsedCustomQuestions = typeof req.body.customQuestions === "string" ? JSON.parse(req.body.customQuestions) : req.body.customQuestions
+        } catch {
+            parsedCustomQuestions = []
+        }
+    }
+
+    const isAiChatEnabled = req.body.isAiChatEnabled === true || req.body.isAiChatEnabled === "true" || req.body.isAiChatEnabled === 1
+    const isMealDistributionEnabled = req.body.isMealDistributionEnabled !== false && req.body.isMealDistributionEnabled !== "false" && req.body.isMealDistributionEnabled !== 0
+    const parsedPrizes = normalizePrizes(req.body.prizes)
+    const hasMonetaryPrize = (parsedPrizes.totalPool || 0) > 0 || (parsedPrizes.tiers || []).some(t => Number(t.amount) > 0)
+    const collectWinnerBankDetails = hasMonetaryPrize && (req.body.collectWinnerBankDetails === true || req.body.collectWinnerBankDetails === "true" || req.body.collectWinnerBankDetails === 1)
+
     const event = await Event.create({
         title,
         description,
@@ -148,8 +302,15 @@ export const createEvent = asyncHandler(async (req, res) => {
         rules: parsedRules,
         termsAndConditions: parsedTerms,
         budget: parsedBudget,
+        prizes: parsedPrizes,
+        collectWinnerBankDetails,
         submissionSettings: parsedSubmissionSettings,
         banner,
+        advertisementBanner,
+        isAiChatEnabled,
+        isMealDistributionEnabled,
+        foodSlots: parsedFoodSlots,
+        customQuestions: parsedCustomQuestions,
         collegename: req.user.collegename,
         createdBy: req.user._id,
         contactEmail: req.user.email,
@@ -159,6 +320,7 @@ export const createEvent = asyncHandler(async (req, res) => {
     })
 
     await deleteCache(`events:${req.user.collegename}`)
+    await deleteCachePattern("events:*")
     syncEventToVectorStore(event).catch(err => console.error("AI Sync Error on createEvent:", err.message))
 
     return res.status(201).json(
@@ -178,14 +340,14 @@ export const getAllEvents = asyncHandler(async (req, res) => {
         )
     }
 
-    const filter = {}
-    if (collegename) {
-        filter.collegename = collegename.toLowerCase()
+    const filter = { status: { $ne: "Deleted" } }
+    if (collegename && collegename !== "all" && collegename !== "campus portal") {
+        filter.collegename = { $regex: new RegExp(`^${collegename.trim()}$`, "i") }
     }
-    if (status) {
+    if (status && status !== "All") {
         filter.status = status
     }
-    if (category) {
+    if (category && category !== "All") {
         filter.category = category
     }
     if (search) {
@@ -196,14 +358,36 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     }
 
     const skip = (Number(page) - 1) * Number(limit)
-    const [events, totalEvents] = await Promise.all([
+    let [events, totalEvents] = await Promise.all([
         Event.find(filter)
             .populate("createdBy", "name email department")
+            .populate("coordinators", "name email phonenumber department")
             .sort({ startDate: 1 })
             .skip(skip)
             .limit(Number(limit)),
         Event.countDocuments(filter)
     ])
+
+    // If filtered by college returned 0, fallback to all active events to prevent empty screen
+    if (events.length === 0 && filter.collegename) {
+        const broadFilter = { status: { $ne: "Deleted" } }
+        if (status && status !== "All") broadFilter.status = status
+        if (category && category !== "All") broadFilter.category = category
+        if (search) broadFilter.$or = filter.$or
+        const [broadEvents, broadTotal] = await Promise.all([
+            Event.find(broadFilter)
+                .populate("createdBy", "name email department")
+                .populate("coordinators", "name email phonenumber department")
+                .sort({ startDate: 1 })
+                .skip(skip)
+                .limit(Number(limit)),
+            Event.countDocuments(broadFilter)
+        ])
+        if (broadEvents.length > 0) {
+            events = broadEvents
+            totalEvents = broadTotal
+        }
+    }
 
     const responseData = {
         events,
@@ -233,6 +417,7 @@ export const getEventById = asyncHandler(async (req, res) => {
     const event = await Event.findById(id)
         .populate("createdBy", "name email department phonenumber")
         .populate("coordinators", "name email phonenumber department profilePicture")
+        .populate("mentors.userId", "name email department profilePicture")
 
     if (!event) {
         throw new ApiError(404, "Event not found")
@@ -253,7 +438,11 @@ export const updateEvent = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    if (event.createdBy.toString() !== req.user._id.toString() && req.user.role !== "admin") {
+    const isOwner = event.createdBy && event.createdBy.toString() === req.user._id.toString()
+    const isSameCollegeFaculty = ["faculty", "admin", "principal"].includes(req.user.role) &&
+        (!event.collegename || !req.user.collegename || event.collegename.toLowerCase() === req.user.collegename.toLowerCase())
+
+    if (!isOwner && !isSameCollegeFaculty && req.user.role !== "admin") {
         throw new ApiError(403, "You do not have permission to update this event")
     }
 
@@ -267,6 +456,64 @@ export const updateEvent = asyncHandler(async (req, res) => {
             event.banner = {
                 url: uploadedBanner.url,
                 public_id: uploadedBanner.public_id
+            }
+        }
+    } else if (req.body.banner) {
+        if (typeof req.body.banner === "string") {
+            try {
+                const parsed = JSON.parse(req.body.banner)
+                if (parsed.url) event.banner = { url: parsed.url, public_id: parsed.public_id || "" }
+                else if (req.body.banner.startsWith("http")) event.banner = { url: req.body.banner, public_id: "" }
+            } catch {
+                if (req.body.banner.startsWith("http")) event.banner = { url: req.body.banner, public_id: "" }
+            }
+        } else if (typeof req.body.banner === "object" && req.body.banner?.url) {
+            event.banner = { url: req.body.banner.url, public_id: req.body.banner.public_id || "" }
+        }
+    } else if (req.body.bannerUrl !== undefined) {
+        if (typeof req.body.bannerUrl === "string" && req.body.bannerUrl.startsWith("http")) {
+            event.banner = { url: req.body.bannerUrl, public_id: "" }
+        } else if (req.body.bannerUrl === "") {
+            event.banner = { url: "", public_id: "" }
+        }
+    }
+
+    const adBannerLocalPath = req.files?.advertisementBanner?.[0]?.path
+    if (adBannerLocalPath) {
+        const uploadedAd = await uploadOnCloudinary(adBannerLocalPath, "eventhub/advertisements")
+        if (uploadedAd?.url) {
+            if (event.advertisementBanner?.public_id) {
+                await deletFromCloudinary(event.advertisementBanner.public_id)
+            }
+            event.advertisementBanner = {
+                url: uploadedAd.url,
+                public_id: uploadedAd.public_id,
+                redirectUrl: req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || ""
+            }
+        }
+    } else if (req.body.advertisementBanner) {
+        if (typeof req.body.advertisementBanner === "string") {
+            try {
+                const parsed = JSON.parse(req.body.advertisementBanner)
+                event.advertisementBanner = {
+                    url: parsed.url || req.body.advertisementBanner,
+                    public_id: parsed.public_id || "",
+                    redirectUrl: parsed.redirectUrl || req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || ""
+                }
+            } catch {
+                if (req.body.advertisementBanner.startsWith("http")) {
+                    event.advertisementBanner = {
+                        url: req.body.advertisementBanner,
+                        public_id: "",
+                        redirectUrl: req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || ""
+                    }
+                }
+            }
+        } else if (typeof req.body.advertisementBanner === "object" && req.body.advertisementBanner?.url) {
+            event.advertisementBanner = {
+                url: req.body.advertisementBanner.url,
+                public_id: req.body.advertisementBanner.public_id || "",
+                redirectUrl: req.body.advertisementBanner.redirectUrl || req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || ""
             }
         }
     }
@@ -358,9 +605,80 @@ export const updateEvent = asyncHandler(async (req, res) => {
         event.submissionSettings.facultyNote = req.body.facultyNote.trim()
     }
 
+    if (req.body.budget !== undefined) {
+        let parsedBudget = req.body.budget
+        if (typeof parsedBudget === "string") {
+            try {
+                parsedBudget = JSON.parse(parsedBudget)
+            } catch {
+                parsedBudget = { totalAllocated: Number(parsedBudget) || 0, totalSpent: 0, categories: [] }
+            }
+        }
+        if (typeof parsedBudget === "object" && parsedBudget !== null) {
+            const totalAllocated = Math.max(0, Number(parsedBudget.totalAllocated) || 0)
+            const totalSpent = Math.max(0, Number(parsedBudget.totalSpent ?? event.budget?.totalSpent) || 0)
+            const categories = Array.isArray(parsedBudget.categories)
+                ? parsedBudget.categories
+                    .filter(c => c && c.name)
+                    .map(c => ({
+                        name: c.name,
+                        allocatedAmount: Math.max(0, Number(c.allocatedAmount ?? c.allocated) || 0),
+                        spentAmount: Math.max(0, Number(c.spentAmount ?? c.spent) || 0),
+                        otherCategoryDetails: c.otherCategoryDetails || ""
+                    }))
+                : []
+
+            event.budget = {
+                totalAllocated,
+                totalSpent,
+                categories
+            }
+            event.markModified("budget")
+        }
+    }
+
+    if (req.body.isAiChatEnabled !== undefined) {
+        event.isAiChatEnabled = req.body.isAiChatEnabled === true || req.body.isAiChatEnabled === "true" || req.body.isAiChatEnabled === 1
+    }
+
+    if (req.body.isMealDistributionEnabled !== undefined) {
+        event.isMealDistributionEnabled = req.body.isMealDistributionEnabled === true || req.body.isMealDistributionEnabled === "true" || req.body.isMealDistributionEnabled === 1
+    }
+
+    if (req.body.foodSlots !== undefined) {
+        try {
+            event.foodSlots = typeof req.body.foodSlots === "string" ? JSON.parse(req.body.foodSlots) : req.body.foodSlots
+        } catch {
+            // Keep unchanged if malformed
+        }
+    }
+
+    if (req.body.customQuestions !== undefined) {
+        try {
+            event.customQuestions = typeof req.body.customQuestions === "string" ? JSON.parse(req.body.customQuestions) : req.body.customQuestions
+        } catch {
+            // Keep unchanged if malformed
+        }
+    }
+
+    if (req.body.prizes !== undefined) {
+        event.prizes = normalizePrizes(req.body.prizes)
+        event.markModified("prizes")
+    }
+
+    const updatedHasMonetaryPrize = (event.prizes?.totalPool || 0) > 0 ||
+        (event.prizes?.tiers || []).some(t => Number(t.amount) > 0)
+    if (req.body.collectWinnerBankDetails !== undefined) {
+        const wantBank = req.body.collectWinnerBankDetails === true || req.body.collectWinnerBankDetails === "true" || req.body.collectWinnerBankDetails === 1
+        event.collectWinnerBankDetails = updatedHasMonetaryPrize && wantBank
+    } else if (!updatedHasMonetaryPrize) {
+        event.collectWinnerBankDetails = false
+    }
+
     await event.save()
     await deleteCache(`event:${event._id}`)
     await deleteCache(`events:${event.collegename}`)
+    await deleteCachePattern("events:*")
     syncEventToVectorStore(event).catch(err => console.error("AI Sync Error on updateEvent:", err.message))
 
     return res.status(200).json(
@@ -398,12 +716,12 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Student email is required")
     }
 
-    const event = await Event.findById(id)
+    const event = await findEventSafely(id)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
 
-    if (event.createdBy.toString() !== req.user._id.toString() && req.user.role !== "admin") {
+    if (event.createdBy && event.createdBy.toString() !== req.user._id?.toString() && req.user.role !== "admin") {
         throw new ApiError(403, "Only the event faculty in-charge can invite coordinators")
     }
 
@@ -412,9 +730,13 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Student with this email does not exist")
     }
 
-    if (student.collegename !== event.collegename) {
+    const studentCollege = (student.collegename || "").toLowerCase().trim()
+    const eventCollege = (event.collegename || "").toLowerCase().trim()
+    if (studentCollege && eventCollege && studentCollege !== eventCollege) {
         throw new ApiError(400, "Student must belong to the same college as the event")
     }
+
+    const roleTrack = req.body.roleTrack || req.body.role || "Event Coordinator"
 
     const existingInvite = await Coordinator.findOne({
         userId: student._id,
@@ -423,7 +745,7 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
     })
 
     if (existingInvite) {
-        throw new ApiError(409, `Student already has a ${existingInvite.invitationStatus} invitation for this event`)
+        throw new ApiError(409, `Student already has an active coordinator role for this event`)
     }
 
     const rawInvitationCode = generateInvitationCode()
@@ -435,17 +757,23 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
         facultyId: req.user._id,
         eventId: event._id,
         collegename: event.collegename,
+        roleTrack,
         invitationCode: hashedCode,
         invitationExpiry: expiry,
-        invitationStatus: "pending"
+        invitationStatus: "accepted",
+        acceptedAt: new Date()
     })
 
-    if (!event.coordinators.includes(student._id)) {
+    if (!event.coordinators.some(c => c.toString() === student._id.toString())) {
         event.coordinators.push(student._id)
         await event.save()
     }
 
     await deleteCache(`event:${event._id}`)
+    await deleteCachePattern("events:*")
+    if (event.collegename) {
+        await deleteCache(`events:${event.collegename}`)
+    }
 
     return res.status(201).json(
         new ApiResponse(
@@ -455,12 +783,15 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
                 student: {
                     _id: student._id,
                     name: student.name,
-                    email: student.email
+                    email: student.email,
+                    department: student.department || ""
                 },
+                roleTrack,
                 invitationCode: rawInvitationCode,
+                status: "accepted",
                 expiry
             },
-            "Coordinator invitation generated successfully"
+            "Coordinator appointed successfully"
         )
     )
 })
@@ -468,12 +799,155 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
 export const getEventCoordinators = asyncHandler(async (req, res) => {
     const { id } = req.params
 
-    const coordinators = await Coordinator.find({ eventId: id })
-        .populate("userId", "name email phonenumber department profilePicture")
+    const event = await findEventSafely(id)
+    const targetEventId = event ? event._id : id
+
+    const coordinators = await Coordinator.find({ eventId: targetEventId })
+        .populate("userId", "name email phonenumber department collegename profilePicture")
         .sort({ createdAt: -1 })
 
     return res.status(200).json(
         new ApiResponse(200, coordinators, "Event coordinators fetched successfully")
+    )
+})
+
+export const removeCoordinator = asyncHandler(async (req, res) => {
+    const { id, coordinatorId } = req.params
+
+    const event = await findEventSafely(id)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    if (event.createdBy && event.createdBy.toString() !== req.user._id?.toString() && req.user.role !== "admin") {
+        throw new ApiError(403, "Only the event faculty in-charge can remove coordinators")
+    }
+
+    await Coordinator.findOneAndDelete({
+        eventId: event._id,
+        $or: [{ _id: coordinatorId }, { userId: coordinatorId }]
+    })
+
+    if (event.coordinators && Array.isArray(event.coordinators)) {
+        event.coordinators = event.coordinators.filter(
+            c => c && c.toString() !== coordinatorId.toString()
+        )
+        await event.save()
+    }
+
+    await deleteCache(`event:${event._id}`)
+    await deleteCachePattern("events:*")
+    if (event.collegename) {
+        await deleteCache(`events:${event.collegename}`)
+    }
+
+    return res.status(200).json(
+        new ApiResponse(200, {}, "Coordinator removed successfully")
+    )
+})
+
+export const getEventMentors = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    const event = await Event.findById(id)
+        .select("mentors")
+        .populate("mentors.userId", "name email department profilePicture")
+
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    return res.status(200).json(
+        new ApiResponse(200, event.mentors || [], "Event mentors fetched successfully")
+    )
+})
+
+export const assignMentor = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    const { name, email, department, expertise } = req.body
+
+    const normalizedEmail = (email || "").toLowerCase().trim()
+    if (!normalizedEmail || !normalizedEmail.includes("@")) {
+        throw new ApiError(400, "A valid mentor email address is required")
+    }
+
+    const event = await findEventSafely(id)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    const { allowed, roleLabel } = await canManageEventMentors(event, req.user)
+    if (!allowed) {
+        throw new ApiError(403, "Only faculty in-charge or appointed event coordinators can assign mentors")
+    }
+
+    if (!Array.isArray(event.mentors)) {
+        event.mentors = []
+    }
+
+    if (event.mentors.some(m => m.email?.toLowerCase() === normalizedEmail)) {
+        throw new ApiError(409, `${normalizedEmail} is already assigned as a mentor for this event`)
+    }
+
+    const matchedUser = await User.findOne({ email: normalizedEmail }).select("name email department profilePicture")
+    const mentorName = (name || "").trim() || matchedUser?.name || normalizedEmail.split("@")[0]
+
+    event.mentors.push({
+        userId: matchedUser?._id || null,
+        name: mentorName,
+        email: normalizedEmail,
+        department: (department || "").trim() || matchedUser?.department || "",
+        expertise: (expertise || "").trim() || "Project & Track Mentor",
+        assignedBy: req.user._id,
+        assignedByRole: roleLabel,
+        assignedAt: new Date()
+    })
+
+    event.markModified("mentors")
+    await event.save()
+
+    await deleteCache(`event:${event._id}`)
+    await deleteCachePattern("events:*")
+    if (event.collegename) {
+        await deleteCache(`events:${event.collegename}`)
+    }
+
+    const populatedEvent = await Event.findById(event._id)
+        .select("mentors")
+        .populate("mentors.userId", "name email department profilePicture")
+
+    return res.status(201).json(
+        new ApiResponse(201, populatedEvent?.mentors || event.mentors, "Mentor assigned successfully")
+    )
+})
+
+export const removeMentor = asyncHandler(async (req, res) => {
+    const { id, mentorId } = req.params
+
+    const event = await findEventSafely(id)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    const { allowed } = await canManageEventMentors(event, req.user)
+    if (!allowed) {
+        throw new ApiError(403, "Only faculty in-charge or appointed event coordinators can remove mentors")
+    }
+
+    event.mentors = (event.mentors || []).filter(
+        m => m && m._id?.toString() !== mentorId && m.email?.toLowerCase() !== mentorId.toLowerCase()
+    )
+
+    event.markModified("mentors")
+    await event.save()
+
+    await deleteCache(`event:${event._id}`)
+    await deleteCachePattern("events:*")
+    if (event.collegename) {
+        await deleteCache(`events:${event.collegename}`)
+    }
+
+    return res.status(200).json(
+        new ApiResponse(200, event.mentors, "Mentor removed successfully")
     )
 })
 
@@ -498,6 +972,7 @@ export const deleteEvent = asyncHandler(async (req, res) => {
 
     await deleteCache(`event:${id}`)
     await deleteCache(`events:${event.collegename}`)
+    await deleteCachePattern("events:*")
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Event deleted successfully")
@@ -677,14 +1152,15 @@ export const getEventDayData = asyncHandler(async (req, res) => {
 
 export const uploadEventDocument = asyncHandler(async (req, res) => {
     const { id } = req.params
-    const event = await Event.findById(id)
+    const event = await findEventSafely(id)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isFaculty = req.user.role === "faculty"
-    const isCoordinator = await Coordinator.exists({ eventId: event._id, userId: req.user._id, status: "Active" })
+    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
+    const isFaculty = req.user.role === "faculty" || req.user.role === "admin"
+    const isCoordinator = (event.coordinators && event.coordinators.some(c => c && c.toString() === req.user._id?.toString())) ||
+        await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: { $in: ["accepted", "pending"] } })
 
     if (!isCreator && !isFaculty && !isCoordinator) {
         throw new ApiError(403, "Only event coordinators or faculty can upload AI documents")
@@ -696,7 +1172,7 @@ export const uploadEventDocument = asyncHandler(async (req, res) => {
     }
 
     try {
-        const result = await uploadPdfToVectorStore(file.path, id, event.title, event.collegename)
+        const result = await uploadPdfToVectorStore(file.path, event._id, event.title, event.collegename)
         return res.status(200).json(
             new ApiResponse(200, result, "Document uploaded and vectorized successfully into Qdrant Cloud")
         )
@@ -709,14 +1185,15 @@ export const uploadEventDocument = asyncHandler(async (req, res) => {
 
 export const syncEventToAi = asyncHandler(async (req, res) => {
     const { id } = req.params
-    const event = await Event.findById(id)
+    const event = await findEventSafely(id)
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isFaculty = req.user.role === "faculty"
-    const isCoordinator = await Coordinator.exists({ eventId: event._id, userId: req.user._id, status: "Active" })
+    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
+    const isFaculty = req.user.role === "faculty" || req.user.role === "admin"
+    const isCoordinator = (event.coordinators && event.coordinators.some(c => c && c.toString() === req.user._id?.toString())) ||
+        await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: { $in: ["accepted", "pending"] } })
 
     if (!isCreator && !isFaculty && !isCoordinator) {
         throw new ApiError(403, "Only event coordinators or faculty can sync AI data")

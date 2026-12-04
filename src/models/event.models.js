@@ -221,6 +221,98 @@ const EventSchema = new mongoose.Schema({
         ref: "User"
     }],
 
+    prizes: {
+        first: {
+            type: Number,
+            default: 0,
+            min: 0
+        },
+        second: {
+            type: Number,
+            default: 0,
+            min: 0
+        },
+        third: {
+            type: Number,
+            default: 0,
+            min: 0
+        },
+        totalPool: {
+            type: Number,
+            default: 0,
+            min: 0
+        },
+        tiers: [{
+            label: {
+                type: String,
+                required: true,
+                trim: true
+            },
+            amount: {
+                type: Number,
+                default: 0,
+                min: 0
+            },
+            rewardNote: {
+                type: String,
+                trim: true,
+                default: ""
+            }
+        }],
+        otherNote: {
+            type: String,
+            trim: true,
+            default: ""
+        }
+    },
+
+    collectWinnerBankDetails: {
+        type: Boolean,
+        default: false
+    },
+
+    mentors: [{
+        userId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            default: null
+        },
+        name: {
+            type: String,
+            required: true,
+            trim: true
+        },
+        email: {
+            type: String,
+            required: true,
+            trim: true,
+            lowercase: true
+        },
+        department: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+        expertise: {
+            type: String,
+            trim: true,
+            default: "Project & Track Mentor"
+        },
+        assignedBy: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User"
+        },
+        assignedByRole: {
+            type: String,
+            enum: ["faculty", "coordinator", "admin"],
+            default: "faculty"
+        },
+        assignedAt: {
+            type: Date,
+            default: Date.now
+        }
+    }],
+
     status: {
         type: String,
         enum: ["Draft", "Upcoming", "Ongoing", "Completed", "Cancelled"],
@@ -294,6 +386,30 @@ const EventSchema = new mongoose.Schema({
         isActive: {
             type: Boolean,
             default: true
+        }
+    }],
+
+    customQuestions: [{
+        id: {
+            type: String,
+            trim: true
+        },
+        label: {
+            type: String,
+            trim: true
+        },
+        type: {
+            type: String,
+            enum: ["text", "select", "radio", "textarea", "checkbox"],
+            default: "text"
+        },
+        options: [{
+            type: String,
+            trim: true
+        }],
+        required: {
+            type: Boolean,
+            default: false
         }
     }],
 

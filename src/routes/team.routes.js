@@ -13,7 +13,8 @@ import {
     claimMealPass,
     getMealStats,
     toggleMealSlot,
-    toggleEventMealDistribution
+    toggleEventMealDistribution,
+    getTeamWinnerBankDetails
 } from "../controllers/team.controllers.js"
 import { verifyJWT } from "../middlewares/auth.middleware.js"
 import { upload } from "../middlewares/multer.middlewares.js"
@@ -56,6 +57,9 @@ router.route("/:teamId/verify-final-payment")
 
 router.route("/:teamId/qr-pass")
     .get(verifyJWT, getTeamQrPass)
+
+router.route("/:teamId/winner-bank")
+    .get(verifyJWT, getTeamWinnerBankDetails)
 
 router.route("/verify-qr-checkin")
     .post(verifyJWT, verifyQrCheckIn)

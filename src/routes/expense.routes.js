@@ -6,7 +6,8 @@ import {
     approveOrRejectExpense,
     settleExpensePayment,
     updateExpenseOcrData,
-    getExpenseById
+    getExpenseById,
+    getExpenseSettlementBankDetails
 } from "../controllers/expense.controllers.js"
 import { verifyJWT, verifyInternalSignatureOrAdmin } from "../middlewares/auth.middleware.js"
 import { upload } from "../middlewares/multer.middlewares.js"
@@ -35,5 +36,8 @@ router.route("/:expenseId/settle")
 
 router.route("/:expenseId/ocr")
     .patch(verifyInternalSignatureOrAdmin, updateExpenseOcrData)
+
+router.route("/:expenseId/settlement-bank")
+    .get(verifyJWT, getExpenseSettlementBankDetails)
 
 export default router
