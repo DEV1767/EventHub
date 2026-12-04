@@ -12,6 +12,7 @@ import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { isSameCollege } from "../utils/accessControl.js"
+import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
 
 export const registerTeam = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -128,12 +129,10 @@ export const registerTeam = asyncHandler(async (req, res) => {
     }
 
     let submissionDocument = { url: "", public_id: "", originalName: "", submittedAt: undefined }
-    let submissionDriveUrl = req.body?.submissionDriveUrl || req.body?.driveUrl || ""
-    if (typeof submissionDriveUrl === "string") {
-        submissionDriveUrl = submissionDriveUrl.trim()
-    } else {
-        submissionDriveUrl = ""
-    }
+    const submissionDriveUrl = sanitizeOptionalHttpUrl(
+        req.body?.submissionDriveUrl || req.body?.driveUrl || "",
+        "Submission link"
+    )
 
     let customAnswers = []
     if (req.body.customAnswers) {

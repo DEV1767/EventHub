@@ -13,6 +13,7 @@ import { createEventSchema } from "../validators/joi.validators.js"
 import { uploadPdfToVectorStore, syncEventToVectorStore } from "../utils/aiClient.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { assertEventAccess, isSameCollege } from "../utils/accessControl.js"
+import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
 
 // Ensure Mongoose accepts all domain event categories in memory without modifying model files
 Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
@@ -142,7 +143,7 @@ export const createEvent = asyncHandler(async (req, res) => {
             banner = { url: req.body.banner.url, public_id: req.body.banner.public_id || "" }
         }
     } else if (req.body.bannerUrl) {
-        banner = { url: req.body.bannerUrl, public_id: "" }
+        banner = { url: sanitizeOptionalHttpUrl(req.body.bannerUrl, "Banner URL"), public_id: "" }
     }
 
     let advertisementBanner = { url: "", public_id: "", redirectUrl: "" }
@@ -153,7 +154,7 @@ export const createEvent = asyncHandler(async (req, res) => {
             advertisementBanner = {
                 url: uploadedAd.url,
                 public_id: uploadedAd.public_id,
-                redirectUrl: req.body.advertisementRedirectUrl || ""
+                redirectUrl: sanitizeOptionalHttpUrl(req.body.advertisementRedirectUrl, "Advertisement redirect URL")
             }
         }
     } else if (req.body.advertisementBanner) {
@@ -161,22 +162,22 @@ export const createEvent = asyncHandler(async (req, res) => {
             try {
                 const parsed = JSON.parse(req.body.advertisementBanner)
                 advertisementBanner = {
-                    url: parsed.url || req.body.advertisementBanner,
+                    url: sanitizeOptionalHttpUrl(parsed.url || req.body.advertisementBanner, "Advertisement banner URL"),
                     public_id: parsed.public_id || "",
-                    redirectUrl: parsed.redirectUrl || req.body.advertisementRedirectUrl || ""
+                    redirectUrl: sanitizeOptionalHttpUrl(parsed.redirectUrl || req.body.advertisementRedirectUrl, "Advertisement redirect URL")
                 }
             } catch {
                 advertisementBanner = {
-                    url: req.body.advertisementBanner,
+                    url: sanitizeOptionalHttpUrl(req.body.advertisementBanner, "Advertisement banner URL"),
                     public_id: "",
-                    redirectUrl: req.body.advertisementRedirectUrl || ""
+                    redirectUrl: sanitizeOptionalHttpUrl(req.body.advertisementRedirectUrl, "Advertisement redirect URL")
                 }
             }
         } else if (typeof req.body.advertisementBanner === "object" && req.body.advertisementBanner?.url) {
             advertisementBanner = {
-                url: req.body.advertisementBanner.url,
+                url: sanitizeOptionalHttpUrl(req.body.advertisementBanner.url, "Advertisement banner URL"),
                 public_id: req.body.advertisementBanner.public_id || "",
-                redirectUrl: req.body.advertisementBanner.redirectUrl || req.body.advertisementRedirectUrl || ""
+                redirectUrl: sanitizeOptionalHttpUrl(req.body.advertisementBanner.redirectUrl || req.body.advertisementRedirectUrl, "Advertisement redirect URL")
             }
         }
     }
