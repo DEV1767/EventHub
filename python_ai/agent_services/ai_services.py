@@ -23,53 +23,39 @@ try:
 except ImportError:
     from python_ai.prompts import OPERATIONS_AGENT_SYSTEM_PROMPT
 
-from agent_services.tools import (
-    get_budget_status,
-    get_event_overview,
-    verify_upi_payment,
-    get_gate_attendance,
-    get_meal_stats
-)
+from agent_services.tools import create_scoped_tools
 
 
 class EventOperationsAgent:
-    
-    def __init__(self, model_name: str = "openai/gpt-oss-20b", max_tokens: int = 150):
+
+    def __init__(self, model_name: str = "openai/gpt-oss-20b", max_tokens: int = 1024):
         self.llm = ChatGroq(
             model=model_name,
             temperature=0.0,
             max_tokens=max_tokens,
             model_kwargs={"extra_body": {"reasoning_effort": "low"}}
         )
-
-        self.tools = [
-            get_event_overview,
-            get_gate_attendance,
-            verify_upi_payment,
-            get_budget_status,
-            get_meal_stats
-        ]
-
         self.memory = MemorySaver()
         self.system_prompt = OPERATIONS_AGENT_SYSTEM_PROMPT
-
-        self.graph = create_react_agent(
-            model=self.llm,
-            tools=self.tools,
-            checkpointer=self.memory,
-            prompt=self.system_prompt
-        )
 
     def ask(self, event_id: str, query: str, thread_id: str = "default_session") -> str:
         is_safe, message = GuardrailEngine.guard_agent_input(event_id, query)
         if not is_safe:
             return message
 
-        prompt_with_context = f"[Context: Authorized Event ID = {event_id}]\n\nQuestion: {query}"
-        config = {"configurable": {"thread_id": thread_id}}
+        scoped_tools = create_scoped_tools(event_id)
+        graph = create_react_agent(
+            model=self.llm,
+            tools=scoped_tools,
+            checkpointer=self.memory,
+            prompt=self.system_prompt
+        )
 
-        response = self.graph.invoke(
-            {"messages": [HumanMessage(content=prompt_with_context)]},
+        scoped_thread = f"{event_id}:{thread_id}"
+        config = {"configurable": {"thread_id": scoped_thread}}
+
+        response = graph.invoke(
+            {"messages": [HumanMessage(content=query.strip())]},
             config=config
         )
 

@@ -1,14 +1,17 @@
 import os
 import sys
+import hmac
+import uuid
 import shutil
 import tempfile
+from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, status
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from bson import ObjectId
@@ -21,19 +24,39 @@ from Rag_services.vector_store import QdrantVectorService
 from Rag_services.hybrid_retriver import AdvanceEventRAG
 from agent_services.ai_services import EventOperationsAgent
 from agent_services.db_client import get_db
+from ai_logger import ai_logger
+
+MAX_PDF_BYTES = 10 * 1024 * 1024
+
+
+def verify_internal_key(x_internal_key: Optional[str] = Header(None, alias="X-Internal-Key")):
+    expected_key = os.getenv("INTERNAL_API_KEY", "")
+    if not expected_key or not x_internal_key or not hmac.compare_digest(x_internal_key, expected_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized internal service request"
+        )
+
 
 app = FastAPI(
     title="EventHub AI Microservice",
     description="Decoupled AI service powering Student RAG, Document Vectorization, and Operations Agent",
-    version="1.0.0"
+    version="1.0.0",
+    dependencies=[Depends(verify_internal_key)]
 )
+
+allowed_backend_origins = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_BACKEND_ORIGIN", "http://localhost:8000").split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_backend_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Internal-Key"],
 )
 
 qdrant_service = None
@@ -89,18 +112,48 @@ async def upload_pdf_document(
     title: Optional[str] = Form(""),
     college_name: Optional[str] = Form("")
 ):
-    if not file.filename.lower().endswith(".pdf"):
+    safe_original_name = os.path.basename(file.filename or "")
+    if not safe_original_name.lower().endswith(".pdf"):
+        ai_logger.error("VALIDATION_ERROR", f"Rejected non-PDF file: '{safe_original_name}'")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only PDF documents are accepted for vector indexing."
         )
 
+    ai_logger.header(f"PDF Brochure Ingestion: '{safe_original_name}'")
+    ai_logger.info("PDF_INCOMING", f"File: '{safe_original_name}' | Event ID: {event_id} | Title: '{title or safe_original_name}' | College: '{college_name}'")
+
     temp_dir = tempfile.mkdtemp()
-    temp_path = os.path.join(temp_dir, file.filename)
+    temp_path = os.path.join(temp_dir, f"{uuid.uuid4().hex}.pdf")
 
     try:
+        total_bytes = 0
+        first_chunk = True
         with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            while True:
+                chunk = await file.read(65536)
+                if not chunk:
+                    break
+                if first_chunk:
+                    if not chunk.startswith(b"%PDF-"):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Invalid PDF file signature."
+                        )
+                    first_chunk = False
+                total_bytes += len(chunk)
+                if total_bytes > MAX_PDF_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="PDF exceeds the 10 MB size limit."
+                    )
+                buffer.write(chunk)
+
+        if first_chunk or total_bytes == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded PDF file is empty."
+            )
 
         loader = EventDocumentLoader()
         docs = loader.load_from_pdf(
@@ -113,17 +166,38 @@ async def upload_pdf_document(
         vector_svc = get_qdrant()
         vector_svc.upsert_documents(docs)
 
+        # Record document metadata in database
+        try:
+            db = get_db()
+            inserted_res = db.event_documents.insert_one({
+                "eventId": str(event_id),
+                "filename": safe_original_name,
+                "title": title or safe_original_name,
+                "collegeName": college_name or "",
+                "chunksCount": len(docs),
+                "uploadedAt": datetime.now(timezone.utc).isoformat(),
+                "status": "indexed"
+            })
+            ai_logger.mongo("event_documents", str(inserted_res.inserted_id), status="indexed")
+        except Exception as db_err:
+            ai_logger.error("MONGO_LOG_WARNING", f"Failed to log document metadata: {db_err}")
+
+        ai_logger.success("PDF_INGESTION_COMPLETE", f"Successfully chunked, vectorized, and indexed {len(docs)} chunk(s) from '{safe_original_name}' in Qdrant & MongoDB!")
+
         return {
             "success": True,
             "event_id": event_id,
-            "filename": file.filename,
+            "filename": safe_original_name,
             "chunks_indexed": len(docs),
-            "message": f"Successfully vectorized {len(docs)} chunks from '{file.filename}'."
+            "message": f"Successfully vectorized {len(docs)} chunks from '{safe_original_name}'."
         }
+    except HTTPException:
+        raise
     except Exception as e:
+        ai_logger.error("PDF_INGESTION_FAILED", f"Failed processing '{safe_original_name}'", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process and vectorize PDF: {str(e)}"
+            detail="Failed to process and vectorize PDF."
         )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -179,6 +253,21 @@ def sync_text_notice(payload: SyncTextRequest):
         vector_svc = get_qdrant()
         vector_svc.upsert_documents(docs)
 
+        # Record event-day notice in database
+        try:
+            db = get_db()
+            db.event_notices.insert_one({
+                "eventId": str(payload.event_id),
+                "title": payload.title or "Event Day Update",
+                "text": payload.text,
+                "docType": payload.doc_type or "notice",
+                "chunksCount": len(docs),
+                "createdAt": datetime.now(timezone.utc).isoformat(),
+                "status": "synced"
+            })
+        except Exception as db_err:
+            print(f"[Warning] Failed to log notice record: {db_err}")
+
         return {
             "success": True,
             "event_id": payload.event_id,
@@ -192,14 +281,40 @@ def sync_text_notice(payload: SyncTextRequest):
         )
 
 
+@app.get("/api/documents/list/{event_id}")
+def list_event_documents_and_notices(event_id: str):
+    try:
+        db = get_db()
+        docs = list(db.event_documents.find({"eventId": str(event_id)}, {"_id": 0}).sort("uploadedAt", -1))
+        notices = list(db.event_notices.find({"eventId": str(event_id)}, {"_id": 0}).sort("createdAt", -1))
+        return {
+            "success": True,
+            "event_id": event_id,
+            "documents": docs,
+            "notices": notices
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "event_id": event_id,
+            "documents": [],
+            "notices": [],
+            "error": str(e)
+        }
+
+
 @app.post("/api/rag/chat")
 def student_rag_chat(payload: RagChatRequest):
+    ai_logger.header("Student RAG Chat Request")
+    ai_logger.info("CHAT_QUERY", f"Event ID: {payload.event_id} | User Query: \"{payload.query}\"")
     try:
         rag = AdvanceEventRAG.from_event_id(payload.event_id, qdrant_service=get_qdrant())
         if not rag:
+            ai_logger.error("RAG_NOT_FOUND", f"Event '{payload.event_id}' not found in database")
             raise HTTPException(status_code=404, detail=f"Event '{payload.event_id}' not found")
 
         answer = rag.ask(payload.query)
+        ai_logger.success("RAG_ANSWER_READY", f"Generated answer for Event {payload.event_id} ({len(answer)} chars)")
         return {
             "success": True,
             "event_id": payload.event_id,
@@ -208,6 +323,7 @@ def student_rag_chat(payload: RagChatRequest):
     except HTTPException:
         raise
     except Exception as e:
+        ai_logger.error("RAG_ERROR", f"Error executing RAG pipeline for query '{payload.query}'", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"RAG execution error: {str(e)}"
@@ -237,4 +353,9 @@ def coordinator_agent_query(payload: AgentQueryRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8001, reload=True)
+    uvicorn.run(
+        "main:app",
+        host=os.getenv("PYTHON_AI_HOST", "127.0.0.1"),
+        port=int(os.getenv("PYTHON_AI_PORT", "8001")),
+        reload=False
+    )

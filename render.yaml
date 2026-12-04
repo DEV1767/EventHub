@@ -46,3 +46,31 @@ services:
         sync: false
       - key: APP_URL
         sync: false
+      - key: INTERNAL_API_KEY
+        sync: false
+      - key: PYTHON_AI_URL
+        sync: false
+
+  - type: pserv
+    name: eventhub-ai
+    runtime: python
+    rootDir: python_ai
+    plan: starter
+    region: oregon
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port 10000
+    envVars:
+      - key: INTERNAL_API_KEY
+        sync: false
+      - key: ALLOWED_BACKEND_ORIGIN
+        sync: false
+      - key: MONGO_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false

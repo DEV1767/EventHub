@@ -3,6 +3,17 @@ import path from "path"
 
 const AI_BASE_URL = process.env.PYTHON_AI_URL || "http://127.0.0.1:8001"
 
+const getInternalHeaders = (extra = {}) => {
+    const internalKey = process.env.INTERNAL_API_KEY
+    if (!internalKey) {
+        throw new Error("INTERNAL_API_KEY is not configured")
+    }
+    return {
+        "X-Internal-Key": internalKey,
+        ...extra
+    }
+}
+
 export const uploadPdfToVectorStore = async (filePath, eventId, title = "", collegeName = "") => {
     const fileBuffer = fs.readFileSync(filePath)
     const fileName = path.basename(filePath)
@@ -16,6 +27,7 @@ export const uploadPdfToVectorStore = async (filePath, eventId, title = "", coll
 
     const response = await fetch(`${AI_BASE_URL}/api/documents/upload-pdf`, {
         method: "POST",
+        headers: getInternalHeaders(),
         body: formData
     })
 
@@ -30,7 +42,7 @@ export const uploadPdfToVectorStore = async (filePath, eventId, title = "", coll
 export const syncEventToVectorStore = async (event) => {
     const response = await fetch(`${AI_BASE_URL}/api/documents/sync-event`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getInternalHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
             event_id: String(event._id || event.id),
             event: event
@@ -48,7 +60,7 @@ export const syncEventToVectorStore = async (event) => {
 export const askRag = async (eventId, query) => {
     const response = await fetch(`${AI_BASE_URL}/api/rag/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getInternalHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
             event_id: String(eventId),
             query: query
@@ -63,10 +75,43 @@ export const askRag = async (eventId, query) => {
     return await response.json()
 }
 
+export const syncTextNoticeToVectorStore = async (eventId, text, title = "", docType = "notice") => {
+    const response = await fetch(`${AI_BASE_URL}/api/documents/sync-text`, {
+        method: "POST",
+        headers: getInternalHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+            event_id: String(eventId),
+            text: text,
+            title: title || "",
+            doc_type: docType || "notice"
+        })
+    })
+
+    if (!response.ok) {
+        const errText = await response.text()
+        throw new Error(`AI Text Sync Error: ${errText}`)
+    }
+
+    return await response.json()
+}
+
+export const fetchEventKnowledgeList = async (eventId) => {
+    const response = await fetch(`${AI_BASE_URL}/api/documents/list/${eventId}`, {
+        method: "GET",
+        headers: getInternalHeaders()
+    })
+
+    if (!response.ok) {
+        return { success: false, documents: [], notices: [] }
+    }
+
+    return await response.json()
+}
+
 export const askOperationsAgent = async (eventId, query, threadId = "default_session") => {
     const response = await fetch(`${AI_BASE_URL}/api/agent/query`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getInternalHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
             event_id: String(eventId),
             query: query,
