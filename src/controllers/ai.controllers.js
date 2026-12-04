@@ -187,6 +187,52 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Query is required")
     }
 
+    if (!eventId || eventId === "all") {
+        const activeEvents = await Event.find({
+            status: { $ne: "Deleted" },
+            isAiChatEnabled: { $ne: false }
+        })
+            .sort({ startDate: 1 })
+            .limit(10)
+            .lean()
+
+        if (!activeEvents.length) {
+            throw new ApiError(404, "No active events available")
+        }
+
+        const primaryEvent = activeEvents[0]
+        try {
+            const nodeRagResult = await generateNodeRagAnswer({
+                event: activeEvents.length === 1 ? primaryEvent : null,
+                eventsList: activeEvents,
+                query: query.trim(),
+                db: mongoose.connection?.db
+            })
+            if (nodeRagResult) {
+                return res.status(200).json(
+                    new ApiResponse(200, nodeRagResult, "Response generated successfully")
+                )
+            }
+        } catch (nodeErr) {
+            logger.warn("RAG_NODE_FALLBACK", `Node Groq RAG error (${nodeErr.message}); returning deterministic answer`)
+        }
+
+        const answer = buildEventKnowledgeAnswer(primaryEvent, query.trim())
+        return res.status(200).json(
+            new ApiResponse(200, {
+                answer,
+                source: "Campus Event Knowledge Base",
+                event: {
+                    id: primaryEvent._id,
+                    title: primaryEvent.title,
+                    venue: primaryEvent.venue,
+                    startDate: primaryEvent.startDate,
+                    endDate: primaryEvent.endDate
+                }
+            }, "Response generated from campus event records")
+        )
+    }
+
     const event = await findEventSafely(eventId)
     if (!event) {
         throw new ApiError(404, "Event not found")
