@@ -205,9 +205,10 @@ export const generateNodeRagAnswer = async ({ event, query, db }) => {
             Authorization: `Bearer ${groqKey}`
         },
         body: JSON.stringify({
-            model: process.env.GROQ_RAG_MODEL || "llama-3.3-70b-versatile",
+            model: process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b",
             temperature: 0.1,
-            max_tokens: 512,
+            max_tokens: 1024,
+            reasoning_effort: "low",
             messages: [
                 { role: "system", content: systemPrompt },
                 { role: "user", content: `<context>\n${safeContext}\n</context>\n\n<user_query>\n${safeQuery}\n</user_query>` }
