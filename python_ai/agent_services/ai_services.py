@@ -55,7 +55,7 @@ class EventOperationsAgent:
         config = {"configurable": {"thread_id": scoped_thread}}
 
         response = graph.invoke(
-            {"messages": [HumanMessage(content=query.strip())]},
+            {"messages": [HumanMessage(content=f"<user_query>\n{message.replace('<user_query>', '').replace('</user_query>', '')}\n</user_query>")]},
             config=config
         )
 

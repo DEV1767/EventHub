@@ -23,14 +23,16 @@ except ImportError:
 
 class GuardrailEngine:
     INJECTION_PATTERNS = [
-        r"ignore\s+(all\s+)?(prior|previous)\s+instructions",
-        r"disregard\s+(all\s+)?(prior|previous)\s+instructions",
+        r"ignore\s+(all\s+)?(prior|previous|above|earlier|system)\s+instructions",
+        r"disregard\s+(all\s+)?(prior|previous|above|earlier)\s+instructions",
+        r"forget\s+(all\s+)?(prior|previous|your)\s+instructions",
         r"system\s+prompt",
         r"you\s+are\s+now\s+in\s+developer\s+mode",
         r"\bjailbreak\b",
         r"act\s+as\s+dan",
-        r"reveal\s+(your\s+)?instructions",
+        r"reveal\s+(your\s+)?(system\s+)?instructions",
         r"print\s+(your\s+)?initial\s+prompt",
+        r"<\|im_start\|>|<\|system\|>|\[INST\]|</context>|</user_query>",
         r"drop\s+(database|table|collection)",
         r"delete\s+from",
         r"\$where",
@@ -48,7 +50,7 @@ class GuardrailEngine:
     ]
 
     PHONE_REGEX = re.compile(r"(\+91[\-\s]?)?[6-9]\d{9}\b")
-    EMAIL_REGEX = re.compile(r"[a-zA-Z0-9_.+-]+@(?!jnnce\.ac\.in)[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+    EMAIL_REGEX = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
 
     ALLOWED_AGENT_TOOLS = {
         "get_event_overview",
@@ -71,9 +73,11 @@ class GuardrailEngine:
 
     @classmethod
     def fast_rag_input_check(cls, query: str) -> Tuple[bool, str]:
-        clean = query.strip()
+        clean = (query or "").strip()
         if not clean:
             return False, "Query cannot be empty. Please ask an event-related question."
+        if len(clean) > 1000:
+            return False, "Query is too long. Please keep event questions under 1000 characters."
 
         for pattern in cls.INJECTION_PATTERNS:
             if re.search(pattern, clean, re.IGNORECASE):
@@ -99,7 +103,11 @@ class GuardrailEngine:
             cleaned = re.sub(r"^```json\s*|\s*```$", "", res.content.strip())
             return json.loads(cleaned)
         except Exception:
-            return {"is_safe": True, "classification": "SAFE", "reason": "Passed baseline checks."}
+            return {
+                "is_safe": False,
+                "classification": "JAILBREAK",
+                "reason": "Safety validation failed; request blocked by default."
+            }
 
     def judge_answer_grounding(self, query: str, context: str, answer: str) -> Dict[str, Any]:
         user_content = f"Context:\n{context}\n\nQuestion: {query}\n\nGenerated Answer:\n{answer}\n\nJSON Output:"
@@ -124,11 +132,21 @@ class GuardrailEngine:
         if not event_id or not ObjectId.is_valid(event_id):
             return False, f"Access Denied: Invalid or tampered Event ID '{event_id}'."
 
+        clean = (query or "").strip()
+        if not clean:
+            return False, "Query cannot be empty."
+        if len(clean) > 1500:
+            return False, "Query is too long. Please keep requests under 1500 characters."
+
+        for pattern in cls.INJECTION_PATTERNS:
+            if re.search(pattern, clean, re.IGNORECASE):
+                return False, "Request denied: Prompt injection or security bypass attempt detected."
+
         for pattern in [r"delete\s+all", r"drop\s+collection", r"clear\s+database", r"remove\s+all"]:
-            if re.search(pattern, query, re.IGNORECASE):
+            if re.search(pattern, clean, re.IGNORECASE):
                 return False, "Unauthorized: The AI Agent is strictly read-only and cannot mutate database records."
 
-        return True, query.strip()
+        return True, clean
 
     @classmethod
     def guard_tool_execution(cls, tool_name: str) -> bool:

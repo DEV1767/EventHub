@@ -17,7 +17,7 @@ except (ImportError, ModuleNotFoundError):
     from langchain_classic.retrievers.document_compressors import CrossEncoderReranker
 
 from langchain_community.cross_encoders import HuggingFaceCrossEncoder
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_groq import ChatGroq
 
@@ -57,7 +57,7 @@ class AdvanceEventRAG:
         self.llm = ChatGroq(
             model="openai/gpt-oss-20b",
             temperature=0.1,
-            max_tokens=150,
+            max_tokens=512,
             model_kwargs={"extra_body": {"reasoning_effort": "low"}}
         )
 
@@ -80,6 +80,21 @@ class AdvanceEventRAG:
 
         loader = EventDocumentLoader()
         docs = loader.load_from_dict(event)
+
+        # Retrieve any live event-day notices stored for this event
+        try:
+            notices = list(db.event_notices.find({"eventId": str(event_id)}).sort("createdAt", -1))
+            for notice in notices:
+                notice_text = f"Live Announcement ({notice.get('title', 'Event Update')}): {notice.get('text', '')}"
+                notice_docs = loader.load_from_text(
+                    text=notice_text,
+                    event_id=str(event_id),
+                    title=notice.get("title", "Live Announcement"),
+                    doc_type="event_day_notice"
+                )
+                docs.extend(notice_docs)
+        except Exception:
+            pass
 
         if qdrant_service is None:
             from Rag_services.vector_store import QdrantVectorService
@@ -116,9 +131,15 @@ class AdvanceEventRAG:
             return EVENT_RAG_EMPTY_CONTEXT_FALLBACK
 
         context = "\n\n".join([doc.page_content for doc in relevant_docs])
+        safe_context = context.replace("<context>", "").replace("</context>", "")
+        safe_query = message.replace("<user_query>", "").replace("</user_query>", "")
 
-        prompt = ChatPromptTemplate.from_template(EVENT_RAG_PROMPT_TEMPLATE)
-        chain = prompt | self.llm | StrOutputParser()
-        raw_answer = chain.invoke({"event_title": event_title, "context": context, "query": query})
+        system_msg = EVENT_RAG_PROMPT_TEMPLATE.format(event_title=event_title)
+        human_msg = f"<context>\n{safe_context}\n</context>\n\n<user_query>\n{safe_query}\n</user_query>"
+        raw_msg = self.llm.invoke([
+            SystemMessage(content=system_msg),
+            HumanMessage(content=human_msg)
+        ])
+        raw_answer = raw_msg.content if hasattr(raw_msg, "content") else str(raw_msg)
 
         return GuardrailEngine.mask_pii_output(raw_answer)
