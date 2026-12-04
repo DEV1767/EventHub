@@ -123,9 +123,9 @@ export const createEventSchema = joi.object({
         otherwise: joi.forbidden()
     }),
 
-    maxParticipants: joi.number().integer().min(1).required(),
+    maxParticipants: joi.number().integer().min(1).max(100000).required(),
 
-    registrationFee: joi.number().min(0).default(0),
+    registrationFee: joi.number().min(0).max(1000000).default(0),
 
     rules: joi.alternatives().try(
         joi.array().items(joi.string().trim().min(1)).min(1),
@@ -148,8 +148,8 @@ export const createEventSchema = joi.object({
             isRequired: joi.boolean().default(false),
             facultyNote: joi.string().trim().allow("").default(""),
             maxSizeMB: joi.number().min(1).max(50).default(15),
-            initialRegistrationFee: joi.number().min(0).default(0),
-            finalParticipationFee: joi.number().min(0).default(0)
+            initialRegistrationFee: joi.number().min(0).max(1000000).default(0),
+            finalParticipationFee: joi.number().min(0).max(1000000).default(0)
         }),
         joi.string()
     ).optional()

@@ -46,9 +46,11 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         throw new ApiError(403, "This event has concluded. Coordinator filing access has expired; only faculty conveners can manage event accounts.")
     }
 
-    if (!title || !requestedAmount || Number(requestedAmount) <= 0) {
-        throw new ApiError(400, "Title and a valid positive requested amount are required")
+    const parsedRequestedAmount = Number(requestedAmount)
+    if (!title || !Number.isFinite(parsedRequestedAmount) || parsedRequestedAmount <= 0 || parsedRequestedAmount > 10_000_000) {
+        throw new ApiError(400, "Title and a finite positive requested amount (up to 10,000,000) are required")
     }
+    const cleanRequestedAmount = Math.round(parsedRequestedAmount * 100) / 100
 
     const billPath = req.file?.path || req.files?.bill?.[0]?.path
     if (!billPath) {
@@ -121,7 +123,7 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         otherCategoryDetails: otherCategoryDetails || "",
         categoryId: categoryDoc?._id,
         assignedApproverRole: assignedApproverRole || "faculty",
-        requestedAmount: Number(requestedAmount),
+        requestedAmount: cleanRequestedAmount,
         coordinatorUpiId: trimmedUpi,
         coordinatorBankDetails: parsedCoordBank,
         bill: {

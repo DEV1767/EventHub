@@ -567,7 +567,19 @@ export const updateEvent = asyncHandler(async (req, res) => {
 
     for (const field of updatableFields) {
         if (req.body[field] !== undefined) {
-            if (field === "rules" && typeof req.body.rules === "string") {
+            if (field === "maxParticipants") {
+                const cap = Number(req.body.maxParticipants)
+                if (!Number.isInteger(cap) || cap < 1 || cap > 100000) {
+                    throw new ApiError(400, "maxParticipants must be a whole number between 1 and 100000")
+                }
+                event.maxParticipants = cap
+            } else if (field === "registrationFee") {
+                const fee = Number(req.body.registrationFee)
+                if (!Number.isFinite(fee) || fee < 0 || fee > 1000000) {
+                    throw new ApiError(400, "registrationFee must be a finite number between 0 and 1000000")
+                }
+                event.registrationFee = Math.round(fee * 100) / 100
+            } else if (field === "rules" && typeof req.body.rules === "string") {
                 try {
                     event.rules = JSON.parse(req.body.rules)
                 } catch {
@@ -589,12 +601,24 @@ export const updateEvent = asyncHandler(async (req, res) => {
             }
         }
         const existingDemo = event.submissionSettings?.demoDocument
+        const nextMaxSize = parsed.maxSizeMB !== undefined ? Number(parsed.maxSizeMB) : event.submissionSettings?.maxSizeMB
+        const nextInitialFee = parsed.initialRegistrationFee !== undefined ? Number(parsed.initialRegistrationFee) : event.submissionSettings?.initialRegistrationFee
+        const nextFinalFee = parsed.finalParticipationFee !== undefined ? Number(parsed.finalParticipationFee) : event.submissionSettings?.finalParticipationFee
+        if (nextInitialFee !== undefined && (!Number.isFinite(nextInitialFee) || nextInitialFee < 0 || nextInitialFee > 1000000)) {
+            throw new ApiError(400, "initialRegistrationFee must be a finite non-negative amount")
+        }
+        if (nextFinalFee !== undefined && (!Number.isFinite(nextFinalFee) || nextFinalFee < 0 || nextFinalFee > 1000000)) {
+            throw new ApiError(400, "finalParticipationFee must be a finite non-negative amount")
+        }
+        if (nextMaxSize !== undefined && (!Number.isFinite(nextMaxSize) || nextMaxSize < 1 || nextMaxSize > 50)) {
+            throw new ApiError(400, "maxSizeMB must be between 1 and 50")
+        }
         event.submissionSettings = {
-            isRequired: parsed.isRequired !== undefined ? parsed.isRequired : event.submissionSettings?.isRequired,
-            facultyNote: parsed.facultyNote !== undefined ? parsed.facultyNote : event.submissionSettings?.facultyNote,
-            maxSizeMB: parsed.maxSizeMB !== undefined ? Number(parsed.maxSizeMB) : event.submissionSettings?.maxSizeMB,
-            initialRegistrationFee: parsed.initialRegistrationFee !== undefined ? Number(parsed.initialRegistrationFee) : event.submissionSettings?.initialRegistrationFee,
-            finalParticipationFee: parsed.finalParticipationFee !== undefined ? Number(parsed.finalParticipationFee) : event.submissionSettings?.finalParticipationFee,
+            isRequired: parsed.isRequired !== undefined ? Boolean(parsed.isRequired) : event.submissionSettings?.isRequired,
+            facultyNote: parsed.facultyNote !== undefined ? String(parsed.facultyNote) : event.submissionSettings?.facultyNote,
+            maxSizeMB: nextMaxSize,
+            initialRegistrationFee: nextInitialFee,
+            finalParticipationFee: nextFinalFee,
             demoDocument: event.submissionSettings?.demoDocument || existingDemo
         }
     }

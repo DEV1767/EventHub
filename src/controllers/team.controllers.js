@@ -60,7 +60,22 @@ export const registerTeam = asyncHandler(async (req, res) => {
         department: req.user.department || ""
     }
 
-    const allMembers = [leaderMember, ...parsedMembers.filter(m => m.email !== req.user.email)]
+    const seenEmails = new Set([String(req.user.email || "").toLowerCase()])
+    const dedupedMembers = []
+    for (const m of parsedMembers) {
+        if (!m || typeof m !== "object") continue
+        const email = String(m.email || "").trim().toLowerCase()
+        if (!email || seenEmails.has(email)) continue
+        seenEmails.add(email)
+        dedupedMembers.push({
+            name: String(m.name || "").trim(),
+            email,
+            phonenumber: String(m.phonenumber || "").trim(),
+            department: String(m.department || "").trim()
+        })
+    }
+
+    const allMembers = [leaderMember, ...dedupedMembers]
     const totalTeamSize = allMembers.length
 
     if (event.participationType === "Team") {
@@ -250,30 +265,44 @@ export const registerTeam = asyncHandler(async (req, res) => {
 
     const regNumber = `REG-${Date.now().toString().slice(-6)}-${Math.floor(1000 + Math.random() * 9000)}`
 
-    const team = await Team.create({
-        eventId,
-        teamName: teamName?.trim() || `${req.user.name}'s Team`,
-        leaderId: req.user._id,
-        leaderIdCard,
-        collegename: req.user.collegename,
-        members: allMembers,
-        paymentMethod: effectiveFee > 0 ? "manual_upi" : "free",
-        amountPaid,
-        transactionId: effectiveFee > 0 && transactionId ? transactionId.trim() : undefined,
-        paymentScreenshot,
-        paymentStatus,
-        registrationStatus,
-        registrationNumber: regNumber,
-        submissionDocument,
-        submissionDriveUrl,
-        customAnswers,
-        submissionStatus,
-        winnerBankDetails: winnerBankDetailsPayload
-    })
+    const reservedEvent = await Event.findOneAndUpdate(
+        { _id: eventId, $expr: { $lt: ["$registeredCount", "$maxParticipants"] } },
+        { $inc: { registeredCount: 1 } },
+        { new: true }
+    )
+    if (!reservedEvent) {
+        throw new ApiError(400, "Event registration capacity has been reached")
+    }
 
-    await Event.findByIdAndUpdate(eventId, {
-        $inc: { registeredCount: 1 }
-    })
+    let team
+    try {
+        team = await Team.create({
+            eventId,
+            teamName: teamName?.trim() || `${req.user.name}'s Team`,
+            leaderId: req.user._id,
+            leaderIdCard,
+            collegename: req.user.collegename,
+            members: allMembers,
+            paymentMethod: effectiveFee > 0 ? "manual_upi" : "free",
+            amountPaid,
+            transactionId: effectiveFee > 0 && transactionId ? transactionId.trim() : undefined,
+            paymentScreenshot,
+            paymentStatus,
+            registrationStatus,
+            registrationNumber: regNumber,
+            submissionDocument,
+            submissionDriveUrl,
+            customAnswers,
+            submissionStatus,
+            winnerBankDetails: winnerBankDetailsPayload
+        })
+    } catch (createErr) {
+        await Event.findOneAndUpdate(
+            { _id: eventId, registeredCount: { $gt: 0 } },
+            { $inc: { registeredCount: -1 } }
+        )
+        throw createErr
+    }
 
     if (registrationStatus === "confirmed" && effectiveFee === 0 && !event.submissionSettings?.isRequired) {
         team.qrCode = await generateRegistrationQR(team._id, regNumber, eventId)
@@ -391,6 +420,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can verify payments")
     }
 
+    const previousStatus = team.paymentStatus
     team.paymentStatus = status
     team.verifiedBy = req.user._id
     team.verifiedAt = new Date()
@@ -404,6 +434,12 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     } else {
         team.registrationStatus = "cancelled"
         team.rejectionReason = rejectionReason || "Payment verification failed"
+        if (previousStatus !== "rejected") {
+            await Event.findOneAndUpdate(
+                { _id: event._id, registeredCount: { $gt: 0 } },
+                { $inc: { registeredCount: -1 } }
+            )
+        }
     }
 
     await team.save()
