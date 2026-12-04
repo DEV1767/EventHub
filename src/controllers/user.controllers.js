@@ -30,6 +30,49 @@ const cookiesOptions = {
     sameSite: process.env.NODE_ENV === "production" ? "none" : "lax"
 }
 
+const MAX_OTP_ATTEMPTS = 5
+const MAX_LOGIN_ATTEMPTS = 5
+const OTP_TTL_SECONDS = 300
+const LOGIN_LOCK_SECONDS = 900
+
+const hashOtp = (email, otp) =>
+    crypto
+        .createHmac("sha256", process.env.ACCESS_TOKEN_SECRET)
+        .update(`${String(email).toLowerCase().trim()}:${String(otp).trim()}`)
+        .digest("hex")
+
+const verifyStoredOtpOrThrow = async (email, rawOtp) => {
+    const attemptKey = `otp_attempts:${email}`
+    const otpKey = `otp:${email}`
+    const attempts = Number(await getCache(attemptKey) || 0)
+    if (attempts >= MAX_OTP_ATTEMPTS) {
+        await deleteCache(otpKey)
+        await deleteCache(attemptKey)
+        throw new ApiError(429, "Too many invalid OTP attempts. Please request a new OTP.")
+    }
+
+    const cachedHash = await getCache(otpKey)
+    if (!cachedHash) {
+        throw new ApiError(400, "OTP has expired or was not requested. Please request a new OTP.")
+    }
+
+    const providedHash = hashOtp(email, rawOtp)
+    const cachedBuf = Buffer.from(String(cachedHash), "utf8")
+    const providedBuf = Buffer.from(providedHash, "utf8")
+    const isMatch = cachedBuf.length === providedBuf.length && crypto.timingSafeEqual(cachedBuf, providedBuf)
+
+    if (!isMatch) {
+        const nextAttempts = attempts + 1
+        if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+            await deleteCache(otpKey)
+            await deleteCache(attemptKey)
+            throw new ApiError(429, "Too many invalid OTP attempts. Your OTP has been invalidated.")
+        }
+        await setCache(attemptKey, String(nextAttempts), OTP_TTL_SECONDS)
+        throw new ApiError(400, "Invalid OTP. Please check and try again.")
+    }
+}
+
 
 export const sendRegistrationOTP = asyncHandler(async (req, res) => {
     const { error, value } = SendOtpSchema.validate(req.body)
@@ -45,13 +88,13 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
     }
 
     const otp = crypto.randomInt(100000, 999999).toString()
+    const otpHash = hashOtp(email, otp)
 
-    const cached = await setCache(`otp:${email}`, otp, 600)
+    const cached = await setCache(`otp:${email}`, otpHash, OTP_TTL_SECONDS)
     if (!cached) {
         throw new ApiError(500, "Unable to save verification session in Redis. Please try again.")
     }
-
-    console.log(`[AUTH] OTP for ${email}: ${otp} (valid for 10 minutes)`)
+    await setCache(`otp_attempts:${email}`, "0", OTP_TTL_SECONDS)
 
     dispatchNotificationWithFallback({
         to: email,
@@ -61,7 +104,7 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
                 <h2 style="color: #4CAF50;">Verify Your Email</h2>
                 <p>Your one-time verification code for EventHub registration is:</p>
                 <h1 style="color: #4CAF50; letter-spacing: 6px; font-size: 32px;">${otp}</h1>
-                <p>This code will expire in <strong>10 minutes</strong>. If you did not request this, please ignore this email.</p>
+                <p>This code will expire in <strong>5 minutes</strong>. If you did not request this, please ignore this email.</p>
                 <br/>
                 <p>Best regards,<br/>EventHub Security Team</p>
             </div>
@@ -84,15 +127,7 @@ export const verifyRegistrationOTP = asyncHandler(async (req, res) => {
     }
 
     const { email, otp } = value
-
-    const cachedOtp = await getCache(`otp:${email}`)
-    if (!cachedOtp) {
-        throw new ApiError(400, "OTP has expired or was not requested. Please request a new OTP.")
-    }
-
-    if (String(cachedOtp) !== String(otp).trim()) {
-        throw new ApiError(400, "Invalid OTP. Please check and try again.")
-    }
+    await verifyStoredOtpOrThrow(email, otp)
 
     return res.status(200).json(
         new ApiResponse(200, { verified: true }, "OTP verified successfully")
@@ -106,15 +141,7 @@ export const registerUser = asyncHandler(async (req, res) => {
     }
 
     const { name, email, phonenumber, collegename, password, department, otp } = value
-
-    const cachedOtp = await getCache(`otp:${email}`)
-    if (!cachedOtp) {
-        throw new ApiError(400, "OTP has expired or was not requested. Please request a new OTP.")
-    }
-
-    if (String(cachedOtp) !== String(otp).trim()) {
-        throw new ApiError(400, "Invalid OTP. Please check and try again.")
-    }
+    await verifyStoredOtpOrThrow(email, otp)
 
     const existingUser = await User.findOne({
         $or: [{ email }, { phonenumber }]
@@ -136,6 +163,7 @@ export const registerUser = asyncHandler(async (req, res) => {
     })
 
     await deleteCache(`otp:${email}`)
+    await deleteCache(`otp_attempts:${email}`)
 
     const createdUser = await User.findById(user._id).select("-password -refreshToken")
 
@@ -151,19 +179,24 @@ export const loginUser = asyncHandler(async (req, res) => {
     }
 
     const { email, password } = value
-    const user = await User.findOne({ email }).select("+password")
-    if (!user) {
-        throw new ApiError(401, "Invalid email or password")
+    const failKey = `login_fail:${email}`
+    const failCount = Number(await getCache(failKey) || 0)
+    if (failCount >= MAX_LOGIN_ATTEMPTS) {
+        throw new ApiError(429, "Too many failed login attempts. Please try again in 15 minutes.")
     }
 
-    const isPasswordValid = await user.isPasswordCorrect(password)
-    if (!isPasswordValid) {
+    const user = await User.findOne({ email }).select("+password")
+    const isPasswordValid = user ? await user.isPasswordCorrect(password) : false
+    if (!user || !isPasswordValid) {
+        await setCache(failKey, String(failCount + 1), LOGIN_LOCK_SECONDS)
         throw new ApiError(401, "Invalid email or password")
     }
 
     if (user.accountStatus !== "active") {
         throw new ApiError(403, "Account is inactive or suspended")
     }
+
+    await deleteCache(failKey)
 
     const accessToken = user.generateAccessToken()
     const refreshToken = user.generateRefreshToken()
