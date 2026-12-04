@@ -55,7 +55,7 @@ const maskPiiOutput = (text) =>
         .replace(PHONE_REGEX, "[Contact Coordinator Desk]")
         .replace(EMAIL_REGEX, "[Official Email on Portal]")
 
-const buildStructuredEventContext = (event, notices = [], qdrantChunks = []) => {
+const buildStructuredEventContext = (event, notices = [], knowledgeChunks = []) => {
     const parts = [
         `Event Title: ${event.title || "Campus Event"}`,
         `Category: ${event.category || "General"}`,
@@ -103,8 +103,8 @@ const buildStructuredEventContext = (event, notices = [], qdrantChunks = []) => 
         )
     }
 
-    if (qdrantChunks.length > 0) {
-        parts.push("Indexed Guideline Excerpts:\n" + qdrantChunks.join("\n---\n"))
+    if (knowledgeChunks.length > 0) {
+        parts.push("Knowledge Base Document Excerpts:\n" + knowledgeChunks.join("\n---\n"))
     }
 
     return parts.join("\n")
@@ -189,25 +189,51 @@ export const generateNodeRagAnswer = async ({ event, query, db }) => {
         })
 
         let notices = []
+        let mongoDocChunks = []
         try {
             if (db) {
-                notices = await db
-                    .collection("event_notices")
-                    .find({ eventId: eventIdStr })
-                    .sort({ createdAt: -1 })
-                    .limit(10)
-                    .toArray()
+                const [noticeRows, docRows] = await Promise.all([
+                    db.collection("event_notices")
+                        .find({ eventId: eventIdStr })
+                        .sort({ createdAt: -1 })
+                        .limit(15)
+                        .toArray(),
+                    db.collection("event_documents")
+                        .find({ eventId: eventIdStr })
+                        .sort({ createdAt: -1 })
+                        .limit(10)
+                        .toArray()
+                ])
+                notices = noticeRows
+                const terms = guard.query.toLowerCase().split(/\s+/).filter(w => w.length > 2)
+                const allPdfChunks = docRows.flatMap(doc =>
+                    Array.isArray(doc.chunks)
+                        ? doc.chunks.map(c => `[Document: ${doc.title || doc.filename || "Guideline"}]\n${c}`)
+                        : []
+                )
+                mongoDocChunks = allPdfChunks
+                    .map(text => {
+                        const lower = text.toLowerCase()
+                        const score = terms.reduce((acc, term) => acc + (lower.includes(term) ? 1 : 0), 0)
+                        return { text, score }
+                    })
+                    .sort((a, b) => b.score - a.score)
+                    .slice(0, 6)
+                    .map(item => item.text)
             }
         } catch {
             notices = []
+            mongoDocChunks = []
         }
 
         const qdrantChunks = await fetchQdrantChunks(eventIdStr, guard.query)
-        const rawContext = buildStructuredEventContext(event, notices, qdrantChunks)
+        const combinedChunks = [...qdrantChunks, ...mongoDocChunks].slice(0, 8)
+        const rawContext = buildStructuredEventContext(event, notices, combinedChunks)
         retrieverSpan.finish({
             outputs: {
                 noticesCount: notices.length,
                 qdrantChunksCount: qdrantChunks.length,
+                mongoDocChunksCount: mongoDocChunks.length,
                 contextLength: rawContext.length
             }
         })
@@ -271,7 +297,7 @@ export const generateNodeRagAnswer = async ({ event, query, db }) => {
 
         const result = {
             answer: maskPiiOutput(rawAnswer),
-            source: qdrantChunks.length > 0 ? "EventHub RAG (Qdrant + MongoDB)" : "EventHub AI Knowledge Base",
+            source: combinedChunks.length > 0 ? "EventHub RAG Knowledge Base" : "EventHub AI Knowledge Base",
             event: {
                 id: event._id,
                 title: event.title,

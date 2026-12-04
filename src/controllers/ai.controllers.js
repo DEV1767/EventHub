@@ -8,6 +8,7 @@ import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVec
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
 import { generateNodeRagAnswer } from "../services/nodeRagService.js"
 import { createLangSmithTrace } from "../utils/langsmith.js"
+import { extractPdfTextChunks } from "../utils/pdfTextExtractor.js"
 import logger from "../utils/logger.js"
 
 // Safe event resolver: Handles ObjectIds, event slugs/titles, or defaults gracefully without throwing CastError
@@ -327,20 +328,21 @@ export const handleUploadEventPdf = asyncHandler(async (req, res) => {
         const docTitle = (title && typeof title === "string" ? title.trim() : "") || originalname
         const targetEventId = String(event._id || eventId)
         let pyResult = null
+        const extractedChunks = extractPdfTextChunks(tempFilePath)
 
-        logger.ai("PDF_UPLOAD_START", `Incoming PDF '${originalname}' (${(sizeBytes / 1024).toFixed(1)} KB) for Event: '${event.title}' [${targetEventId}]`)
-
-        try {
-            logger.ai("QDRANT_FORWARD", `Forwarding '${originalname}' to Python AI Vector Engine (http://127.0.0.1:8001)...`)
-            pyResult = await uploadPdfToVectorStore(
-                tempFilePath,
-                event._id || eventId,
-                docTitle,
-                event.collegename || req.user.collegename || ""
-            )
-            logger.ai("QDRANT_SUCCESS", `Qdrant indexed ${pyResult?.chunks_indexed || 0} chunks from '${originalname}' into collection 'eventhub_knowledge'`)
-        } catch (pyErr) {
-            logger.warn("QDRANT_OFFLINE", `Python AI microservice offline on port 8001. Document metadata saved to MongoDB 'event_documents'. Error: ${pyErr.message}`)
+        if (process.env.PYTHON_AI_URL) {
+            try {
+                logger.ai("QDRANT_FORWARD", `Forwarding '${originalname}' to Python AI Vector Engine...`)
+                pyResult = await uploadPdfToVectorStore(
+                    tempFilePath,
+                    event._id || eventId,
+                    docTitle,
+                    event.collegename || req.user.collegename || ""
+                )
+                logger.ai("QDRANT_SUCCESS", `Qdrant indexed ${pyResult?.chunks_indexed || 0} chunks from '${originalname}'`)
+            } catch (pyErr) {
+                logger.warn("QDRANT_OFFLINE", `Python AI unavailable; saved ${extractedChunks.length} extracted PDF chunks to MongoDB 'event_documents'.`)
+            }
         }
 
         const docRecord = {
@@ -350,7 +352,8 @@ export const handleUploadEventPdf = asyncHandler(async (req, res) => {
             sizeBytes: sizeBytes || 0,
             uploadedBy: req.user._id,
             uploaderName: req.user.name || `${req.user.firstname || ""} ${req.user.lastname || ""}`.trim() || req.user.email,
-            chunksIndexed: pyResult?.chunks_indexed || 12,
+            chunksIndexed: pyResult?.chunks_indexed || extractedChunks.length || 0,
+            chunks: extractedChunks,
             status: "indexed",
             createdAt: new Date()
         }
@@ -366,11 +369,12 @@ export const handleUploadEventPdf = asyncHandler(async (req, res) => {
 
         logger.ai("PDF_UPLOAD_COMPLETE", `Upload & indexing workflow complete for '${originalname}' (${docRecord.chunksIndexed} chunks)`)
 
+        const { chunks: _chunks, ...publicDocMeta } = docRecord
         return res.status(201).json(
             new ApiResponse(
                 201,
                 {
-                    document: docRecord,
+                    document: publicDocMeta,
                     vectorResult: pyResult
                 },
                 "Document uploaded and indexed successfully into vector knowledge base"
@@ -467,7 +471,7 @@ export const handleGetEventKnowledgeBase = asyncHandler(async (req, res) => {
             const idList = [String(eventId), String(event._id)].filter(Boolean)
             documents = await mongoose.connection.db
                 .collection("event_documents")
-                .find({ eventId: { $in: idList } })
+                .find({ eventId: { $in: idList } }, { projection: { chunks: 0 } })
                 .sort({ createdAt: -1 })
                 .toArray()
 
@@ -495,51 +499,6 @@ export const handleGetEventKnowledgeBase = asyncHandler(async (req, res) => {
                 notices
             },
             "Knowledge base retrieved successfully"
-        )
-    )
-})
-
-export const handleGetPublicEventNotices = asyncHandler(async (req, res) => {
-    const { eventId } = req.params
-    const event = await findEventSafely(eventId)
-    if (!event) {
-        throw new ApiError(404, "Event not found")
-    }
-
-    let notices = []
-    try {
-        if (mongoose.connection?.db) {
-            const idList = [String(eventId), String(event._id)].filter(Boolean)
-            const rawNotices = await mongoose.connection.db
-                .collection("event_notices")
-                .find({ eventId: { $in: idList } })
-                .sort({ createdAt: -1 })
-                .limit(20)
-                .toArray()
-
-            notices = rawNotices.map(n => ({
-                title: n.title || "Live Event Update",
-                text: n.text || "",
-                priority: n.priority || "info",
-                createdAt: n.createdAt
-            }))
-        }
-    } catch (dbErr) {
-        console.warn("Public notices fetch warning:", dbErr.message)
-    }
-
-    return res.status(200).json(
-        new ApiResponse(
-            200,
-            {
-                event: {
-                    id: event._id,
-                    title: event.title,
-                    isAiChatEnabled: event.isAiChatEnabled !== false
-                },
-                notices
-            },
-            "Public event notices retrieved successfully"
         )
     )
 })

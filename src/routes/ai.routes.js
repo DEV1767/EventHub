@@ -5,7 +5,6 @@ import {
     handleUploadEventPdf,
     handleSyncEventNotice,
     handleGetEventKnowledgeBase,
-    handleGetPublicEventNotices,
     handleToggleAiChat
 } from "../controllers/ai.controllers.js"
 import { verifyJWT } from "../middlewares/auth.middleware.js"
@@ -18,9 +17,8 @@ import {
 
 const router = Router()
 
-// Public / Student RAG Chatbot & Live Event Notices
+// Public / Student RAG Chatbot (reads knowledge base internally server-side)
 router.route("/rag/chat").post(ragChatRateLimiter, handleRagChat)
-router.route("/documents/notices/:eventId").get(ragChatRateLimiter, handleGetPublicEventNotices)
 
 // Faculty / Coordinator AI Operations Agent
 router.route("/agent/query").post(verifyJWT, aiOpsRateLimiter, handleAgentQuery)
