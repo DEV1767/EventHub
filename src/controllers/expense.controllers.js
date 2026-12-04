@@ -370,31 +370,71 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
         )
     }
 
-    const finalAmount = Number(approvedAmount) > 0 ? Number(approvedAmount) : expense.requestedAmount
+    const rawApproved = (approvedAmount !== undefined && approvedAmount !== null && approvedAmount !== "")
+        ? Number(approvedAmount)
+        : Number(expense.requestedAmount)
 
-    let categoryDoc = event.budget?.categories?.find(c => c.name === expense.category)
-    if (categoryDoc) {
-        categoryDoc.spentAmount = (categoryDoc.spentAmount || 0) + finalAmount
+    if (!Number.isFinite(rawApproved) || rawApproved <= 0 || rawApproved > Number(expense.requestedAmount)) {
+        throw new ApiError(400, "Approved amount must be finite, greater than 0, and cannot exceed requested amount")
     }
-    event.budget.totalSpent = (event.budget.totalSpent || 0) + finalAmount
-    await event.save()
+    const finalAmount = Math.round(rawApproved * 100) / 100
 
-    expense.approvalStatus = "approved"
-    expense.approvedAmount = finalAmount
-    expense.approvedBy = req.user._id
-    expense.approvedAt = new Date()
-    expense.rejectionReason = ""
-    await expense.save()
+    const catIndex = (event.budget?.categories || []).findIndex(c => c.name === expense.category)
+    const budgetInc = { "budget.totalSpent": finalAmount }
+    if (catIndex >= 0) {
+        budgetInc[`budget.categories.${catIndex}.spentAmount`] = finalAmount
+    }
 
-    const catAllocated = categoryDoc?.allocatedAmount || 0
-    const catSpent = categoryDoc?.spentAmount || 0
+    const updatedEvent = await Event.findOneAndUpdate(
+        {
+            _id: event._id,
+            $expr: {
+                $lte: [
+                    { $add: [{ $ifNull: ["$budget.totalSpent", 0] }, finalAmount] },
+                    { $ifNull: ["$budget.totalAllocated", 0] }
+                ]
+            }
+        },
+        { $inc: budgetInc },
+        { new: true }
+    )
+    if (!updatedEvent) {
+        throw new ApiError(400, "Approval exceeds event remaining allocated budget")
+    }
+
+    const updatedExpense = await Expense.findOneAndUpdate(
+        { _id: expense._id, approvalStatus: "pending" },
+        {
+            $set: {
+                approvalStatus: "approved",
+                approvedAmount: finalAmount,
+                approvedBy: req.user._id,
+                approvedAt: new Date(),
+                rejectionReason: ""
+            }
+        },
+        { new: true }
+    )
+    if (!updatedExpense) {
+        // Roll back budget reservation if expense was approved concurrently
+        const rollbackInc = { "budget.totalSpent": -finalAmount }
+        if (catIndex >= 0) {
+            rollbackInc[`budget.categories.${catIndex}.spentAmount`] = -finalAmount
+        }
+        await Event.findByIdAndUpdate(event._id, { $inc: rollbackInc })
+        throw new ApiError(409, "Expense claim has already been processed")
+    }
+
+    const updatedCatDoc = catIndex >= 0 ? updatedEvent.budget?.categories?.[catIndex] : null
+    const catAllocated = updatedCatDoc?.allocatedAmount || 0
+    const catSpent = updatedCatDoc?.spentAmount || 0
     const isCategoryWarning = catAllocated > 0 && (catSpent / catAllocated) >= 0.9
 
     return res.status(200).json(
         new ApiResponse(
             200,
             {
-                expense,
+                expense: updatedExpense,
                 categoryUtilization: {
                     category: expense.category,
                     allocated: catAllocated,
