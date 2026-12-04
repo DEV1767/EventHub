@@ -23,7 +23,7 @@ services:
       - key: ACCESS_TOKEN_SECRET
         sync: false
       - key: ACCESS_TOKEN_EXPIRY
-        value: 15m
+        value: 1h
       - key: REFRESH_TOKEN_SECRET
         sync: false
       - key: REFRESH_TOKEN_EXPIRY

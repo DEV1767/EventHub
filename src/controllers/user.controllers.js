@@ -30,6 +30,16 @@ const cookiesOptions = {
     sameSite: process.env.NODE_ENV === "production" ? "none" : "lax"
 }
 
+const accessCookieOptions = {
+    ...cookiesOptions,
+    maxAge: 60 * 60 * 1000
+}
+
+const refreshCookieOptions = {
+    ...cookiesOptions,
+    maxAge: 7 * 24 * 60 * 60 * 1000
+}
+
 const MAX_OTP_ATTEMPTS = 5
 const MAX_LOGIN_ATTEMPTS = 5
 const OTP_TTL_SECONDS = 300
@@ -208,9 +218,9 @@ export const loginUser = asyncHandler(async (req, res) => {
 
     return res
         .status(200)
-        .cookie("accessToken", accessToken, cookiesOptions)
-        .cookie("token", accessToken, cookiesOptions)
-        .cookie("refreshToken", refreshToken, cookiesOptions)
+        .cookie("accessToken", accessToken, accessCookieOptions)
+        .cookie("token", accessToken, accessCookieOptions)
+        .cookie("refreshToken", refreshToken, refreshCookieOptions)
         .json(
             new ApiResponse(
                 200,
@@ -250,7 +260,7 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
     try {
         const decodedToken = jwt.verify(incomingRefreshToken, process.env.REFRESH_TOKEN_SECRET)
         const user = await User.findById(decodedToken?._id).select("+refreshToken")
-        if (!user) {
+        if (!user || user.accountStatus !== "active") {
             throw new ApiError(401, "Invalid refresh token")
         }
 
@@ -266,9 +276,9 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
 
         return res
             .status(200)
-            .cookie("accessToken", newAccessToken, cookiesOptions)
-            .cookie("token", newAccessToken, cookiesOptions)
-            .cookie("refreshToken", newRefreshToken, cookiesOptions)
+            .cookie("accessToken", newAccessToken, accessCookieOptions)
+            .cookie("token", newAccessToken, accessCookieOptions)
+            .cookie("refreshToken", newRefreshToken, refreshCookieOptions)
             .json(
                 new ApiResponse(
                     200,

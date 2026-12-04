@@ -182,7 +182,7 @@ Userschema.methods.generateAccessToken = function () {
             role: this.role
         },
         process.env.ACCESS_TOKEN_SECRET,
-        { expiresIn: process.env.ACCESS_TOKEN_EXPIRY }
+        { expiresIn: process.env.ACCESS_TOKEN_EXPIRY || "1h" }
     )
 
 }
@@ -197,7 +197,7 @@ Userschema.methods.generateRefreshToken = function () {
             email: this.email
         },
         process.env.REFRESH_TOKEN_SECRET,
-        { expiresIn: process.env.REFRESH_TOKEN_EXPIRY }
+        { expiresIn: process.env.REFRESH_TOKEN_EXPIRY || "7d" }
     )
 
 }
