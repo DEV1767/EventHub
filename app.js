@@ -29,21 +29,32 @@ import { sanitizeNoSqlInputs } from "./src/middlewares/sanitize.middleware.js"
 const app = express()
 app.set("trust proxy", 1)
 
+const envOrigins = (process.env.CORS_ORIGIN || "")
+    .split(",")
+    .map(origin => origin.trim().replace(/\/$/, ""))
+    .filter(origin => origin && origin !== "*")
+
+const isProd = process.env.NODE_ENV === "production"
+
 const allowedOrigins = [
-    process.env.CORS_ORIGIN,
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174",
-    "http://localhost:3000",
-    "https://eduhub-eta-coral.vercel.app"
+    ...envOrigins,
+    ...(isProd ? [] : [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+        "http://localhost:3000"
+    ]),
+    "https://eduhub-eta-coral.vercel.app",
+    "https://eventhub-eight-delta.vercel.app"
 ].filter(Boolean)
 
 app.use(helmet())
 app.use(
     cors({
         origin: (origin, callback) => {
-            if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes("*") || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+            const isLocalOrigin = !isProd && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin || "")
+            if (!origin || allowedOrigins.includes(origin) || isLocalOrigin) {
                 callback(null, true)
             } else {
                 callback(null, false)
