@@ -17,7 +17,7 @@ import {
     getTeamWinnerBankDetails
 } from "../controllers/team.controllers.js"
 import { verifyJWT } from "../middlewares/auth.middleware.js"
-import { upload } from "../middlewares/multer.middlewares.js"
+import { upload, uploadImageOrPdf } from "../middlewares/multer.middlewares.js"
 import { uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
 
 const router = Router()
@@ -50,7 +50,7 @@ router.route("/:teamId/review-submission")
     .patch(verifyJWT, reviewTeamSubmission)
 
 router.route("/:teamId/final-payment")
-    .post(verifyJWT, uploadRateLimiter, upload.single("paymentScreenshot"), submitFinalPayment)
+    .post(verifyJWT, uploadRateLimiter, uploadImageOrPdf.single("paymentScreenshot"), submitFinalPayment)
 
 router.route("/:teamId/verify-final-payment")
     .patch(verifyJWT, verifyFinalPayment)

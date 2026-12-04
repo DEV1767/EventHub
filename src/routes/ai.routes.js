@@ -8,7 +8,7 @@ import {
     handleToggleAiChat
 } from "../controllers/ai.controllers.js"
 import { verifyJWT } from "../middlewares/auth.middleware.js"
-import { upload } from "../middlewares/multer.middlewares.js"
+import { uploadPdf } from "../middlewares/multer.middlewares.js"
 import {
     ragChatRateLimiter,
     aiOpsRateLimiter,
@@ -24,7 +24,7 @@ router.route("/rag/chat").post(ragChatRateLimiter, handleRagChat)
 router.route("/agent/query").post(verifyJWT, aiOpsRateLimiter, handleAgentQuery)
 
 // Faculty / Coordinator Vector RAG Document Upload & Event-Day Updates
-router.route("/documents/upload-pdf").post(verifyJWT, uploadRateLimiter, upload.single("file"), handleUploadEventPdf)
+router.route("/documents/upload-pdf").post(verifyJWT, uploadRateLimiter, uploadPdf.single("file"), handleUploadEventPdf)
 router.route("/documents/sync-notice").post(verifyJWT, aiOpsRateLimiter, handleSyncEventNotice)
 router.route("/documents/knowledge/:eventId").get(verifyJWT, handleGetEventKnowledgeBase)
 router.route("/settings/toggle-chat").post(verifyJWT, aiOpsRateLimiter, handleToggleAiChat)

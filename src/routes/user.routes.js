@@ -17,7 +17,7 @@ import {
     createPrivilegedUser
 } from "../controllers/user.controllers.js"
 import { verifyJWT, authorizeRoles } from "../middlewares/auth.middleware.js"
-import { upload } from "../middlewares/multer.middlewares.js"
+import { uploadImage, uploadImageOrPdf } from "../middlewares/multer.middlewares.js"
 import { authRateLimiter, uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
 
 const router = Router()
@@ -33,8 +33,8 @@ router.route("/reset-password/:token").post(authRateLimiter, resetPassword)
 router.route("/logout").post(verifyJWT, logoutUser)
 router.route("/me").get(verifyJWT, getCurrentUser)
 router.route("/profile").patch(verifyJWT, updateUserProfile)
-router.route("/avatar").patch(verifyJWT,uploadRateLimiter, upload.single("profilePicture"), updateProfilePicture)
-router.route("/id-card").patch(verifyJWT, uploadRateLimiter, upload.single("idCard"), updateIdCard)
+router.route("/avatar").patch(verifyJWT,uploadRateLimiter, uploadImage.single("profilePicture"), updateProfilePicture)
+router.route("/id-card").patch(verifyJWT, uploadRateLimiter, uploadImageOrPdf.single("idCard"), updateIdCard)
 router.route("/change-password").post(verifyJWT, authRateLimiter, changeCurrentPassword)
 router.route("/onboard-coordinator").post(verifyJWT, authRateLimiter, onboardCoordinator)
 router.route("/admin/staff").post(verifyJWT, authorizeRoles("admin"), createPrivilegedUser)

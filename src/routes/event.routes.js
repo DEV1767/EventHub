@@ -18,7 +18,7 @@ import {
     syncEventToAi
 } from "../controllers/event.controllers.js"
 import { verifyJWT, authorizeRoles } from "../middlewares/auth.middleware.js";
-import { upload } from "../middlewares/multer.middlewares.js"
+import { upload, uploadPdf } from "../middlewares/multer.middlewares.js"
 import { uploadRateLimiter, aiOpsRateLimiter, analyticsRateLimiter } from "../middlewares/rateLimiter.middlewares.js";
 
 const router = Router()
@@ -61,7 +61,7 @@ router.route("/:id/mentors/:mentorId")
     .delete(verifyJWT, removeMentor)
 
 router.route("/:id/ai-documents")
-    .post(verifyJWT, uploadRateLimiter, upload.single("document"), uploadEventDocument)
+    .post(verifyJWT, uploadRateLimiter, uploadPdf.single("document"), uploadEventDocument)
 
 router.route("/:id/ai-sync")
     .post(verifyJWT, aiOpsRateLimiter, syncEventToAi)
