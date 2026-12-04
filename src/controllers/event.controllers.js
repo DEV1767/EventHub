@@ -12,6 +12,7 @@ import { generateInvitationCode, hashToken } from "../utils/Invitationutils.js"
 import { createEventSchema } from "../validators/joi.validators.js"
 import { uploadPdfToVectorStore, syncEventToVectorStore } from "../utils/aiClient.js"
 import { findEventSafely } from "./ai.controllers.js"
+import { assertEventAccess, isSameCollege } from "../utils/accessControl.js"
 
 // Ensure Mongoose accepts all domain event categories in memory without modifying model files
 Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
@@ -439,8 +440,8 @@ export const updateEvent = asyncHandler(async (req, res) => {
     }
 
     const isOwner = event.createdBy && event.createdBy.toString() === req.user._id.toString()
-    const isSameCollegeFaculty = ["faculty", "admin", "principal"].includes(req.user.role) &&
-        (!event.collegename || !req.user.collegename || event.collegename.toLowerCase() === req.user.collegename.toLowerCase())
+    const isSameCollegeFaculty = ["faculty", "principal"].includes(req.user.role) &&
+        isSameCollege(event.collegename, req.user.collegename)
 
     if (!isOwner && !isSameCollegeFaculty && req.user.role !== "admin") {
         throw new ApiError(403, "You do not have permission to update this event")
@@ -800,9 +801,16 @@ export const getEventCoordinators = asyncHandler(async (req, res) => {
     const { id } = req.params
 
     const event = await findEventSafely(id)
-    const targetEventId = event ? event._id : id
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
 
-    const coordinators = await Coordinator.find({ eventId: targetEventId })
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        errorMessage: "Access denied: Insufficient permissions to view event coordinators"
+    })
+
+    const coordinators = await Coordinator.find({ eventId: event._id })
         .populate("userId", "name email phonenumber department collegename profilePicture")
         .sort({ createdAt: -1 })
 

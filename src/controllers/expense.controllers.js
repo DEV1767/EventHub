@@ -8,6 +8,7 @@ import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { qstashClient } from "../config/qstash.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
+import { isSameCollege } from "../utils/accessControl.js"
 
 export const submitExpenseClaim = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -204,8 +205,8 @@ export const getEventExpenses = asyncHandler(async (req, res) => {
             userId: req.user._id,
             invitationStatus: { $in: ["accepted", "pending"] }
         })
-    const isPrincipal = req.user.role === "principal" && req.user.collegename === event.collegename
-    const isCollegeFaculty = req.user.role === "faculty" && req.user.collegename === event.collegename
+    const isPrincipal = req.user.role === "principal" && isSameCollege(req.user.collegename, event.collegename)
+    const isCollegeFaculty = req.user.role === "faculty" && isSameCollege(req.user.collegename, event.collegename)
     const isAdmin = req.user.role === "admin"
 
     if (!isCreator && !isCoordinator && !isPrincipal && !isAdmin && !isCollegeFaculty) {
@@ -346,7 +347,7 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
     const event = expense.eventId
     const userRole = req.user.role
     const isAssignedFaculty = userRole === "faculty" && expense.facultyId.toString() === req.user._id.toString()
-    const isAssignedPrincipal = userRole === "principal" && expense.collegename === req.user.collegename
+    const isAssignedPrincipal = userRole === "principal" && isSameCollege(expense.collegename, req.user.collegename)
     const isAdmin = userRole === "admin"
 
     if (expense.assignedApproverRole === "faculty" && !isAssignedFaculty && !isAdmin) {
@@ -423,6 +424,10 @@ export const settleExpensePayment = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Expense claim not found")
     }
 
+    if (req.user.role !== "admin" && !isSameCollege(expense.collegename, req.user.collegename)) {
+        throw new ApiError(403, "Access denied: Cannot settle expenses from another institution")
+    }
+
     if (expense.approvalStatus !== "approved") {
         throw new ApiError(400, "Only approved expense claims can be marked as settled")
     }
@@ -455,6 +460,13 @@ export const getExpenseById = asyncHandler(async (req, res) => {
 
     if (!expense) {
         throw new ApiError(404, "Expense claim not found")
+    }
+
+    const isOwner = expense.coordinatorId?._id?.toString() === req.user._id.toString()
+    const isAssignedFaculty = req.user.role === "faculty" && expense.facultyId?.toString() === req.user._id.toString()
+    const isSameCollegePrincipal = req.user.role === "principal" && isSameCollege(expense.collegename, req.user.collegename)
+    if (req.user.role !== "admin" && !isOwner && !isAssignedFaculty && !isSameCollegePrincipal) {
+        throw new ApiError(403, "Access denied: Insufficient permissions to view this expense")
     }
 
     const ocrTotal = expense.invoiceDetails?.totalAmount || 0

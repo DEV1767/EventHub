@@ -11,6 +11,7 @@ import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
+import { isSameCollege } from "../utils/accessControl.js"
 
 export const registerTeam = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -647,9 +648,11 @@ export const getTeamQrPass = asyncHandler(async (req, res) => {
     const isMember = (team.members || []).some(
         m => (m.userId && m.userId.toString() === req.user._id.toString()) || m.email === req.user.email
     )
-    const isStaffOrAdmin = ["faculty", "principal", "admin"].includes(req.user.role)
+    const isSameCollegeStaff = ["faculty", "principal"].includes(req.user.role) &&
+        isSameCollege(team.eventId?.collegename, req.user.collegename)
+    const isAdmin = req.user.role === "admin"
 
-    if (!isLeader && !isMember && !isStaffOrAdmin) {
+    if (!isLeader && !isMember && !isSameCollegeStaff && !isAdmin) {
         throw new ApiError(403, "Access denied: You are not a member of this team")
     }
 
