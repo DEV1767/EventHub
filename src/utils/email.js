@@ -45,8 +45,12 @@ const sendViaResend = async ({ to, subject, html }) => {
     return { success: true, provider: "resend", messageId: data?.id }
 }
 
+const getBrevoApiKey = () => (process.env.BREVO_API_KEY || process.env.BRAVO_API_KEY || "").trim()
+const getResendApiKey = () => (process.env.RESEND_API_KEY || "").trim()
+const getEmailWebhookUrl = () => (process.env.EMAIL_WEBHOOK_URL || "").trim()
+
 const sendViaBrevo = async ({ to, subject, html }) => {
-    const senderEmail = process.env.BREVO_SENDER_EMAIL || process.env.APP_EMAIL
+    const senderEmail = (process.env.BREVO_SENDER_EMAIL || process.env.APP_EMAIL || "").trim()
     if (!senderEmail) {
         throw new Error("APP_EMAIL or BREVO_SENDER_EMAIL is required for Brevo delivery")
     }
@@ -54,7 +58,7 @@ const sendViaBrevo = async ({ to, subject, html }) => {
     const response = await fetch("https://api.brevo.com/v3/smtp/email", {
         method: "POST",
         headers: {
-            "api-key": process.env.BREVO_API_KEY,
+            "api-key": getBrevoApiKey(),
             "Content-Type": "application/json"
         },
         body: JSON.stringify({
@@ -102,15 +106,24 @@ const sendViaWebhook = async ({ to, subject, html }) => {
     return { success: true, provider: "webhook" }
 }
 
+const activeEmailProvider = getResendApiKey()
+    ? "Resend HTTPS API"
+    : getBrevoApiKey()
+        ? "Brevo HTTPS API"
+        : getEmailWebhookUrl()
+            ? "HTTPS Email Webhook"
+            : "SMTP fallback (blocked on Render Free)"
+console.log(`[EMAIL] Active delivery provider: ${activeEmailProvider}`)
+
 export const sendDirectEmail = async ({ to, subject, html }) => {
     try {
-        if (process.env.RESEND_API_KEY) {
+        if (getResendApiKey()) {
             return await sendViaResend({ to, subject, html })
         }
-        if (process.env.BREVO_API_KEY) {
+        if (getBrevoApiKey()) {
             return await sendViaBrevo({ to, subject, html })
         }
-        if (process.env.EMAIL_WEBHOOK_URL) {
+        if (getEmailWebhookUrl()) {
             return await sendViaWebhook({ to, subject, html })
         }
 
