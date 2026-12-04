@@ -14,6 +14,12 @@ from langgraph.prebuilt import create_react_agent
 from langgraph.checkpoint.memory import MemorySaver
 
 try:
+    from langsmith import traceable
+except ImportError:
+    def traceable(*args, **kwargs):
+        return lambda fn: fn
+
+try:
     from guardrails import GuardrailEngine
 except ImportError:
     from python_ai.guardrails import GuardrailEngine
@@ -38,6 +44,7 @@ class EventOperationsAgent:
         self.memory = MemorySaver()
         self.system_prompt = OPERATIONS_AGENT_SYSTEM_PROMPT
 
+    @traceable(name="eventhub_python_agent", run_type="chain")
     def ask(self, event_id: str, query: str, thread_id: str = "default_session") -> str:
         is_safe, message = GuardrailEngine.guard_agent_input(event_id, query)
         if not is_safe:
@@ -52,7 +59,15 @@ class EventOperationsAgent:
         )
 
         scoped_thread = f"{event_id}:{thread_id}"
-        config = {"configurable": {"thread_id": scoped_thread}}
+        config = {
+            "configurable": {"thread_id": scoped_thread},
+            "run_name": "EventHub_Operations_Agent",
+            "tags": ["agent", "operations", "openai/gpt-oss-20b"],
+            "metadata": {
+                "event_id": str(event_id),
+                "thread_id": scoped_thread
+            }
+        }
 
         response = graph.invoke(
             {"messages": [HumanMessage(content=f"<user_query>\n{message.replace('<user_query>', '').replace('</user_query>', '')}\n</user_query>")]},

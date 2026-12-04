@@ -36,10 +36,20 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_RAG_MODEL
+        value: openai/gpt-oss-20b
       - key: QDRANT_URL
         sync: false
       - key: QDRANT_API_KEY
         sync: false
+      - key: LANGSMITH_TRACING
+        value: "true"
+      - key: LANGSMITH_API_KEY
+        sync: false
+      - key: LANGSMITH_PROJECT
+        value: eventhub-ai
+      - key: LANGSMITH_ENDPOINT
+        value: https://api.smith.langchain.com
       - key: BREVO_API_KEY
         sync: false
       - key: RESEND_API_KEY
@@ -90,7 +100,17 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_RAG_MODEL
+        value: openai/gpt-oss-20b
       - key: QDRANT_URL
         sync: false
       - key: QDRANT_API_KEY
         sync: false
+      - key: LANGSMITH_TRACING
+        value: "true"
+      - key: LANGSMITH_API_KEY
+        sync: false
+      - key: LANGSMITH_PROJECT
+        value: eventhub-ai
+      - key: LANGSMITH_ENDPOINT
+        value: https://api.smith.langchain.com

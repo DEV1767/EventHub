@@ -7,6 +7,7 @@ import Coordinator from "../models/coordinator.models.js"
 import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
 import { generateNodeRagAnswer } from "../services/nodeRagService.js"
+import { createLangSmithTrace } from "../utils/langsmith.js"
 import logger from "../utils/logger.js"
 
 // Safe event resolver: Handles ObjectIds, event slugs/titles, or defaults gracefully without throwing CastError
@@ -274,7 +275,26 @@ export const handleAgentQuery = asyncHandler(async (req, res) => {
 
     // High-performance deterministic Mongoose Operations Engine (PRD 3.2, 7.2)
     if (!result) {
-        result = await executeOperationsAgentQuery(realEventId, query.trim())
+        const agentTrace = createLangSmithTrace({
+            name: "eventhub_node_ops_agent",
+            runType: "chain",
+            inputs: { eventId: realEventId, query: query.trim(), userRole: req.user.role },
+            tags: ["agent", "node-ops-agent"],
+            metadata: { eventId: realEventId, eventTitle: event.title || "" }
+        })
+        try {
+            result = await executeOperationsAgentQuery(realEventId, query.trim())
+            const toolSpan = agentTrace.startChild({
+                name: result?.toolUsed || "operations_tool",
+                runType: "tool",
+                inputs: { eventId: realEventId, query: query.trim() }
+            })
+            toolSpan.finish({ outputs: { answer: result?.answer || "" } })
+            agentTrace.finish({ outputs: { answer: result?.answer || "", toolUsed: result?.toolUsed || "" } })
+        } catch (agentErr) {
+            agentTrace.finish({ error: agentErr?.message || "Agent execution error" })
+            throw agentErr
+        }
     }
 
     return res.status(200).json(

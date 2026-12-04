@@ -22,6 +22,12 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_groq import ChatGroq
 
 try:
+    from langsmith import traceable
+except ImportError:
+    def traceable(*args, **kwargs):
+        return lambda fn: fn
+
+try:
     from guardrails import GuardrailEngine
 except ImportError:
     from python_ai.guardrails import GuardrailEngine
@@ -116,8 +122,10 @@ class AdvanceEventRAG:
 
         instance = cls(documents=docs, qdrant_retriever=scoped_retriever)
         instance.event_title = event.get("title", "Event")
+        instance.event_id = str(event_id)
         return instance
 
+    @traceable(name="eventhub_python_rag", run_type="chain")
     def ask(self, query: str, event_title: str = "") -> str:
         if not event_title and hasattr(self, "event_title"):
             event_title = self.event_title
@@ -126,7 +134,16 @@ class AdvanceEventRAG:
         if not is_safe:
             return message
 
-        relevant_docs = self.final_retriever.invoke(query)
+        trace_config = {
+            "run_name": "EventHub_Python_RAG",
+            "tags": ["rag", "student-chat", "openai/gpt-oss-20b"],
+            "metadata": {
+                "event_id": getattr(self, "event_id", ""),
+                "event_title": event_title
+            }
+        }
+
+        relevant_docs = self.final_retriever.invoke(query, config=trace_config)
         if not relevant_docs:
             return EVENT_RAG_EMPTY_CONTEXT_FALLBACK
 
@@ -136,10 +153,13 @@ class AdvanceEventRAG:
 
         system_msg = EVENT_RAG_PROMPT_TEMPLATE.format(event_title=event_title)
         human_msg = f"<context>\n{safe_context}\n</context>\n\n<user_query>\n{safe_query}\n</user_query>"
-        raw_msg = self.llm.invoke([
-            SystemMessage(content=system_msg),
-            HumanMessage(content=human_msg)
-        ])
+        raw_msg = self.llm.invoke(
+            [
+                SystemMessage(content=system_msg),
+                HumanMessage(content=human_msg)
+            ],
+            config=trace_config
+        )
         raw_answer = raw_msg.content if hasattr(raw_msg, "content") else str(raw_msg)
 
         return GuardrailEngine.mask_pii_output(raw_answer)

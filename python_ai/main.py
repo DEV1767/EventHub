@@ -19,6 +19,9 @@ from dotenv import load_dotenv, find_dotenv
 
 load_dotenv(find_dotenv())
 
+from langsmith_config import configure_langsmith
+langsmith_enabled = configure_langsmith()
+
 from Rag_services.loader import EventDocumentLoader
 from Rag_services.vector_store import QdrantVectorService
 from Rag_services.hybrid_retriver import AdvanceEventRAG
