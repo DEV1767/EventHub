@@ -7,9 +7,10 @@ import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { deletFromCloudinary, uploadOnCloudinary } from "../utils/cloudinary.js"
 import { getCache, setCache, deleteCache } from "../utils/redis.helpers.js"
-import { dispatchNotificationWithFallback } from "../utils/email.js"
+import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
 import {
      SendOtpSchema,
+     VerifyOtpSchema,
      RegisterUserSchema,
      LoginUserSchema,
      UpdateUserProfileSchema,
@@ -24,7 +25,7 @@ import {
 const cookiesOptions = {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
-    sameSite: "strict"
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax"
 }
 
 const encryptAccountNumber=(accountNumber)=>{
@@ -81,6 +82,28 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Verification OTP sent to your email successfully")
+    )
+})
+
+export const verifyRegistrationOTP = asyncHandler(async (req, res) => {
+    const { error, value } = VerifyOtpSchema.validate(req.body)
+    if (error) {
+        throw new ApiError(400, error.details[0].message)
+    }
+
+    const { email, otp } = value
+
+    const cachedOtp = await getCache(`otp:${email}`)
+    if (!cachedOtp) {
+        throw new ApiError(400, "OTP has expired or was not requested. Please request a new OTP.")
+    }
+
+    if (String(cachedOtp) !== String(otp).trim()) {
+        throw new ApiError(400, "Invalid OTP. Please check and try again.")
+    }
+
+    return res.status(200).json(
+        new ApiResponse(200, { verified: true }, "OTP verified successfully")
     )
 })
 
@@ -161,6 +184,7 @@ export const loginUser = asyncHandler(async (req, res) => {
     return res
         .status(200)
         .cookie("accessToken", accessToken, cookiesOptions)
+        .cookie("token", accessToken, cookiesOptions)
         .cookie("refreshToken", refreshToken, cookiesOptions)
         .json(
             new ApiResponse(
@@ -181,12 +205,13 @@ export const logoutUser = asyncHandler(async (req, res) => {
         {
             $unset: { refreshToken: 1 }
         },
-        { new: true }
+        { returnDocument: 'after' }
     )
 
     return res
         .status(200)
         .clearCookie("accessToken", cookiesOptions)
+        .clearCookie("token", cookiesOptions)
         .clearCookie("refreshToken", cookiesOptions)
         .json(new ApiResponse(200, {}, "User logged out successfully"))
 })
@@ -217,6 +242,7 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
         return res
             .status(200)
             .cookie("accessToken", newAccessToken, cookiesOptions)
+            .cookie("token", newAccessToken, cookiesOptions)
             .cookie("refreshToken", newRefreshToken, cookiesOptions)
             .json(
                 new ApiResponse(
@@ -282,7 +308,7 @@ export const updateUserProfile=asyncHandler(async(req,res)=>{
         {
             $set: updateFields
         },
-        {new:true,runValidators:true}
+        { returnDocument: 'after', runValidators: true }
     ).select("-password -refreshToken")
 
     return res.status(200).json(
@@ -292,7 +318,7 @@ export const updateUserProfile=asyncHandler(async(req,res)=>{
 
 export const updateProfilePicture=asyncHandler(async(req,res)=>{
     const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000
-    if (req.user.lastProfilePictureUpdateAt) {
+    if (process.env.NODE_ENV === "production" && req.user.role !== "faculty" && req.user.lastProfilePictureUpdateAt) {
         const timeDiff = Date.now() - new Date(req.user.lastProfilePictureUpdateAt).getTime()
         if (timeDiff < FOURTEEN_DAYS_MS) {
             const daysLeft = Math.ceil((FOURTEEN_DAYS_MS - timeDiff) / (24 * 60 * 60 * 1000))
@@ -334,6 +360,41 @@ export const updateProfilePicture=asyncHandler(async(req,res)=>{
     )
 })
 
+export const updateIdCard = asyncHandler(async (req, res) => {
+    const idCardLocalPath = req.file?.path
+    if (!idCardLocalPath) {
+        throw new ApiError(400, "College ID card image file is required")
+    }
+
+    const uploadedImage = await uploadOnCloudinary(idCardLocalPath, "eventhub/id_cards")
+    if (!uploadedImage?.url) {
+        throw new ApiError(500, "Failed to upload ID card image to cloud storage")
+    }
+
+    const user = await User.findById(req.user._id)
+    if (!user) {
+        throw new ApiError(404, "User not found")
+    }
+
+    if (user.idCard?.public_id) {
+        try {
+            await deletFromCloudinary(user.idCard.public_id)
+        } catch (_) {}
+    }
+
+    user.idCard = {
+        url: uploadedImage.url,
+        public_id: uploadedImage.public_id
+    }
+
+    await user.save({ validateBeforeSave: false })
+
+    const updatedUser = await User.findById(user._id).select("-password -refreshToken")
+    return res.status(200).json(
+        new ApiResponse(200, updatedUser, "College ID card uploaded and verified successfully")
+    )
+})
+
 export const changeCurrentPassword = asyncHandler(async (req, res) => {
     const { error, value } = changePasswordSchema.validate(req.body)
     if (error) {
@@ -363,16 +424,38 @@ export const forgotPassword = asyncHandler(async (req, res) => {
     }
     const { email } = value
     const user = await User.findOne({ email })
-    if (!user) {
-        throw new ApiError(404, "User with this email does not exist")
+    if (user && user.accountStatus === "active") {
+        const resetToken = user.generateTemporaryToken()
+        await user.save({ validateBeforeSave: false })
+
+        const frontendBase = (
+            process.env.FRONTEND_URL ||
+            process.env.CORS_ORIGIN ||
+            "http://localhost:5173"
+        ).replace(/\/$/, "")
+        const resetUrl = `${frontendBase}/reset-password/${resetToken}`
+
+        sendDirectEmail({
+            to: user.email,
+            subject: "EventHub Password Reset Request",
+            html: `
+                <div style="font-family: Arial, sans-serif; padding: 20px; color: #333;">
+                    <h2 style="color: #FF6B00;">Password Reset Request</h2>
+                    <p>We received a request to reset your EventHub password.</p>
+                    <p><a href="${resetUrl}" style="display:inline-block;padding:10px 18px;background:#FF6B00;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Reset Password</a></p>
+                    <p>This link will expire in <strong>20 minutes</strong>. If you did not request this, you can safely ignore this email.</p>
+                </div>
+            `
+        }).catch((err) => {
+            console.error("Password reset email failed:", err?.message)
+        })
     }
-    const resetToken = user.generateTemporaryToken()
-    await user.save({ validateBeforeSave: false })
+
     return res.status(200).json(
         new ApiResponse(
             200,
-            { resetToken },
-            "Password reset token generated successfully"
+            {},
+            "If an account with that email exists, a password reset link has been sent."
         )
     )
 })
