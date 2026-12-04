@@ -4,28 +4,29 @@ import {ApiError} from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 
 
-export const verifyJWT=asyncHandler(async(req,res,next)=>{
-    const token=req.cookies?.accessToken|| req.header("Authorization")?.replace("Bearer ","")
+export const verifyJWT = asyncHandler(async (req, res, next) => {
+    const authHeader = req.header("Authorization")
+    const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : ""
+    const token = req.cookies?.accessToken || req.cookies?.token || bearerToken
 
-    if (!token){
-        throw new ApiError(401,"Unauthorized request: No token provided")
+    if (!token || token === "undefined" || token === "null") {
+        throw new ApiError(401, "Unauthorized request: No token provided")
     }
 
-    try{
-
-        const decodeToken=jwt.verify(token,process.env.ACCESS_TOKEN_SECRET)
-        const user=await User.findById(decodeToken?._id).select("-password -refreshToken")
-        
-        if(!user){
-            throw new ApiError(401,"Invalid access token: User not found")
-        }
-
-        req.user=user
-        next()
-
-    }catch(error){
-        throw new ApiError(401,error?.message ||"Invalid or expired access token")
+    let decodeToken
+    try {
+        decodeToken = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET)
+    } catch (error) {
+        throw new ApiError(401, "Invalid or expired access token")
     }
+
+    const user = await User.findById(decodeToken?._id).select("-password -refreshToken")
+    if (!user || user.accountStatus !== "active") {
+        throw new ApiError(401, "Invalid or inactive user session")
+    }
+
+    req.user = user
+    next()
 })
 
 
