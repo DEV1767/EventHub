@@ -1,8 +1,30 @@
 import os
+import sys
 from typing import List, Any, Dict
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader
+
+# Ensure parent directory is in path for ai_logger
+parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if parent_dir not in sys.path:
+    sys.path.insert(0, parent_dir)
+
+try:
+    from ai_logger import ai_logger
+except ImportError:
+    class DummyLogger:
+        @staticmethod
+        def header(*args, **kwargs): pass
+        @staticmethod
+        def info(tag, msg): print(f"[{tag}] {msg}")
+        @staticmethod
+        def chunk(*args, **kwargs): pass
+        @staticmethod
+        def success(tag, msg): print(f"[SUCCESS] [{tag}] {msg}")
+        @staticmethod
+        def error(tag, msg, **kwargs): print(f"[ERROR] [{tag}] {msg}")
+    ai_logger = DummyLogger
 
 
 class EventDocumentLoader:
@@ -80,8 +102,16 @@ class EventDocumentLoader:
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"PDF file does not exist: {file_path}")
 
+        file_size_kb = os.path.getsize(file_path) / 1024
+        file_name = os.path.basename(file_path)
+
+        ai_logger.header(f"PDF Chunking Pipeline: '{file_name}'")
+        ai_logger.info("PDF_LOADER", f"Reading document '{file_name}' ({file_size_kb:.1f} KB) for Event ID: {event_id}")
+
         loader = PyPDFLoader(file_path)
         pages = loader.load()
+
+        ai_logger.info("PAGE_EXTRACTION", f"Successfully parsed {len(pages)} page(s) from PDF.")
 
         for page in pages:
             page.metadata.update({
@@ -89,10 +119,18 @@ class EventDocumentLoader:
                 "event_title": title,
                 "college_name": college_name,
                 "doc_type": "pdf_guideline",
-                "source_file": os.path.basename(file_path)
+                "source_file": file_name
             })
 
-        return self.splitter.split_documents(pages)
+        ai_logger.info("SPLITTER", f"Splitting text using RecursiveCharacterTextSplitter (chunk_size={self.chunk_size}, overlap={self.chunk_overlap})...")
+        chunks = self.splitter.split_documents(pages)
+
+        ai_logger.success("CHUNKING_COMPLETE", f"Generated {len(chunks)} text chunk(s) from {len(pages)} page(s).")
+
+        for idx, c in enumerate(chunks, 1):
+            ai_logger.chunk(idx, len(chunks), len(c.page_content), c.page_content, doc_type="pdf_guideline")
+
+        return chunks
 
     def load_from_text(self, text: str, event_id: str, title: str = "", doc_type: str = "custom") -> List[Document]:
         chunks = self.splitter.split_text(text)
