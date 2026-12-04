@@ -47,12 +47,18 @@ app.use(
     })
 )
 app.use(cookieParser())
-app.use(express.json({
+const jsonParser = express.json({
     limit: "50mb",
     verify: (req, _res, buf) => {
         req.rawBody = buf
     }
-}))
+})
+app.use((req, res, next) => {
+    if (req.path.startsWith("/api/v1/webhooks")) {
+        return next()
+    }
+    return jsonParser(req, res, next)
+})
 app.use(express.urlencoded({ extended: true, limit: "50mb" }))
 app.use(express.static("public"))
 

@@ -5,19 +5,39 @@ import asyncHandler from "../utils/asyncHandler.js"
 
 export const handleQStashNotification = asyncHandler(async (req, res) => {
     const signature = req.headers["upstash-signature"]
-
-    if (process.env.NODE_ENV === "production" && signature) {
-        const isValid = await qstashReceiver.verify({
-            signature,
-            body: typeof req.body === "string" ? req.body : JSON.stringify(req.body)
-        })
-        if (!isValid) {
-            throw new ApiError(401, "Invalid QStash webhook signature")
-        }
+    if (!signature) {
+        throw new ApiError(401, "Missing QStash webhook signature")
     }
 
-    const payload = typeof req.body === "string" ? JSON.parse(req.body) : req.body
-    const { type, data } = payload
+    const rawBody = Buffer.isBuffer(req.body)
+        ? req.body.toString("utf8")
+        : Buffer.isBuffer(req.rawBody)
+            ? req.rawBody.toString("utf8")
+            : typeof req.body === "string"
+                ? req.body
+                : JSON.stringify(req.body || {})
+
+    let isValid = false
+    try {
+        isValid = await qstashReceiver.verify({
+            signature,
+            body: rawBody
+        })
+    } catch {
+        isValid = false
+    }
+
+    if (!isValid) {
+        throw new ApiError(401, "Invalid QStash webhook signature")
+    }
+
+    let payload
+    try {
+        payload = JSON.parse(rawBody)
+    } catch {
+        throw new ApiError(400, "Invalid JSON webhook payload")
+    }
+    const { type, data } = payload || {}
 
     if (type === "REGISTRATION_CONFIRMED") {
         await sendDirectEmail({
