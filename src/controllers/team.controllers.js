@@ -171,9 +171,9 @@ export const registerTeam = asyncHandler(async (req, res) => {
     }
 
     let submissionStatus = "not_required"
-    let effectiveFee = event.registrationFee || 0
+    let effectiveFee = Number(event.registrationFee) || 0
     let paymentStatus = "not_required"
-    let registrationStatus = "confirmed"
+    let registrationStatus = effectiveFee > 0 ? "pending" : "confirmed"
     let amountPaid = 0
     let paymentScreenshot = { url: "", public_id: "" }
 
@@ -211,40 +211,40 @@ export const registerTeam = asyncHandler(async (req, res) => {
         }
         submissionStatus = "pending"
         registrationStatus = "pending"
-        effectiveFee = event.submissionSettings.initialRegistrationFee || 0
+        effectiveFee = Number(event.submissionSettings.initialRegistrationFee) || 0
     }
 
     if (effectiveFee > 0) {
         amountPaid = effectiveFee
-        if (paymentMethod === "manual_upi") {
-            if (!transactionId || !/^\d{12}$/.test(transactionId.trim())) {
-                throw new ApiError(400, "Manual UPI payment requires a valid 12-digit numeric transaction reference (UTR)")
-            }
-
-            const existingTx = await Team.findOne({ transactionId: transactionId.trim() })
-            if (existingTx) {
-                throw new ApiError(409, "This transaction reference (UTR) has already been submitted")
-            }
-
-            const screenshotPath = req.files?.paymentScreenshot?.[0]?.path || req.file?.path
-            if (!screenshotPath) {
-                throw new ApiError(400, "Payment proof screenshot is required for manual UPI verification")
-            }
-
-            const uploadRes = await uploadOnCloudinary(screenshotPath, "eventhub/payments")
-            if (!uploadRes?.url) {
-                throw new ApiError(500, "Failed to upload payment receipt screenshot")
-            }
-
-            paymentScreenshot = {
-                url: uploadRes.url,
-                public_id: uploadRes.public_id
-            }
-            paymentStatus = "pending"
-            registrationStatus = "pending"
-        } else if (paymentMethod === "free") {
-            throw new ApiError(400, "This event requires a registration fee")
+        if (paymentMethod !== "manual_upi") {
+            throw new ApiError(400, "This event requires a verified manual UPI payment proof")
         }
+
+        if (!transactionId || !/^\d{12}$/.test(transactionId.trim())) {
+            throw new ApiError(400, "Manual UPI payment requires a valid 12-digit numeric transaction reference (UTR)")
+        }
+
+        const existingTx = await Team.findOne({ transactionId: transactionId.trim() })
+        if (existingTx) {
+            throw new ApiError(409, "This transaction reference (UTR) has already been submitted")
+        }
+
+        const screenshotPath = req.files?.paymentScreenshot?.[0]?.path || req.file?.path
+        if (!screenshotPath) {
+            throw new ApiError(400, "Payment proof screenshot is required for manual UPI verification")
+        }
+
+        const uploadRes = await uploadOnCloudinary(screenshotPath, "eventhub/payments")
+        if (!uploadRes?.url) {
+            throw new ApiError(500, "Failed to upload payment receipt screenshot")
+        }
+
+        paymentScreenshot = {
+            url: uploadRes.url,
+            public_id: uploadRes.public_id
+        }
+        paymentStatus = "pending"
+        registrationStatus = "pending"
     }
 
     const regNumber = `REG-${Date.now().toString().slice(-6)}-${Math.floor(1000 + Math.random() * 9000)}`
@@ -256,7 +256,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
         leaderIdCard,
         collegename: req.user.collegename,
         members: allMembers,
-        paymentMethod: effectiveFee > 0 ? (paymentMethod || "manual_upi") : "free",
+        paymentMethod: effectiveFee > 0 ? "manual_upi" : "free",
         amountPaid,
         transactionId: effectiveFee > 0 && transactionId ? transactionId.trim() : undefined,
         paymentScreenshot,
@@ -274,7 +274,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
         $inc: { registeredCount: 1 }
     })
 
-    if (registrationStatus === "confirmed") {
+    if (registrationStatus === "confirmed" && effectiveFee === 0 && !event.submissionSettings?.isRequired) {
         team.qrCode = await generateRegistrationQR(team._id, regNumber, eventId)
         await team.save()
     }
@@ -503,7 +503,7 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
         if (finalFee > 0) {
             team.finalPayment.status = "pending"
             team.finalPayment.amount = finalFee
-        } else {
+        } else if (team.paymentStatus === "not_required" || team.paymentStatus === "verified") {
             team.registrationStatus = "confirmed"
         }
 
