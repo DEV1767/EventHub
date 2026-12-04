@@ -21,3 +21,7 @@ __pycache__/
 chroma_db/
 qdrant_storage/
 *.sqlite3
+
+# Nested Frontend Repository
+EventHub/
+

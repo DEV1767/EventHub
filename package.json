@@ -5,7 +5,10 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "dev": "nodemon index.js"
+    "dev": "nodemon index.js",
+    "dev:frontend": "npm --prefix EventHub run dev",
+    "build:frontend": "npm --prefix EventHub run build",
+    "dev:ai": "cd python_ai && uvicorn main:app --port 8001 --reload"
   },
   "keywords": [],
   "author": "",
