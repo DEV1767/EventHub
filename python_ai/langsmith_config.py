@@ -15,7 +15,8 @@ def configure_langsmith() -> bool:
         return False
 
     endpoint = (os.getenv("LANGSMITH_ENDPOINT") or os.getenv("LANGCHAIN_ENDPOINT") or "https://api.smith.langchain.com").strip()
-    project = (os.getenv("LANGSMITH_PROJECT") or os.getenv("LANGCHAIN_PROJECT") or "eventhub-ai").strip()
+    agent_id = (os.getenv("LANGSMITH_AGENT_ID") or "eventhub").strip()
+    project = (os.getenv("LANGSMITH_PROJECT") or os.getenv("LANGCHAIN_PROJECT") or agent_id or "eventhub-ai").strip()
 
     os.environ["LANGSMITH_TRACING"] = "true"
     os.environ["LANGCHAIN_TRACING_V2"] = "true"

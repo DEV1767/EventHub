@@ -47,9 +47,13 @@ services:
       - key: LANGSMITH_API_KEY
         sync: false
       - key: LANGSMITH_PROJECT
-        value: eventhub-ai
+        value: eventhub
       - key: LANGSMITH_ENDPOINT
         value: https://api.smith.langchain.com
+      - key: LANGSMITH_AGENT_ID
+        value: eventhub
+      - key: LANGSMITH_AGENT_ENVIRONMENT
+        value: production
       - key: BREVO_API_KEY
         sync: false
       - key: RESEND_API_KEY
@@ -111,6 +115,10 @@ services:
       - key: LANGSMITH_API_KEY
         sync: false
       - key: LANGSMITH_PROJECT
-        value: eventhub-ai
+        value: eventhub
       - key: LANGSMITH_ENDPOINT
         value: https://api.smith.langchain.com
+      - key: LANGSMITH_AGENT_ID
+        value: eventhub
+      - key: LANGSMITH_AGENT_ENVIRONMENT
+        value: production

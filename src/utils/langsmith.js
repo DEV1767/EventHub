@@ -7,8 +7,10 @@ const getConfig = () => {
     const endpoint = (process.env.LANGSMITH_ENDPOINT || process.env.LANGCHAIN_ENDPOINT || "https://api.smith.langchain.com")
         .trim()
         .replace(/\/$/, "")
-    const project = (process.env.LANGSMITH_PROJECT || process.env.LANGCHAIN_PROJECT || "eventhub-ai").trim()
-    return { enabled, apiKey, endpoint, project }
+    const agentId = (process.env.LANGSMITH_AGENT_ID || "eventhub").trim()
+    const environment = (process.env.LANGSMITH_AGENT_ENVIRONMENT || process.env.NODE_ENV || "development").trim()
+    const project = (process.env.LANGSMITH_PROJECT || process.env.LANGCHAIN_PROJECT || agentId || "eventhub-ai").trim()
+    return { enabled, apiKey, endpoint, project, agentId, environment }
 }
 
 const formatDottedSegment = (date, id) => {
@@ -74,8 +76,14 @@ export const createLangSmithTrace = ({
         trace_id: rootId,
         dotted_order: rootOrder,
         session_name: cfg.project,
-        tags,
-        extra: { metadata }
+        tags: [...tags, cfg.agentId, cfg.environment].filter(Boolean),
+        extra: {
+            metadata: {
+                agent_id: cfg.agentId,
+                environment: cfg.environment,
+                ...metadata
+            }
+        }
     })
 
     const startChild = ({ name: childName, runType: childType = "chain", inputs: childInputs = {}, metadata: childMeta = {} }) => {
