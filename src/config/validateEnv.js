@@ -13,8 +13,9 @@ export const validateRequiredSecrets = () => {
 
     for (const envName of REQUIRED_SECRETS) {
         const value = process.env[envName]
-        if (!value || typeof value !== "string" || value.trim().length < 32) {
-            errors.push(`${envName} must be set and at least 32 characters long`)
+        const len = typeof value === "string" ? value.trim().length : 0
+        if (!value || typeof value !== "string" || len < 32) {
+            errors.push(`${envName} must be set and at least 32 characters long (current length: ${len})`)
         }
     }
 
