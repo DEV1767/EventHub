@@ -13,7 +13,9 @@ services:
       - key: PORT
         value: 10000
       - key: CORS_ORIGIN
-        sync: false
+        value: https://eventhub-eight-delta.vercel.app
+      - key: FRONTEND_URL
+        value: https://eventhub-eight-delta.vercel.app
       - key: MONGO_URL
         sync: false
       - key: REDIS_URL
@@ -21,10 +23,22 @@ services:
       - key: ACCESS_TOKEN_SECRET
         sync: false
       - key: ACCESS_TOKEN_EXPIRY
-        sync: false
+        value: 15m
       - key: REFRESH_TOKEN_SECRET
         sync: false
       - key: REFRESH_TOKEN_EXPIRY
+        value: 7d
+      - key: BANK_ENCRYPTION_KEY
+        sync: false
+      - key: QR_HMAC_SECRET
+        sync: false
+      - key: INTERNAL_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
         sync: false
       - key: APP_EMAIL
         sync: false
@@ -45,8 +59,6 @@ services:
       - key: QSTASH_NEXT_SIGNING_KEY
         sync: false
       - key: APP_URL
-        sync: false
-      - key: INTERNAL_API_KEY
         sync: false
       - key: PYTHON_AI_URL
         sync: false

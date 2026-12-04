@@ -6,6 +6,7 @@ import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
+import { generateNodeRagAnswer } from "../services/nodeRagService.js"
 import logger from "../utils/logger.js"
 
 // Safe event resolver: Handles ObjectIds, event slugs/titles, or defaults gracefully without throwing CastError
@@ -196,29 +197,48 @@ export const handleRagChat = asyncHandler(async (req, res) => {
 
     logger.ai("RAG_QUERY_INCOMING", `Event: '${event.title}' [${eventId}] | Query: "${query}"`)
 
-    try {
-        const result = await askRag(eventId, query.trim())
-        logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${query}"`)
-        return res.status(200).json(
-            new ApiResponse(200, result, "Response generated successfully")
-        )
-    } catch (err) {
-        logger.warn("RAG_FALLBACK", `Python RAG offline; returning intelligent deterministic answer from event details for query: "${query}"`)
-        const answer = buildEventKnowledgeAnswer(event, query.trim())
-        return res.status(200).json(
-            new ApiResponse(200, {
-                answer,
-                source: "Campus Event Knowledge Base",
-                event: {
-                    id: event._id,
-                    title: event.title,
-                    venue: event.venue,
-                    startDate: event.startDate,
-                    endDate: event.endDate
-                }
-            }, "Response generated from campus event records")
-        )
+    if (process.env.PYTHON_AI_URL) {
+        try {
+            const result = await askRag(eventId, query.trim())
+            logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${query}"`)
+            return res.status(200).json(
+                new ApiResponse(200, result, "Response generated successfully")
+            )
+        } catch (err) {
+            logger.warn("RAG_FALLBACK", `Python RAG unavailable (${err.message}); switching to Node RAG engine`)
+        }
     }
+
+    try {
+        const nodeRagResult = await generateNodeRagAnswer({
+            event,
+            query: query.trim(),
+            db: mongoose.connection?.db
+        })
+        if (nodeRagResult) {
+            logger.ai("RAG_NODE_ANSWERED", `Answer generated via Node RAG engine for query: "${query}"`)
+            return res.status(200).json(
+                new ApiResponse(200, nodeRagResult, "Response generated successfully")
+            )
+        }
+    } catch (nodeErr) {
+        logger.warn("RAG_NODE_FALLBACK", `Node Groq RAG error (${nodeErr.message}); returning deterministic answer`)
+    }
+
+    const answer = buildEventKnowledgeAnswer(event, query.trim())
+    return res.status(200).json(
+        new ApiResponse(200, {
+            answer,
+            source: "Campus Event Knowledge Base",
+            event: {
+                id: event._id,
+                title: event.title,
+                venue: event.venue,
+                startDate: event.startDate,
+                endDate: event.endDate
+            }
+        }, "Response generated from campus event records")
+    )
 })
 
 export const handleAgentQuery = asyncHandler(async (req, res) => {

@@ -64,7 +64,8 @@ export const askRag = async (eventId, query) => {
         body: JSON.stringify({
             event_id: String(eventId),
             query: query
-        })
+        }),
+        signal: AbortSignal.timeout(8000)
     })
 
     if (!response.ok) {
@@ -116,7 +117,8 @@ export const askOperationsAgent = async (eventId, query, threadId = "default_ses
             event_id: String(eventId),
             query: query,
             thread_id: threadId
-        })
+        }),
+        signal: AbortSignal.timeout(8000)
     })
 
     if (!response.ok) {
