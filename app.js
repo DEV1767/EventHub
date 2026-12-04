@@ -1,4 +1,7 @@
 import "dotenv/config"
+import validateRequiredSecrets from "./src/config/validateEnv.js"
+validateRequiredSecrets()
+
 import express from "express"
 import cors from "cors"
 import cookieParser from "cookie-parser"

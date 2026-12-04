@@ -2,7 +2,10 @@ import QRCode from "qrcode"
 import crypto from "crypto"
 
 export const generateRegistrationQR = async (teamId, registrationNumber, eventId) => {
-    const secret = process.env.ACCESS_TOKEN_SECRET || "eventhub-qr-secret"
+    const secret = process.env.QR_HMAC_SECRET
+    if (!secret || secret.length < 32) {
+        throw new Error("QR_HMAC_SECRET is not configured")
+    }
     const signature = crypto
         .createHmac("sha256", secret)
         .update(`${teamId}:${registrationNumber}:${eventId}`)
@@ -34,7 +37,10 @@ export const verifyQrPayload = (payloadString) => {
             return { isValid: false, data: null }
         }
 
-        const secret = process.env.ACCESS_TOKEN_SECRET || "eventhub-qr-secret"
+        const secret = process.env.QR_HMAC_SECRET
+        if (!secret || secret.length < 32) {
+            return { isValid: false, data: null }
+        }
         const expectedSig = crypto
             .createHmac("sha256", secret)
             .update(`${parsed.tid}:${parsed.reg}:${parsed.eid}`)

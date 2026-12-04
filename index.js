@@ -1,4 +1,7 @@
 import "dotenv/config"
+import validateRequiredSecrets from "./src/config/validateEnv.js";
+validateRequiredSecrets();
+
 import app from "./app.js";
 import { connect_db } from "./src/models/db.js";
 import { ConnectRedis } from "./src/config/redis.js";

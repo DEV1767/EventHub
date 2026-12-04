@@ -3,6 +3,7 @@ import crypto from "crypto"
 import User from "../models/user.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import {hashToken} from "../utils/Invitationutils.js"
+import { encryptAccountNumber } from "../utils/crypto.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { deletFromCloudinary, uploadOnCloudinary } from "../utils/cloudinary.js"
@@ -27,16 +28,6 @@ const cookiesOptions = {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: process.env.NODE_ENV === "production" ? "none" : "lax"
-}
-
-const encryptAccountNumber=(accountNumber)=>{
-    const key=crypto.createHash("sha256").update(process.env.ACCESS_TOKEN_SECRET).digest()
-    const iv=crypto.randomBytes(12)
-    const cipher=crypto.createCipheriv("aes-256-gcm",key,iv)
-    let encrypted=cipher.update(accountNumber,"utf-8","hex")
-    encrypted+=cipher.final("hex")
-    const authTag=cipher.getAuthTag().toString("hex")
-    return `${iv.toString("hex")}:${authTag}:${encrypted}`
 }
 
 
