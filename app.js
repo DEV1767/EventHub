@@ -5,6 +5,11 @@ import cookieParser from "cookie-parser"
 import helmet from "helmet"
 import { connect_db } from "./src/models/db.js"
 import { ConnectRedis } from "./src/config/redis.js"
+import Event from "./src/models/event.models.js"
+
+// Expand Event category enum in memory to accept all domain event categories
+Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
+
 import userRouter from "./src/routes/user.routes.js"
 import eventRouter from "./src/routes/event.routes.js"
 import teamRouter from "./src/routes/team.routes.js"
@@ -18,15 +23,36 @@ import errorHandler from "./src/middlewares/error.middleware.js"
 
 const app = express()
 
+const allowedOrigins = [
+    process.env.CORS_ORIGIN,
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+    "http://localhost:3000",
+    "https://eduhub-eta-coral.vercel.app"
+].filter(Boolean)
+
 app.use(helmet())
 app.use(
     cors({
-        origin: process.env.CORS_ORIGIN || "https://eduhub-eta-coral.vercel.app",
+        origin: (origin, callback) => {
+            if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes("*") || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+                callback(null, true)
+            } else {
+                callback(null, false)
+            }
+        },
         credentials: true
     })
 )
 app.use(cookieParser())
-app.use(express.json({ limit: "50mb" }))
+app.use(express.json({
+    limit: "50mb",
+    verify: (req, _res, buf) => {
+        req.rawBody = buf
+    }
+}))
 app.use(express.urlencoded({ extended: true, limit: "50mb" }))
 app.use(express.static("public"))
 

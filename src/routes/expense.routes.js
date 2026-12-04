@@ -8,7 +8,7 @@ import {
     updateExpenseOcrData,
     getExpenseById
 } from "../controllers/expense.controllers.js"
-import { verifyJWT } from "../middlewares/auth.middleware.js"
+import { verifyJWT, verifyInternalSignatureOrAdmin } from "../middlewares/auth.middleware.js"
 import { upload } from "../middlewares/multer.middlewares.js"
 import { uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
 
@@ -34,6 +34,6 @@ router.route("/:expenseId/settle")
     .patch(verifyJWT, settleExpensePayment)
 
 router.route("/:expenseId/ocr")
-    .patch(updateExpenseOcrData)
+    .patch(verifyInternalSignatureOrAdmin, updateExpenseOcrData)
 
 export default router

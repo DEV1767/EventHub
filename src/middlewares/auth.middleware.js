@@ -1,3 +1,4 @@
+import crypto from "crypto"
 import jwt from "jsonwebtoken"
 import User from "../models/user.models.js"
 import {ApiError} from "../utils/apiHandler.js"
@@ -40,7 +41,38 @@ export const authorizeRoles=(...allowedRoles)=>{
 }
 
 
+export const verifyInternalSignatureOrAdmin = (req, res, next) => {
+    const providedHeader = req.header("x-internal-signature")
+    if (providedHeader) {
+        const internalSecret = process.env.INTERNAL_API_KEY
+        if (!internalSecret) {
+            return next(new ApiError(401, "Internal authentication not configured"))
+        }
+        const providedHex = String(providedHeader).replace(/^sha256=/i, "").trim().toLowerCase()
+        const rawBody = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from("")
+        const expectedHex = crypto
+            .createHmac("sha256", internalSecret)
+            .update(rawBody)
+            .digest("hex")
+
+        const providedBuf = Buffer.from(providedHex, "utf8")
+        const expectedBuf = Buffer.from(expectedHex, "utf8")
+        if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+            return next(new ApiError(401, "Invalid internal signature"))
+        }
+
+        req.isInternalService = true
+        return next()
+    }
+
+    return verifyJWT(req, res, (jwtErr) => {
+        if (jwtErr) return next(jwtErr)
+        return authorizeRoles("admin")(req, res, next)
+    })
+}
+
 export default{
     verifyJWT,
-    authorizeRoles
+    authorizeRoles,
+    verifyInternalSignatureOrAdmin
 }
