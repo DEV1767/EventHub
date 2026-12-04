@@ -23,6 +23,11 @@ const CoordinatorSchema = new mongoose.Schema({
         lowercase: true,
         trim: true
     },
+    roleTrack: {
+        type: String,
+        trim: true,
+        default: "Event Coordinator"
+    },
     invitationCode: {
         type: String,
         select: false

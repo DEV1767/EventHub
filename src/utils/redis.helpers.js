@@ -46,6 +46,20 @@ export const deleteCache = async (key) => {
     }
 }
 
+export const deleteCachePattern = async (pattern) => {
+    try {
+        await ensureConnection()
+        const keys = await redisClient.keys(pattern)
+        if (keys && keys.length > 0) {
+            return await redisClient.del(keys)
+        }
+        return 0
+    } catch (error) {
+        console.error(`Redis deleteCachePattern failed for pattern [${pattern}]:`, error.message)
+        return null
+    }
+}
+
 export const checkCacheExists = async (key) => {
     try {
         await ensureConnection()
