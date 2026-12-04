@@ -23,8 +23,10 @@ import logRouter from "./src/routes/log.routes.js"
 import aiRouter from "./src/routes/ai.routes.js"
 import { requestLogger } from "./src/middlewares/logger.middleware.js"
 import errorHandler from "./src/middlewares/error.middleware.js"
+import { apiRateLimiter } from "./src/middlewares/rateLimiter.middlewares.js"
 
 const app = express()
+app.set("trust proxy", 1)
 
 const allowedOrigins = [
     process.env.CORS_ORIGIN,
@@ -89,6 +91,7 @@ app.get("/favicon.ico", (req, res) => {
     res.status(204).end()
 })
 
+app.use("/api/v1", apiRateLimiter)
 app.use("/api/v1/users", userRouter)
 app.use("/api/v1/events", eventRouter)
 app.use("/api/v1/teams", teamRouter)

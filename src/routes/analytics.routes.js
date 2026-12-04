@@ -6,8 +6,11 @@ import {
     getEventAnalytics
 } from "../controllers/analytics.controllers.js"
 import { verifyJWT, authorizeRoles } from "../middlewares/auth.middleware.js"
+import { analyticsRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
 
 const router = Router()
+
+router.use(analyticsRateLimiter)
 
 router.route("/overview")
     .get(verifyJWT, authorizeRoles("faculty", "principal", "admin"), getFestOverviewStats)

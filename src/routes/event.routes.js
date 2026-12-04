@@ -8,6 +8,10 @@ import {
     toggleRulesVisibility,
     inviteCoordinator,
     getEventCoordinators,
+    removeCoordinator,
+    getEventMentors,
+    assignMentor,
+    removeMentor,
     loadEventDataToRedis,
     getEventDayData,
     uploadEventDocument,
@@ -15,7 +19,7 @@ import {
 } from "../controllers/event.controllers.js"
 import { verifyJWT } from "../middlewares/auth.middleware.js";
 import { upload } from "../middlewares/multer.middlewares.js"
-import { uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js";
+import { uploadRateLimiter, aiOpsRateLimiter, analyticsRateLimiter } from "../middlewares/rateLimiter.middlewares.js";
 
 const router = Router()
 
@@ -34,7 +38,7 @@ router.route("/:id")
     .delete(verifyJWT, deleteEvent)
 
 router.route("/:id/load-event-data")
-    .post(verifyJWT, loadEventDataToRedis)
+    .post(verifyJWT, analyticsRateLimiter, loadEventDataToRedis)
 
 router.route("/:id/event-day-data")
     .get(verifyJWT, getEventDayData)
@@ -46,10 +50,20 @@ router.route("/:id/coordinators")
     .post(verifyJWT, inviteCoordinator)
     .get(verifyJWT, getEventCoordinators)
 
+router.route("/:id/coordinators/:coordinatorId")
+    .delete(verifyJWT, removeCoordinator)
+
+router.route("/:id/mentors")
+    .get(getEventMentors)
+    .post(verifyJWT, assignMentor)
+
+router.route("/:id/mentors/:mentorId")
+    .delete(verifyJWT, removeMentor)
+
 router.route("/:id/ai-documents")
-    .post(verifyJWT, upload.single("document"), uploadEventDocument)
+    .post(verifyJWT, uploadRateLimiter, upload.single("document"), uploadEventDocument)
 
 router.route("/:id/ai-sync")
-    .post(verifyJWT, syncEventToAi)
+    .post(verifyJWT, aiOpsRateLimiter, syncEventToAi)
 
 export default router;
