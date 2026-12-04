@@ -14,6 +14,7 @@ import { uploadPdfToVectorStore, syncEventToVectorStore } from "../utils/aiClien
 import { findEventSafely } from "./ai.controllers.js"
 import { assertEventAccess, isSameCollege } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
+import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 
 // Ensure Mongoose accepts all domain event categories in memory without modifying model files
 Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
@@ -345,8 +346,13 @@ export const createEvent = asyncHandler(async (req, res) => {
 })
 
 export const getAllEvents = asyncHandler(async (req, res) => {
-    const { page = 1, limit = 10, status, category, search } = req.query
-    const collegename = req.user?.collegename || req.query.collegename
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1)
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 10))
+    const status = typeof req.query.status === "string" ? req.query.status.trim() : ""
+    const category = typeof req.query.category === "string" ? req.query.category.trim() : ""
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : ""
+    const rawCollege = req.user?.collegename || (typeof req.query.collegename === "string" ? req.query.collegename : "")
+    const collegename = rawCollege.trim()
 
     const cacheKey = `events:${collegename || "all"}:${status || "all"}:${category || "all"}:${search || "all"}:${page}:${limit}`
     const cachedData = await getCache(cacheKey)
@@ -357,8 +363,8 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     }
 
     const filter = { status: { $ne: "Deleted" } }
-    if (collegename && collegename !== "all" && collegename !== "campus portal") {
-        filter.collegename = { $regex: new RegExp(`^${collegename.trim()}$`, "i") }
+    if (collegename && collegename.toLowerCase() !== "all" && collegename.toLowerCase() !== "campus portal") {
+        filter.collegename = { $regex: new RegExp(`^${escapeRegex(collegename)}$`, "i") }
     }
     if (status && status !== "All") {
         filter.status = status
@@ -367,49 +373,29 @@ export const getAllEvents = asyncHandler(async (req, res) => {
         filter.category = category
     }
     if (search) {
+        const safeSearch = escapeRegex(search)
         filter.$or = [
-            { title: { $regex: search, $options: "i" } },
-            { description: { $regex: search, $options: "i" } }
+            { title: { $regex: safeSearch, $options: "i" } },
+            { description: { $regex: safeSearch, $options: "i" } }
         ]
     }
 
-    const skip = (Number(page) - 1) * Number(limit)
-    let [events, totalEvents] = await Promise.all([
+    const skip = (page - 1) * limit
+    const [events, totalEvents] = await Promise.all([
         Event.find(filter)
             .populate("createdBy", "name email department")
             .populate("coordinators", "name email phonenumber department")
             .sort({ startDate: 1 })
             .skip(skip)
-            .limit(Number(limit)),
+            .limit(limit),
         Event.countDocuments(filter)
     ])
-
-    // If filtered by college returned 0, fallback to all active events to prevent empty screen
-    if (events.length === 0 && filter.collegename) {
-        const broadFilter = { status: { $ne: "Deleted" } }
-        if (status && status !== "All") broadFilter.status = status
-        if (category && category !== "All") broadFilter.category = category
-        if (search) broadFilter.$or = filter.$or
-        const [broadEvents, broadTotal] = await Promise.all([
-            Event.find(broadFilter)
-                .populate("createdBy", "name email department")
-                .populate("coordinators", "name email phonenumber department")
-                .sort({ startDate: 1 })
-                .skip(skip)
-                .limit(Number(limit)),
-            Event.countDocuments(broadFilter)
-        ])
-        if (broadEvents.length > 0) {
-            events = broadEvents
-            totalEvents = broadTotal
-        }
-    }
 
     const responseData = {
         events,
         totalEvents,
-        page: Number(page),
-        totalPages: Math.ceil(totalEvents / Number(limit))
+        page,
+        totalPages: Math.ceil(totalEvents / limit)
     }
 
     await setCache(cacheKey, responseData, 300)

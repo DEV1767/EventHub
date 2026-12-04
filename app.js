@@ -24,6 +24,7 @@ import aiRouter from "./src/routes/ai.routes.js"
 import { requestLogger } from "./src/middlewares/logger.middleware.js"
 import errorHandler from "./src/middlewares/error.middleware.js"
 import { apiRateLimiter } from "./src/middlewares/rateLimiter.middlewares.js"
+import { sanitizeNoSqlInputs } from "./src/middlewares/sanitize.middleware.js"
 
 const app = express()
 app.set("trust proxy", 1)
@@ -65,6 +66,7 @@ app.use((req, res, next) => {
     return jsonParser(req, res, next)
 })
 app.use(express.urlencoded({ extended: true, limit: "50mb" }))
+app.use(sanitizeNoSqlInputs)
 
 app.use(async (req, res, next) => {
     try {

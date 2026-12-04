@@ -13,6 +13,7 @@ import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { isSameCollege } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
+import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 
 export const registerTeam = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -368,17 +369,18 @@ export const getEventTeams = asyncHandler(async (req, res) => {
     }
 
     const filter = { eventId }
-    if (paymentStatus) filter.paymentStatus = paymentStatus
-    if (registrationStatus) filter.registrationStatus = registrationStatus
+    if (typeof paymentStatus === "string" && paymentStatus.trim()) filter.paymentStatus = paymentStatus.trim()
+    if (typeof registrationStatus === "string" && registrationStatus.trim()) filter.registrationStatus = registrationStatus.trim()
     if (checkedIn !== undefined) filter.checkedIn = checkedIn === "true"
 
-    if (search) {
+    if (typeof search === "string" && search.trim()) {
+        const safeSearch = escapeRegex(search)
         filter.$or = [
-            { teamName: { $regex: search, $options: "i" } },
-            { registrationNumber: { $regex: search, $options: "i" } },
-            { transactionId: { $regex: search, $options: "i" } },
-            { "members.name": { $regex: search, $options: "i" } },
-            { "members.email": { $regex: search, $options: "i" } }
+            { teamName: { $regex: safeSearch, $options: "i" } },
+            { registrationNumber: { $regex: safeSearch, $options: "i" } },
+            { transactionId: { $regex: safeSearch, $options: "i" } },
+            { "members.name": { $regex: safeSearch, $options: "i" } },
+            { "members.email": { $regex: safeSearch, $options: "i" } }
         ]
     }
 

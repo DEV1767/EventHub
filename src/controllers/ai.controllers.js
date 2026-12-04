@@ -10,25 +10,12 @@ import logger from "../utils/logger.js"
 
 // Safe event resolver: Handles ObjectIds, event slugs/titles, or defaults gracefully without throwing CastError
 export const findEventSafely = async (eventId) => {
-    if (!eventId || eventId === "all" || eventId === "undefined" || eventId === "null") {
-        return await Event.findOne({ status: { $ne: "Deleted" } })
+    if (!eventId || typeof eventId !== "string" || !mongoose.isValidObjectId(eventId)) {
+        return null
     }
-    if (mongoose.isValidObjectId(eventId)) {
-        const ev = await Event.findById(eventId)
-        if (ev) return ev
-    }
-    const cleanName = String(eventId).replace(/[-_]/g, " ").replace(/[.*+?^${}()|[\]\\]/g, "\\$&").trim()
-    try {
-        const ev = await Event.findOne({
-            status: { $ne: "Deleted" },
-            $or: [
-                { title: { $regex: cleanName, $options: "i" } },
-                { title: { $regex: /hack/i } }
-            ]
-        })
-        if (ev) return ev
-    } catch (_) {}
-    return await Event.findOne({ status: { $ne: "Deleted" } })
+    const ev = await Event.findById(eventId)
+    if (!ev || ev.status === "Deleted") return null
+    return ev
 }
 
 // Strict default-deny permission checker for event AI operations
