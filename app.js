@@ -65,7 +65,6 @@ app.use((req, res, next) => {
     return jsonParser(req, res, next)
 })
 app.use(express.urlencoded({ extended: true, limit: "50mb" }))
-app.use(express.static("public"))
 
 app.use(async (req, res, next) => {
     try {

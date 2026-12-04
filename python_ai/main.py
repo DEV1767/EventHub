@@ -38,10 +38,15 @@ def verify_internal_key(x_internal_key: Optional[str] = Header(None, alias="X-In
         )
 
 
+enable_docs = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
+
 app = FastAPI(
     title="EventHub AI Microservice",
     description="Decoupled AI service powering Student RAG, Document Vectorization, and Operations Agent",
     version="1.0.0",
+    docs_url="/docs" if enable_docs else None,
+    redoc_url="/redoc" if enable_docs else None,
+    openapi_url="/openapi.json" if enable_docs else None,
     dependencies=[Depends(verify_internal_key)]
 )
 
