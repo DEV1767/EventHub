@@ -1,15 +1,22 @@
 import os
 import sys
 import logging
+import tempfile
 from datetime import datetime
 
-# Root logs directory
+# Root logs directory (fall back to temp dir if parent directory is read-only)
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = os.path.join(ROOT_DIR, "logs")
 LOCAL_LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+FALLBACK_LOG_DIR = os.path.join(tempfile.gettempdir(), "eventhub_logs")
 
-os.makedirs(LOG_DIR, exist_ok=True)
-os.makedirs(LOCAL_LOG_DIR, exist_ok=True)
+for _dir_name in ("LOG_DIR", "LOCAL_LOG_DIR"):
+    _candidate = globals()[_dir_name]
+    try:
+        os.makedirs(_candidate, exist_ok=True)
+    except OSError:
+        os.makedirs(FALLBACK_LOG_DIR, exist_ok=True)
+        globals()[_dir_name] = FALLBACK_LOG_DIR
 
 SHARED_LOG_FILE = os.path.join(LOG_DIR, "ai_operations.log")
 MICROSERVICE_LOG_FILE = os.path.join(LOCAL_LOG_DIR, "ai_microservice.log")

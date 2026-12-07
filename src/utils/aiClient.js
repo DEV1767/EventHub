@@ -1,7 +1,17 @@
 import fs from "fs"
 import path from "path"
 
-const AI_BASE_URL = process.env.PYTHON_AI_URL || "http://127.0.0.1:8001"
+const normalizeAiBaseUrl = (rawUrl) => {
+    const cleaned = (rawUrl || "http://127.0.0.1:8001").trim().replace(/\/+$/, "")
+    const spaceMatch = cleaned.match(/^https?:\/\/huggingface\.co\/spaces\/([^/]+)\/([^/]+)$/i)
+    if (spaceMatch) {
+        const slug = `${spaceMatch[1]}-${spaceMatch[2]}`.toLowerCase().replace(/[_.]/g, "-")
+        return `https://${slug}.hf.space`
+    }
+    return cleaned
+}
+
+const AI_BASE_URL = normalizeAiBaseUrl(process.env.PYTHON_AI_URL)
 
 const getInternalHeaders = (extra = {}) => {
     const internalKey = process.env.INTERNAL_API_KEY
@@ -65,7 +75,7 @@ export const askRag = async (eventId, query) => {
             event_id: String(eventId),
             query: query
         }),
-        signal: AbortSignal.timeout(8000)
+        signal: AbortSignal.timeout(25000)
     })
 
     if (!response.ok) {
@@ -118,7 +128,7 @@ export const askOperationsAgent = async (eventId, query, threadId = "default_ses
             query: query,
             thread_id: threadId
         }),
-        signal: AbortSignal.timeout(8000)
+        signal: AbortSignal.timeout(25000)
     })
 
     if (!response.ok) {

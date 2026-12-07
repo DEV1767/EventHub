@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 from dotenv import load_dotenv, find_dotenv
 
 load_dotenv(find_dotenv())
@@ -38,6 +39,20 @@ except ImportError:
     from python_ai.prompts import EVENT_RAG_PROMPT_TEMPLATE, EVENT_RAG_EMPTY_CONTEXT_FALLBACK
 
 
+_reranker_model = None
+_reranker_lock = threading.Lock()
+
+
+def get_reranker_model():
+    """Return a cached singleton HuggingFaceCrossEncoder to avoid reloading ~1.1GB per request."""
+    global _reranker_model
+    if _reranker_model is None:
+        with _reranker_lock:
+            if _reranker_model is None:
+                _reranker_model = HuggingFaceCrossEncoder(model_name="BAAI/bge-reranker-base")
+    return _reranker_model
+
+
 class AdvanceEventRAG:
     
     def __init__(self, documents, qdrant_retriever):
@@ -52,7 +67,7 @@ class AdvanceEventRAG:
             weights=[0.5, 0.5]
         )
 
-        reranker_model = HuggingFaceCrossEncoder(model_name="BAAI/bge-reranker-base")
+        reranker_model = get_reranker_model()
         compressor = CrossEncoderReranker(model=reranker_model, top_n=3)
 
         self.final_retriever = ContextualCompressionRetriever(

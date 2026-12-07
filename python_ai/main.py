@@ -4,6 +4,8 @@ import hmac
 import uuid
 import shutil
 import tempfile
+import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
@@ -11,7 +13,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header, Depends, status
+from fastapi import FastAPI, APIRouter, UploadFile, File, Form, HTTPException, Header, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from bson import ObjectId
@@ -24,7 +26,7 @@ langsmith_enabled = configure_langsmith()
 
 from Rag_services.loader import EventDocumentLoader
 from Rag_services.vector_store import QdrantVectorService
-from Rag_services.hybrid_retriver import AdvanceEventRAG
+from Rag_services.hybrid_retriver import AdvanceEventRAG, get_reranker_model
 from agent_services.ai_services import EventOperationsAgent
 from agent_services.db_client import get_db
 from ai_logger import ai_logger
@@ -41,6 +43,22 @@ def verify_internal_key(x_internal_key: Optional[str] = Header(None, alias="X-In
         )
 
 
+def _warmup_models():
+    """Preload embedding and reranker models in background after startup without blocking /health."""
+    try:
+        get_qdrant()
+        get_reranker_model()
+        ai_logger.success("WARMUP", "Embedding and reranker models cached in memory.")
+    except Exception as exc:
+        ai_logger.error("WARMUP_WARNING", f"Background model warmup skipped: {exc}")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=_warmup_models, daemon=True).start()
+    yield
+
+
 enable_docs = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
 
 app = FastAPI(
@@ -50,8 +68,10 @@ app = FastAPI(
     docs_url="/docs" if enable_docs else None,
     redoc_url="/redoc" if enable_docs else None,
     openapi_url="/openapi.json" if enable_docs else None,
-    dependencies=[Depends(verify_internal_key)]
+    lifespan=lifespan,
 )
+
+api_router = APIRouter(dependencies=[Depends(verify_internal_key)])
 
 allowed_backend_origins = [
     origin.strip()
@@ -69,19 +89,25 @@ app.add_middleware(
 
 qdrant_service = None
 operations_agent = None
+_qdrant_lock = threading.Lock()
+_agent_lock = threading.Lock()
 
 
 def get_qdrant():
     global qdrant_service
     if qdrant_service is None:
-        qdrant_service = QdrantVectorService()
+        with _qdrant_lock:
+            if qdrant_service is None:
+                qdrant_service = QdrantVectorService()
     return qdrant_service
 
 
 def get_agent():
     global operations_agent
     if operations_agent is None:
-        operations_agent = EventOperationsAgent()
+        with _agent_lock:
+            if operations_agent is None:
+                operations_agent = EventOperationsAgent()
     return operations_agent
 
 
@@ -113,7 +139,7 @@ def health_check():
     return {"status": "ok", "service": "EventHub AI Microservice", "version": "1.0.0"}
 
 
-@app.post("/api/documents/upload-pdf")
+@api_router.post("/api/documents/upload-pdf")
 async def upload_pdf_document(
     file: UploadFile = File(...),
     event_id: str = Form(...),
@@ -211,7 +237,7 @@ async def upload_pdf_document(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-@app.post("/api/documents/sync-event")
+@api_router.post("/api/documents/sync-event")
 def sync_event_to_vector_store(payload: SyncEventRequest):
     event_data = payload.event
     event_id = payload.event_id
@@ -247,7 +273,7 @@ def sync_event_to_vector_store(payload: SyncEventRequest):
         )
 
 
-@app.post("/api/documents/sync-text")
+@api_router.post("/api/documents/sync-text")
 def sync_text_notice(payload: SyncTextRequest):
     try:
         loader = EventDocumentLoader()
@@ -289,7 +315,7 @@ def sync_text_notice(payload: SyncTextRequest):
         )
 
 
-@app.get("/api/documents/list/{event_id}")
+@api_router.get("/api/documents/list/{event_id}")
 def list_event_documents_and_notices(event_id: str):
     try:
         db = get_db()
@@ -311,7 +337,7 @@ def list_event_documents_and_notices(event_id: str):
         }
 
 
-@app.post("/api/rag/chat")
+@api_router.post("/api/rag/chat")
 def student_rag_chat(payload: RagChatRequest):
     ai_logger.header("Student RAG Chat Request")
     ai_logger.info("CHAT_QUERY", f"Event ID: {payload.event_id} | User Query: \"{payload.query}\"")
@@ -338,7 +364,7 @@ def student_rag_chat(payload: RagChatRequest):
         )
 
 
-@app.post("/api/agent/query")
+@api_router.post("/api/agent/query")
 def coordinator_agent_query(payload: AgentQueryRequest):
     try:
         agent = get_agent()
@@ -357,6 +383,9 @@ def coordinator_agent_query(payload: AgentQueryRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Agent execution error: {str(e)}"
         )
+
+
+app.include_router(api_router)
 
 
 if __name__ == "__main__":
