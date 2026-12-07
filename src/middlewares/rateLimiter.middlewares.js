@@ -49,6 +49,21 @@ export const authRateLimiter = createLimiter({
     message: "Too many authentication requests. Please try again after 15 minutes."
 })
 
+// Strict OTP send guard: 3 OTP sends per 15 minutes per email+IP (protects Brevo email quota)
+export const otpSendRateLimiter = createLimiter({
+    windowMs: 15 * 60 * 1000,
+    keyGenerator: (req) => {
+        const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : ""
+        const ipKey = getClientIpKey(req)
+        return rawEmail ? `otp:email:${rawEmail}:${ipKey}` : `otp:ip:${ipKey}`
+    },
+    limit: (req) => {
+        const hasEmail = typeof req.body?.email === "string" && req.body.email.trim().length > 0
+        return hasEmail ? 3 : 60
+    },
+    message: "Too many OTP requests. Maximum 3 OTP emails allowed every 15 minutes."
+})
+
 export const uploadRateLimiter = createLimiter({
     windowMs: 15 * 60 * 1000,
     limit: 30,
@@ -81,6 +96,7 @@ export const analyticsRateLimiter = createLimiter({
 export default {
     apiRateLimiter,
     authRateLimiter,
+    otpSendRateLimiter,
     uploadRateLimiter,
     ragChatRateLimiter,
     aiOpsRateLimiter,

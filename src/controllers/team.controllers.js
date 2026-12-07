@@ -6,13 +6,13 @@ import Coordinator from "../models/coordinator.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
-import { dispatchNotificationWithFallback } from "../utils/email.js"
+import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
 import { buildTeamRegistrationSuccessEmailHtml, buildSubmissionShortlistedEmailHtml } from "../utils/emailTemplates.js"
 import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
-import { isSameCollege } from "../utils/accessControl.js"
+import { isSameCollege, assertPptReviewAccess } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 
@@ -521,10 +521,10 @@ export const checkInTeam = asyncHandler(async (req, res) => {
 
 export const reviewTeamSubmission = asyncHandler(async (req, res) => {
     const { teamId } = req.params
-    const { status, feedback } = req.body
+    const { status, feedback, sendEmail = false } = req.body
 
-    if (!["shortlisted", "rejected"].includes(status)) {
-        throw new ApiError(400, "Review status must be either 'shortlisted' or 'rejected'")
+    if (!["shortlisted", "rejected", "pending"].includes(status)) {
+        throw new ApiError(400, "Review status must be 'shortlisted', 'rejected', or 'pending'")
     }
 
     const team = await Team.findById(teamId).populate("eventId leaderId")
@@ -533,23 +533,18 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
     }
 
     const event = team.eventId
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = await Coordinator.exists({
-        eventId: event._id,
-        userId: req.user._id,
-        invitationStatus: "accepted"
-    })
-    const isAdmin = req.user.role === "admin"
+    await assertPptReviewAccess(event, req.user)
 
-    if (!isCreator && !isCoordinator && !isAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can evaluate submissions")
-    }
+    const existingEmailSentAt = team.submissionReview?.emailSentAt
+    const existingEmailSentBy = team.submissionReview?.emailSentBy
 
     team.submissionStatus = status
     team.submissionReview = {
         feedback: feedback?.trim() || "",
         reviewedBy: req.user._id,
-        reviewedAt: new Date()
+        reviewedAt: new Date(),
+        ...(existingEmailSentAt && { emailSentAt: existingEmailSentAt }),
+        ...(existingEmailSentBy && { emailSentBy: existingEmailSentBy })
     }
 
     const finalFee = event.submissionSettings?.finalParticipationFee || 0
@@ -560,38 +555,145 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
             team.finalPayment.amount = finalFee
         } else if (team.paymentStatus === "not_required" || team.paymentStatus === "verified") {
             team.registrationStatus = "confirmed"
+            if (!team.qrCode) {
+                const regNo = team.registrationNumber || team._id.toString()
+                team.qrCode = await generateRegistrationQR(team._id, regNo, event._id)
+            }
         }
 
-        dispatchNotificationWithFallback({
-            to: team.leaderId.email,
-            subject: `Shortlisted for Final Round: ${event.title}`,
-            html: buildSubmissionShortlistedEmailHtml({
-                userName: team.leaderId.name,
-                eventTitle: event.title,
-                teamName: team.teamName,
-                feedback,
-                finalFee
-            }),
-            qstashPayload: {
-                type: "SUBMISSION_SHORTLISTED",
-                data: {
-                    userEmail: team.leaderId.email,
-                    userName: team.leaderId.name,
+        if (sendEmail && team.leaderId?.email) {
+            const emailRes = await sendDirectEmail({
+                to: team.leaderId.email,
+                subject: `Shortlisted for Final Round: ${event.title}`,
+                html: buildSubmissionShortlistedEmailHtml({
+                    userName: team.leaderId.name || "Team Leader",
                     eventTitle: event.title,
                     teamName: team.teamName,
-                    feedback,
+                    feedback: feedback?.trim() || "",
                     finalFee
-                }
+                })
+            })
+            if (emailRes?.success) {
+                team.submissionReview.emailSentAt = new Date()
+                team.submissionReview.emailSentBy = req.user._id
             }
-        })
-    } else {
+        }
+    } else if (status === "rejected") {
         team.registrationStatus = "cancelled"
+    } else {
+        team.registrationStatus = "pending"
     }
 
     await team.save()
 
     return res.status(200).json(
         new ApiResponse(200, team, `Team submission marked as ${status}`)
+    )
+})
+
+export const sendShortlistEmails = asyncHandler(async (req, res) => {
+    const { eventId } = req.params
+    const { teamIds, sendAllShortlisted = false, customMessage = "", resendAlreadySent = false } = req.body
+
+    const event = await findEventSafely(eventId)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    await assertPptReviewAccess(event, req.user)
+
+    const query = {
+        eventId: event._id,
+        submissionStatus: "shortlisted"
+    }
+
+    if (!sendAllShortlisted) {
+        if (!Array.isArray(teamIds) || teamIds.length === 0) {
+            throw new ApiError(400, "Select at least one shortlisted team to send confirmation emails")
+        }
+        const validIds = teamIds.filter((id) => mongoose.Types.ObjectId.isValid(id))
+        if (validIds.length === 0) {
+            throw new ApiError(400, "No valid team IDs provided")
+        }
+        query._id = { $in: validIds }
+    }
+
+    const teams = await Team.find(query).populate("leaderId", "name email")
+    if (teams.length === 0) {
+        throw new ApiError(404, "No matching shortlisted teams found for this event")
+    }
+
+    const finalFee = event.submissionSettings?.finalParticipationFee || 0
+    const trimmedCustomMsg = typeof customMessage === "string" ? customMessage.trim() : ""
+
+    let sentCount = 0
+    let skippedCount = 0
+    let failedCount = 0
+    const failedTeams = []
+    const updatedTeamIds = []
+
+    for (const team of teams) {
+        if (!resendAlreadySent && team.submissionReview?.emailSentAt) {
+            skippedCount++
+            continue
+        }
+
+        const leaderEmail = team.leaderId?.email
+        if (!leaderEmail) {
+            failedCount++
+            failedTeams.push({ teamId: team._id, teamName: team.teamName, reason: "Team leader email missing" })
+            continue
+        }
+
+        const effectiveFeedback = trimmedCustomMsg || team.submissionReview?.feedback || ""
+        const emailResult = await sendDirectEmail({
+            to: leaderEmail,
+            subject: `Shortlisted for Final Round: ${event.title}`,
+            html: buildSubmissionShortlistedEmailHtml({
+                userName: team.leaderId?.name || "Team Leader",
+                eventTitle: event.title,
+                teamName: team.teamName,
+                feedback: effectiveFeedback,
+                finalFee
+            })
+        })
+
+        if (emailResult?.success) {
+            team.submissionReview = {
+                ...(team.submissionReview?.toObject ? team.submissionReview.toObject() : team.submissionReview || {}),
+                emailSentAt: new Date(),
+                emailSentBy: req.user._id
+            }
+            await team.save()
+            sentCount++
+            updatedTeamIds.push(team._id)
+        } else {
+            failedCount++
+            failedTeams.push({
+                teamId: team._id,
+                teamName: team.teamName,
+                reason: emailResult?.error || "Email delivery failed"
+            })
+        }
+    }
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                totalMatched: teams.length,
+                sentCount,
+                skippedCount,
+                failedCount,
+                failedTeams,
+                updatedTeamIds
+            },
+            sentCount > 0
+                ? `Sent shortlist confirmation email to ${sentCount} team leader${sentCount === 1 ? "" : "s"}`
+                : skippedCount > 0
+                    ? "Selected teams were already notified"
+                    : "Failed to send confirmation emails"
+        )
     )
 })
 

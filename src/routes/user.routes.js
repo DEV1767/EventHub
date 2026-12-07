@@ -18,11 +18,11 @@ import {
 } from "../controllers/user.controllers.js"
 import { verifyJWT, authorizeRoles } from "../middlewares/auth.middleware.js"
 import { uploadImage, uploadImageOrPdf } from "../middlewares/multer.middlewares.js"
-import { authRateLimiter, uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
+import { authRateLimiter, otpSendRateLimiter, uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
 
 const router = Router()
 
-router.route("/send-otp").post(authRateLimiter, sendRegistrationOTP)
+router.route("/send-otp").post(otpSendRateLimiter, sendRegistrationOTP)
 router.route("/verify-otp").post(authRateLimiter, verifyRegistrationOTP)
 router.route("/register").post(authRateLimiter, registerUser)
 router.route("/login").post(authRateLimiter, loginUser)

@@ -51,3 +51,40 @@ export const assertEventAccess = async (
 
     throw new ApiError(403, errorMessage)
 }
+
+/**
+ * Verifies PPT submission review & shortlist email permissions.
+ * Allowed for admin, event creator (faculty), or an accepted coordinator explicitly granted canReviewSubmissions by faculty.
+ */
+export const assertPptReviewAccess = async (event, user) => {
+    if (!event || !user || !user._id) {
+        throw new ApiError(403, "Access denied: Insufficient permissions")
+    }
+
+    if (user.role === "admin") {
+        return true
+    }
+
+    if (event.createdBy && event.createdBy.toString() === user._id.toString()) {
+        return true
+    }
+
+    const coordinatorDoc = await Coordinator.findOne({
+        eventId: event._id,
+        userId: user._id,
+        invitationStatus: "accepted"
+    }).select("canReviewSubmissions")
+
+    if (coordinatorDoc?.canReviewSubmissions) {
+        return true
+    }
+
+    if (coordinatorDoc) {
+        throw new ApiError(
+            403,
+            "Access denied: Only the faculty in-charge can grant PPT review access to coordinators"
+        )
+    }
+
+    throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can evaluate submissions")
+}

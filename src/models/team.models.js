@@ -212,6 +212,13 @@ const TeamSchema=new mongoose.Schema({
         },
         reviewedAt: {
             type: Date
+        },
+        emailSentAt: {
+            type: Date
+        },
+        emailSentBy: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User"
         }
     },
     finalPayment: {

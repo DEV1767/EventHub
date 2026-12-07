@@ -21,7 +21,7 @@ export const RegisterUserSchema = joi.object({
     phonenumber: joi.string().trim().pattern(phoneRegex).required(),
     collegename: joi.string().min(2).max(100).trim().lowercase().required(),
     password: joi.string().trim().min(6).max(64).required(),
-    role: joi.string().valid("student").default("student"),
+    role: joi.string().valid("student", "faculty").default("student"),
     department: joi.string().trim().max(50).allow("").optional(),
     otp: joi.string().trim().length(6).pattern(/^[0-9]{6}$/).required()
 })

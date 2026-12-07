@@ -766,6 +766,7 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
     }
 
     const roleTrack = req.body.roleTrack || req.body.role || "Event Coordinator"
+    const canReviewSubmissions = Boolean(req.body.canReviewSubmissions)
 
     const existingInvite = await Coordinator.findOne({
         userId: student._id,
@@ -787,6 +788,7 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
         eventId: event._id,
         collegename: event.collegename,
         roleTrack,
+        canReviewSubmissions,
         invitationCode: hashedCode,
         invitationExpiry: expiry,
         invitationStatus: "accepted",
@@ -816,6 +818,7 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
                     department: student.department || ""
                 },
                 roleTrack,
+                canReviewSubmissions,
                 invitationCode: rawInvitationCode,
                 status: "accepted",
                 expiry
@@ -879,6 +882,46 @@ export const removeCoordinator = asyncHandler(async (req, res) => {
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Coordinator removed successfully")
+    )
+})
+
+export const updateCoordinatorPermissions = asyncHandler(async (req, res) => {
+    const { id, coordinatorId } = req.params
+    const { canReviewSubmissions } = req.body
+
+    if (typeof canReviewSubmissions !== "boolean") {
+        throw new ApiError(400, "canReviewSubmissions boolean value is required")
+    }
+
+    const event = await findEventSafely(id)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
+    if (!isCreator && req.user.role !== "admin") {
+        throw new ApiError(403, "Only the event faculty in-charge can grant or revoke PPT review access")
+    }
+
+    const coordinator = await Coordinator.findOneAndUpdate(
+        {
+            eventId: event._id,
+            $or: [{ _id: coordinatorId }, { userId: coordinatorId }]
+        },
+        { $set: { canReviewSubmissions } },
+        { new: true }
+    ).populate("userId", "name email phonenumber department collegename profilePicture")
+
+    if (!coordinator) {
+        throw new ApiError(404, "Coordinator not found for this event")
+    }
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            coordinator,
+            `PPT review access ${canReviewSubmissions ? "granted to" : "revoked from"} coordinator`
+        )
     )
 })
 

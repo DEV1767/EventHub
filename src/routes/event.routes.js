@@ -9,6 +9,7 @@ import {
     inviteCoordinator,
     getEventCoordinators,
     removeCoordinator,
+    updateCoordinatorPermissions,
     getEventMentors,
     assignMentor,
     removeMentor,
@@ -52,6 +53,9 @@ router.route("/:id/coordinators")
 
 router.route("/:id/coordinators/:coordinatorId")
     .delete(verifyJWT, removeCoordinator)
+
+router.route("/:id/coordinators/:coordinatorId/permissions")
+    .patch(verifyJWT, updateCoordinatorPermissions)
 
 router.route("/:id/mentors")
     .get(getEventMentors)

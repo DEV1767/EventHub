@@ -42,8 +42,11 @@ const refreshCookieOptions = {
 }
 
 const MAX_OTP_ATTEMPTS = 5
+const MAX_OTP_SENDS_PER_WINDOW = 3
 const MAX_LOGIN_ATTEMPTS = 5
 const OTP_TTL_SECONDS = 300
+const OTP_SEND_COOLDOWN_SECONDS = 60
+const OTP_SEND_WINDOW_SECONDS = 900
 const LOGIN_LOCK_SECONDS = 900
 
 const hashOtp = (email, otp) =>
@@ -98,6 +101,22 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
         throw new ApiError(409, "User with this email already exists")
     }
 
+    const cooldownKey = `otp_cooldown:${email}`
+    const sendCountKey = `otp_send_count:${email}`
+
+    const hasCooldown = await getCache(cooldownKey)
+    if (hasCooldown) {
+        throw new ApiError(429, `Please wait ${OTP_SEND_COOLDOWN_SECONDS} seconds before requesting another OTP.`)
+    }
+
+    const sentCount = Number(await getCache(sendCountKey) || 0)
+    if (sentCount >= MAX_OTP_SENDS_PER_WINDOW) {
+        throw new ApiError(
+            429,
+            `OTP send limit reached (max ${MAX_OTP_SENDS_PER_WINDOW} OTPs per 15 minutes). Please check your inbox/spam or try again later.`
+        )
+    }
+
     const otp = crypto.randomInt(100000, 999999).toString()
     const otpHash = hashOtp(email, otp)
 
@@ -105,7 +124,11 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
     if (!cached) {
         throw new ApiError(500, "Unable to save verification session in Redis. Please try again.")
     }
-    await setCache(`otp_attempts:${email}`, "0", OTP_TTL_SECONDS)
+    await Promise.all([
+        setCache(`otp_attempts:${email}`, "0", OTP_TTL_SECONDS),
+        setCache(cooldownKey, "1", OTP_SEND_COOLDOWN_SECONDS),
+        setCache(sendCountKey, String(sentCount + 1), OTP_SEND_WINDOW_SECONDS)
+    ])
 
     dispatchNotificationWithFallback({
         to: email,
@@ -118,7 +141,14 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
     })
 
     return res.status(200).json(
-        new ApiResponse(200, {}, "Verification OTP sent to your email successfully")
+        new ApiResponse(
+            200,
+            {
+                cooldownSeconds: OTP_SEND_COOLDOWN_SECONDS,
+                remainingSends: Math.max(0, MAX_OTP_SENDS_PER_WINDOW - (sentCount + 1))
+            },
+            "Verification OTP sent to your email successfully"
+        )
     )
 })
 
@@ -142,7 +172,8 @@ export const registerUser = asyncHandler(async (req, res) => {
         throw new ApiError(400, error.details[0].message)
     }
 
-    const { name, email, phonenumber, collegename, password, department, otp } = value
+    const { name, email, phonenumber, collegename, password, department, otp, role } = value
+    const safeRole = role === "faculty" ? "faculty" : "student"
     await verifyStoredOtpOrThrow(email, otp)
 
     const existingUser = await User.findOne({
@@ -159,7 +190,7 @@ export const registerUser = asyncHandler(async (req, res) => {
         phonenumber,
         collegename,
         password,
-        role: "student",
+        role: safeRole,
         department: department || "",
         isVerified: true
     })

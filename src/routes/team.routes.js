@@ -6,6 +6,7 @@ import {
     verifyPayment,
     checkInTeam,
     reviewTeamSubmission,
+    sendShortlistEmails,
     submitFinalPayment,
     verifyFinalPayment,
     getTeamQrPass,
@@ -48,6 +49,9 @@ router.route("/:teamId/check-in")
 
 router.route("/:teamId/review-submission")
     .patch(verifyJWT, reviewTeamSubmission)
+
+router.route("/events/:eventId/send-shortlist-emails")
+    .post(verifyJWT, sendShortlistEmails)
 
 router.route("/:teamId/final-payment")
     .post(verifyJWT, uploadRateLimiter, uploadImageOrPdf.single("paymentScreenshot"), submitFinalPayment)

@@ -28,6 +28,10 @@ const CoordinatorSchema = new mongoose.Schema({
         trim: true,
         default: "Event Coordinator"
     },
+    canReviewSubmissions: {
+        type: Boolean,
+        default: false
+    },
     invitationCode: {
         type: String,
         select: false
