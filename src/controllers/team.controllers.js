@@ -7,6 +7,7 @@ import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { dispatchNotificationWithFallback } from "../utils/email.js"
+import { buildTeamRegistrationSuccessEmailHtml, buildSubmissionShortlistedEmailHtml } from "../utils/emailTemplates.js"
 import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
@@ -311,8 +312,20 @@ export const registerTeam = asyncHandler(async (req, res) => {
 
     dispatchNotificationWithFallback({
         to: req.user.email,
-        subject: `Registration Confirmed: ${event.title}`,
-        html: `<h2>Hello ${req.user.name},</h2><p>Your registration for <strong>${event.title}</strong> is confirmed!</p><p>Registration Number: <strong>${regNumber}</strong></p><p>Team Name: <strong>${team.teamName}</strong></p>`,
+        subject: registrationStatus === "confirmed"
+            ? `Team Registration Successful: ${event.title}`
+            : `Team Registration Received: ${event.title}`,
+        html: buildTeamRegistrationSuccessEmailHtml({
+            userName: req.user.name,
+            eventTitle: event.title,
+            registrationNumber: regNumber,
+            teamName: team.teamName,
+            paymentStatus,
+            registrationStatus,
+            venue: event.venue,
+            startDate: event.startDate,
+            members: team.members
+        }),
         qstashPayload: {
             type: "REGISTRATION_CONFIRMED",
             data: {
@@ -321,7 +334,11 @@ export const registerTeam = asyncHandler(async (req, res) => {
                 eventTitle: event.title,
                 registrationNumber: regNumber,
                 teamName: team.teamName,
-                paymentStatus
+                paymentStatus,
+                registrationStatus,
+                venue: event.venue,
+                startDate: event.startDate,
+                members: team.members
             }
         }
     })
@@ -548,17 +565,13 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
         dispatchNotificationWithFallback({
             to: team.leaderId.email,
             subject: `Shortlisted for Final Round: ${event.title}`,
-            html: `
-                <div style="font-family: Arial, sans-serif; padding: 20px; color: #333;">
-                    <h2 style="color: #4CAF50;">Congratulations! Your Team is Shortlisted</h2>
-                    <p>Dear <strong>${team.leaderId.name}</strong>,</p>
-                    <p>Your team <strong>${team.teamName}</strong> has been selected in the presentation screening round for <strong>${event.title}</strong>.</p>
-                    ${feedback ? `<p><strong>Reviewer Feedback:</strong> ${feedback}</p>` : ""}
-                    ${finalFee > 0 ? `<p><strong>Next Step:</strong> Please complete the final participation fee of <strong>₹${finalFee}</strong> to confirm your desk participation.</p>` : "<p>Your spot is confirmed for the event!</p>"}
-                    <br/>
-                    <p>Best regards,<br/>${event.title} Organizing Committee</p>
-                </div>
-            `,
+            html: buildSubmissionShortlistedEmailHtml({
+                userName: team.leaderId.name,
+                eventTitle: event.title,
+                teamName: team.teamName,
+                feedback,
+                finalFee
+            }),
             qstashPayload: {
                 type: "SUBMISSION_SHORTLISTED",
                 data: {
@@ -566,6 +579,7 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
                     userName: team.leaderId.name,
                     eventTitle: event.title,
                     teamName: team.teamName,
+                    feedback,
                     finalFee
                 }
             }

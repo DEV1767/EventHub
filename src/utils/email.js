@@ -45,26 +45,72 @@ const sendViaResend = async ({ to, subject, html }) => {
     return { success: true, provider: "resend", messageId: data?.id }
 }
 
-const getBrevoApiKey = () => (process.env.BREVO_API_KEY || process.env.BRAVO_API_KEY || "").trim()
 const getResendApiKey = () => (process.env.RESEND_API_KEY || "").trim()
 const getEmailWebhookUrl = () => (process.env.EMAIL_WEBHOOK_URL || "").trim()
 
-const sendViaBrevo = async ({ to, subject, html }) => {
-    const senderEmail = (process.env.BREVO_SENDER_EMAIL || process.env.APP_EMAIL || "").trim()
-    if (!senderEmail) {
+const brevoCooldownUntil = new Map()
+const BREVO_QUOTA_COOLDOWN_MS = 30 * 60 * 1000
+
+const getBrevoAccounts = () => {
+    const defaultSender = (process.env.BREVO_SENDER_EMAIL || process.env.APP_EMAIL || "").trim()
+    const accounts = []
+    const seenKeys = new Set()
+
+    const addAccount = (key, senderEmail, label) => {
+        const cleanKey = (key || "").trim()
+        if (!cleanKey || seenKeys.has(cleanKey)) return
+        seenKeys.add(cleanKey)
+        accounts.push({
+            label,
+            apiKey: cleanKey,
+            senderEmail: (senderEmail || defaultSender).trim()
+        })
+    }
+
+    addAccount(
+        process.env.BREVO_API_KEY || process.env.BRAVO_API_KEY,
+        process.env.BREVO_SENDER_EMAIL,
+        "Brevo #1"
+    )
+
+    for (let i = 2; i <= 10; i++) {
+        addAccount(
+            process.env[`BREVO_API_KEY_${i}`] || process.env[`BRAVO_API_KEY_${i}`],
+            process.env[`BREVO_SENDER_EMAIL_${i}`],
+            `Brevo #${i}`
+        )
+    }
+
+    const extraKeys = (process.env.BREVO_API_KEYS || "")
+        .split(",")
+        .map((k) => k.trim())
+        .filter(Boolean)
+    extraKeys.forEach((key, idx) => {
+        addAccount(key, defaultSender, `Brevo #${accounts.length + 1 || idx + 1}`)
+    })
+
+    return accounts
+}
+
+const sendViaBrevo = async ({ to, subject, html }, account = null) => {
+    const target = account || getBrevoAccounts()[0]
+    if (!target) {
+        throw new Error("No Brevo API key configured")
+    }
+    if (!target.senderEmail) {
         throw new Error("APP_EMAIL or BREVO_SENDER_EMAIL is required for Brevo delivery")
     }
 
     const response = await fetch("https://api.brevo.com/v3/smtp/email", {
         method: "POST",
         headers: {
-            "api-key": getBrevoApiKey(),
+            "api-key": target.apiKey,
             "Content-Type": "application/json"
         },
         body: JSON.stringify({
             sender: {
                 name: process.env.EMAIL_SENDER_NAME || "EventHub Notifications",
-                email: senderEmail
+                email: target.senderEmail
             },
             to: (Array.isArray(to) ? to : [to]).map(email => ({ email })),
             subject,
@@ -75,10 +121,13 @@ const sendViaBrevo = async ({ to, subject, html }) => {
 
     if (!response.ok) {
         const errText = await response.text()
-        throw new Error(`Brevo API error (${response.status}): ${errText}`)
+        const isQuotaError = response.status === 402 || response.status === 429 || /limit|quota|credit/i.test(errText)
+        const error = new Error(`${target.label} API error (${response.status}): ${errText}`)
+        error.isQuotaError = isQuotaError
+        throw error
     }
     const data = await response.json()
-    return { success: true, provider: "brevo", messageId: data?.messageId }
+    return { success: true, provider: "brevo", account: target.label, messageId: data?.messageId }
 }
 
 const sendViaWebhook = async ({ to, subject, html }) => {
@@ -106,42 +155,77 @@ const sendViaWebhook = async ({ to, subject, html }) => {
     return { success: true, provider: "webhook" }
 }
 
+const initialBrevoCount = getBrevoAccounts().length
 const activeEmailProvider = getResendApiKey()
-    ? "Resend HTTPS API"
-    : getBrevoApiKey()
-        ? "Brevo HTTPS API"
+    ? `Resend HTTPS API${initialBrevoCount ? ` (+ ${initialBrevoCount} Brevo fallback)` : ""}`
+    : initialBrevoCount
+        ? `Brevo HTTPS API (${initialBrevoCount} key${initialBrevoCount > 1 ? "s" : ""})`
         : getEmailWebhookUrl()
             ? "HTTPS Email Webhook"
             : "SMTP fallback (blocked on Render Free)"
 console.log(`[EMAIL] Active delivery provider: ${activeEmailProvider}`)
 
 export const sendDirectEmail = async ({ to, subject, html }) => {
-    try {
-        if (getResendApiKey()) {
-            return await sendViaResend({ to, subject, html })
-        }
-        if (getBrevoApiKey()) {
-            return await sendViaBrevo({ to, subject, html })
-        }
-        if (getEmailWebhookUrl()) {
-            return await sendViaWebhook({ to, subject, html })
-        }
+    const errors = []
+    const now = Date.now()
 
-        const info = await transporter.sendMail({
-            from: getSenderAddress(),
-            to,
-            subject,
-            html
-        })
-        return { success: true, provider: "smtp", messageId: info.messageId }
-    } catch (error) {
-        const msg = error?.message || "Unknown email error"
-        const hint = /timeout/i.test(msg)
-            ? " (Outbound SMTP ports 25/465/587 are blocked on Render Free tier — set BREVO_API_KEY, RESEND_API_KEY, or EMAIL_WEBHOOK_URL to send over HTTPS port 443)"
-            : ""
-        console.error(`Direct email delivery failed: ${msg}${hint}`)
-        return { success: false, error: msg }
+    if (getResendApiKey()) {
+        try {
+            return await sendViaResend({ to, subject, html })
+        } catch (err) {
+            errors.push(`Resend: ${err?.message || "Failed"}`)
+            console.warn(`[EMAIL_FALLBACK] Resend failed; trying next provider: ${err?.message}`)
+        }
     }
+
+    const brevoAccounts = getBrevoAccounts()
+    const readyBrevo = brevoAccounts.filter((acc) => (brevoCooldownUntil.get(acc.label) || 0) <= now)
+    const cooledBrevo = brevoAccounts.filter((acc) => (brevoCooldownUntil.get(acc.label) || 0) > now)
+
+    for (const account of [...readyBrevo, ...cooledBrevo]) {
+        try {
+            const res = await sendViaBrevo({ to, subject, html }, account)
+            brevoCooldownUntil.delete(account.label)
+            return res
+        } catch (err) {
+            errors.push(err?.message || `${account.label} failed`)
+            if (err?.isQuotaError) {
+                brevoCooldownUntil.set(account.label, Date.now() + BREVO_QUOTA_COOLDOWN_MS)
+            }
+            console.warn(`[EMAIL_FALLBACK] ${account.label} failed; trying next fallback: ${err?.message}`)
+        }
+    }
+
+    if (getEmailWebhookUrl()) {
+        try {
+            return await sendViaWebhook({ to, subject, html })
+        } catch (err) {
+            errors.push(`Webhook: ${err?.message || "Failed"}`)
+            console.warn(`[EMAIL_FALLBACK] Webhook failed: ${err?.message}`)
+        }
+    }
+
+    if (process.env.APP_EMAIL && process.env.APP_EMAIL_PASSWORD) {
+        try {
+            const info = await transporter.sendMail({
+                from: getSenderAddress(),
+                to,
+                subject,
+                html
+            })
+            return { success: true, provider: "smtp", messageId: info.messageId }
+        } catch (error) {
+            const msg = error?.message || "Unknown email error"
+            const hint = /timeout/i.test(msg)
+                ? " (Outbound SMTP ports 25/465/587 are blocked on Render Free tier — set BREVO_API_KEY, RESEND_API_KEY, or EMAIL_WEBHOOK_URL to send over HTTPS port 443)"
+                : ""
+            errors.push(`SMTP: ${msg}${hint}`)
+        }
+    }
+
+    const combinedError = errors.length > 0 ? errors.join(" | ") : "No email delivery provider configured"
+    console.error(`Direct email delivery failed: ${combinedError}`)
+    return { success: false, error: combinedError }
 }
 
 export const dispatchNotificationWithFallback = async ({ to, subject, html, qstashPayload }) => {

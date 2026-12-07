@@ -1,0 +1,380 @@
+const escapeHtml = (value) =>
+    String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;")
+
+const formatDetailRows = (rows = []) =>
+    rows
+        .filter((row) => row && row.value !== undefined && row.value !== null && String(row.value).trim() !== "")
+        .map(
+            (row, index) => `
+            <tr>
+                <td style="padding: 11px 16px; font-size: 13px; font-weight: 600; color: #64748B; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""} width: 42%;">
+                    ${escapeHtml(row.label)}
+                </td>
+                <td style="padding: 11px 16px; font-size: 14px; font-weight: 700; color: #0F172A; text-align: right; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
+                    ${escapeHtml(row.value)}
+                </td>
+            </tr>`
+        )
+        .join("")
+
+const getFrontendBaseUrl = () => {
+    const raw = (process.env.FRONTEND_URL || process.env.CORS_ORIGIN || "https://eventhub-eight-delta.vercel.app")
+        .split(",")[0]
+        .trim()
+        .replace(/\/$/, "")
+    return /^https?:\/\//i.test(raw) ? raw : "https://eventhub-eight-delta.vercel.app"
+}
+
+const getBrandLogoUrl = () => {
+    if (process.env.EMAIL_LOGO_URL) return process.env.EMAIL_LOGO_URL.trim()
+    const base = getFrontendBaseUrl()
+    return /^https:\/\//i.test(base)
+        ? `${base}/eventhub-logo.png`
+        : "https://eventhub-eight-delta.vercel.app/eventhub-logo.png"
+}
+
+const renderEmailLayout = ({
+    badge,
+    heading,
+    preheader = "",
+    bodyHtml,
+    logoUrl = getBrandLogoUrl(),
+    portalUrl = getFrontendBaseUrl(),
+    footerNote = "This is an automated notification from EventHub. Please do not reply directly to this email."
+}) => `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${escapeHtml(heading)}</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #FFF7ED; font-family: 'Plus Jakarta Sans', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #0F172A; -webkit-font-smoothing: antialiased;">
+    ${preheader ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">${escapeHtml(preheader)}</div>` : ""}
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFF7ED; padding: 32px 14px;">
+        <tr>
+            <td align="center">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width: 580px; background-color: #FFFFFF; border: 1px solid #FED7AA; border-radius: 18px; overflow: hidden; box-shadow: 0 10px 30px rgba(234, 88, 12, 0.08);">
+                    <!-- Brand Header -->
+                    <tr>
+                        <td style="background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%); padding: 24px 30px;">
+                            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                                <tr>
+                                    <td valign="middle">
+                                        <a href="${escapeHtml(portalUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">
+                                            <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                                                <tr>
+                                                    <td valign="middle" align="center" style="background-color: #FFFFFF; width: 42px; height: 42px; border-radius: 11px; padding: 4px;">
+                                                        <img src="${escapeHtml(logoUrl)}" alt="EventHub Logo" width="32" height="32" style="display: block; width: 32px; height: 32px; border: 0; object-fit: contain;" />
+                                                    </td>
+                                                    <td valign="middle" style="padding-left: 12px;">
+                                                        <div style="color: #FFFFFF; font-size: 20px; font-weight: 800; letter-spacing: -0.4px; line-height: 1.1;">EventHub</div>
+                                                        <div style="color: #FFEDD5; font-size: 11px; font-weight: 600; letter-spacing: 0.4px; margin-top: 2px;">CAMPUS EVENTS &amp; QR PASSES</div>
+                                                    </td>
+                                                </tr>
+                                            </table>
+                                        </a>
+                                    </td>
+                                    <td align="right" valign="middle">
+                                        <span style="display: inline-block; background-color: rgba(255, 255, 255, 0.2); border: 1px solid rgba(255, 255, 255, 0.35); color: #FFFFFF; font-size: 11px; font-weight: 700; letter-spacing: 0.7px; padding: 6px 12px; border-radius: 999px; text-transform: uppercase;">
+                                            ${escapeHtml(badge)}
+                                        </span>
+                                    </td>
+                                </tr>
+                            </table>
+                        </td>
+                    </tr>
+
+                    <!-- Body Content -->
+                    <tr>
+                        <td style="padding: 30px 30px 26px 30px;">
+                            <h1 style="margin: 0 0 14px 0; font-size: 22px; line-height: 1.3; font-weight: 800; color: #0F172A; letter-spacing: -0.4px;">
+                                ${escapeHtml(heading)}
+                            </h1>
+                            ${bodyHtml}
+                        </td>
+                    </tr>
+
+                    <!-- Footer -->
+                    <tr>
+                        <td style="background-color: #FFFBF7; border-top: 1px solid #FFEDD5; padding: 20px 30px; text-align: center;">
+                            <p style="margin: 0 0 8px 0; font-size: 13px; font-weight: 600; color: #334155;">
+                                Made with <span style="color: #FF6B00; font-size: 15px; line-height: 1;">&#9829;</span> by
+                                <a href="https://my-portfoliyo-nine.vercel.app/" target="_blank" rel="noopener noreferrer" style="color: #FF6B00; font-weight: 800; text-decoration: none;">Shivam</a>
+                                <span style="color: #64748B;">and</span>
+                                <a href="${escapeHtml(portalUrl)}" target="_blank" rel="noopener noreferrer" style="color: #FF6B00; font-weight: 800; text-decoration: none;">Team</a>
+                            </p>
+                            <p style="margin: 0; font-size: 11px; line-height: 1.5; color: #94A3B8;">
+                                ${escapeHtml(footerNote)}
+                            </p>
+                        </td>
+                    </tr>
+                </table>
+            </td>
+        </tr>
+    </table>
+</body>
+</html>`
+
+export const buildOtpEmailHtml = ({ otp, expiryMinutes = 5 }) =>
+    renderEmailLayout({
+        badge: "Email Verification",
+        heading: "Verify Your EventHub Email",
+        preheader: `Your EventHub verification code is ${otp}. Valid for ${expiryMinutes} minutes.`,
+        bodyHtml: `
+            <p style="margin: 0 0 18px 0; font-size: 15px; line-height: 1.65; color: #475569;">
+                Use the one-time verification code below to complete your EventHub account registration:
+            </p>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 20px 0;">
+                <tr>
+                    <td align="center" style="background-color: #FFF7ED; border: 2px dashed #FB923C; border-radius: 14px; padding: 22px 16px;">
+                        <div style="font-size: 11px; font-weight: 700; letter-spacing: 1.4px; text-transform: uppercase; color: #EA580C; margin-bottom: 8px;">
+                            One-Time Passcode
+                        </div>
+                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 36px; font-weight: 800; letter-spacing: 9px; color: #EA580C; line-height: 1.1; padding-left: 9px;">
+                            ${escapeHtml(otp)}
+                        </div>
+                    </td>
+                </tr>
+            </table>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border-left: 4px solid #FF6B00; border-radius: 0 10px 10px 0;">
+                <tr>
+                    <td style="padding: 12px 16px; font-size: 13.5px; line-height: 1.55; color: #475569;">
+                        This code expires in <strong style="color: #0F172A;">${escapeHtml(expiryMinutes)} minutes</strong>. Never share this OTP with anyone. If you didn't request this, you can safely ignore this email.
+                    </td>
+                </tr>
+            </table>
+        `
+    })
+
+export const buildPasswordResetEmailHtml = ({ resetUrl, expiryMinutes = 20 }) => {
+    const safeUrl = escapeHtml(resetUrl)
+    return renderEmailLayout({
+        badge: "Security",
+        heading: "Reset Your Password",
+        preheader: `Reset your EventHub password within ${expiryMinutes} minutes.`,
+        bodyHtml: `
+            <p style="margin: 0 0 18px 0; font-size: 15px; line-height: 1.65; color: #475569;">
+                We received a request to reset the password for your EventHub account. Click the button below to choose a new password:
+            </p>
+            <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin: 24px 0;">
+                <tr>
+                    <td align="center" style="border-radius: 12px; background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%);">
+                        <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; padding: 14px 28px; font-size: 15px; font-weight: 700; color: #FFFFFF; text-decoration: none; border-radius: 12px;">
+                            Reset Password &rarr;
+                        </a>
+                    </td>
+                </tr>
+            </table>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border: 1px solid #FFEDD5; border-radius: 12px; margin-bottom: 16px;">
+                <tr>
+                    <td style="padding: 13px 16px; font-size: 13.5px; line-height: 1.55; color: #475569;">
+                        This secure link expires in <strong style="color: #0F172A;">${escapeHtml(expiryMinutes)} minutes</strong>. If you did not request a password reset, you can safely ignore this email.
+                    </td>
+                </tr>
+            </table>
+            <p style="margin: 0; font-size: 12px; line-height: 1.55; color: #64748B; word-break: break-all;">
+                Trouble clicking the button? Copy this link into your browser:<br />
+                <a href="${safeUrl}" style="color: #EA580C; text-decoration: underline;">${safeUrl}</a>
+            </p>
+        `
+    })
+}
+
+const formatIstDateTime = (value) => {
+    if (!value) return ""
+    const date = new Date(value)
+    if (Number.isNaN(date.getTime())) return ""
+    return `${date.toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        weekday: "short",
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true
+    })} IST`
+}
+
+const formatTeamRosterRows = (members = []) =>
+    members
+        .filter((m) => m && (m.name || m.email))
+        .map((member, index) => {
+            const roleLabel = index === 0 ? "Team Leader" : `Member ${index + 1}`
+            const badgeStyle =
+                index === 0
+                    ? "background-color: #FF6B00; color: #FFFFFF;"
+                    : "background-color: #FFEDD5; color: #C2410C;"
+            return `
+            <tr>
+                <td style="padding: 10px 14px; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
+                    <div style="font-size: 13.5px; font-weight: 700; color: #0F172A;">
+                        ${escapeHtml(member.name || member.email)}
+                    </div>
+                    ${member.email || member.department ? `<div style="font-size: 12px; color: #64748B; margin-top: 2px;">${escapeHtml([member.email, member.department].filter(Boolean).join(" • "))}</div>` : ""}
+                </td>
+                <td align="right" valign="middle" style="padding: 10px 14px; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
+                    <span style="display: inline-block; ${badgeStyle} font-size: 10.5px; font-weight: 700; padding: 4px 10px; border-radius: 999px; letter-spacing: 0.3px;">
+                        ${escapeHtml(roleLabel)}
+                    </span>
+                </td>
+            </tr>`
+        })
+        .join("")
+
+export const buildTeamRegistrationSuccessEmailHtml = ({
+    userName,
+    eventTitle,
+    registrationNumber,
+    teamName,
+    paymentStatus,
+    registrationStatus = "confirmed",
+    venue = "",
+    startDate = "",
+    members = []
+}) => {
+    const isConfirmed = registrationStatus === "confirmed"
+    const portalUrl = getFrontendBaseUrl()
+    const formattedStart = formatIstDateTime(startDate)
+    const rosterHtml = formatTeamRosterRows(members)
+
+    return renderEmailLayout({
+        badge: isConfirmed ? "Team Registered" : "Registration Received",
+        heading: isConfirmed ? "Team Registration Successful!" : "Team Registration Submitted!",
+        preheader: `Team ${teamName} (${registrationNumber}) registered for ${eventTitle}.`,
+        portalUrl,
+        bodyHtml: `
+            <p style="margin: 0 0 18px 0; font-size: 15px; line-height: 1.65; color: #475569;">
+                Hello <strong style="color: #0F172A;">${escapeHtml(userName)}</strong>,<br />
+                ${isConfirmed
+                    ? `Your team <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> is officially registered for <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>!`
+                    : `We have received your registration for team <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> in <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>.`}
+            </p>
+
+            <!-- Highlighted Registration Pass Banner -->
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 18px 0;">
+                <tr>
+                    <td align="center" style="background-color: #FFF7ED; border: 2px dashed #FB923C; border-radius: 14px; padding: 18px 16px;">
+                        <div style="font-size: 11px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; color: #EA580C; margin-bottom: 6px;">
+                            Team Registration ID
+                        </div>
+                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 24px; font-weight: 800; letter-spacing: 2px; color: #0F172A; line-height: 1.2;">
+                            ${escapeHtml(registrationNumber)}
+                        </div>
+                        <div style="font-size: 12px; font-weight: 600; color: #C2410C; margin-top: 6px;">
+                            ${isConfirmed
+                                ? "Your QR Gate Pass is active in your EventHub dashboard"
+                                : "Pending coordinator verification — QR pass unlocks after approval"}
+                        </div>
+                    </td>
+                </tr>
+            </table>
+
+            <!-- Event & Payment Summary -->
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border: 1px solid #FED7AA; border-radius: 14px; overflow: hidden; margin: 18px 0;">
+                ${formatDetailRows([
+                    { label: "Event", value: eventTitle },
+                    { label: "Team Name", value: teamName },
+                    ...(members.length > 0 ? [{ label: "Team Size", value: `${members.length} Member${members.length === 1 ? "" : "s"}` }] : []),
+                    ...(venue ? [{ label: "Venue", value: venue }] : []),
+                    ...(formattedStart ? [{ label: "Starts", value: formattedStart }] : []),
+                    { label: "Payment Status", value: paymentStatus ? String(paymentStatus).replace(/_/g, " ").toUpperCase() : "" }
+                ])}
+            </table>
+
+            ${rosterHtml ? `
+            <!-- Team Roster -->
+            <div style="font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.7px; color: #EA580C; margin: 18px 0 8px 0;">
+                Registered Team Roster
+            </div>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFFFF; border: 1px solid #FED7AA; border-radius: 14px; overflow: hidden; margin-bottom: 20px;">
+                ${rosterHtml}
+            </table>` : ""}
+
+            <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin: 22px 0 6px 0;">
+                <tr>
+                    <td align="center" style="border-radius: 12px; background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%);">
+                        <a href="${escapeHtml(portalUrl)}" target="_blank" rel="noopener noreferrer" style="display: inline-block; padding: 13px 26px; font-size: 14.5px; font-weight: 700; color: #FFFFFF; text-decoration: none; border-radius: 12px;">
+                            View Team &amp; QR Pass &rarr;
+                        </a>
+                    </td>
+                </tr>
+            </table>
+        `
+    })
+}
+
+export const buildRegistrationConfirmedEmailHtml = (params) =>
+    buildTeamRegistrationSuccessEmailHtml(params)
+
+export const buildSubmissionShortlistedEmailHtml = ({
+    userName,
+    eventTitle,
+    teamName,
+    feedback,
+    finalFee = 0
+}) =>
+    renderEmailLayout({
+        badge: "Shortlisted",
+        heading: "Congratulations! You're in the Final Round",
+        preheader: `Team ${teamName} has been shortlisted for ${eventTitle}.`,
+        bodyHtml: `
+            <p style="margin: 0 0 16px 0; font-size: 15px; line-height: 1.65; color: #475569;">
+                Dear <strong style="color: #0F172A;">${escapeHtml(userName)}</strong>,<br />
+                Great news! Your team <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> has been selected in the screening round for <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>.
+            </p>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border: 1px solid #FED7AA; border-radius: 14px; overflow: hidden; margin: 18px 0;">
+                ${formatDetailRows([
+                    { label: "Event", value: eventTitle },
+                    { label: "Team Name", value: teamName },
+                    { label: "Status", value: "SHORTLISTED" },
+                    ...(finalFee > 0 ? [{ label: "Final Participation Fee", value: `₹${finalFee}` }] : [])
+                ])}
+            </table>
+            ${feedback ? `
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFF7ED; border-left: 4px solid #FF6B00; border-radius: 0 10px 10px 0; margin-bottom: 16px;">
+                <tr>
+                    <td style="padding: 12px 16px; font-size: 13.5px; line-height: 1.55; color: #475569;">
+                        <strong style="color: #0F172A;">Reviewer Feedback:</strong> ${escapeHtml(feedback)}
+                    </td>
+                </tr>
+            </table>` : ""}
+            <p style="margin: 0; font-size: 14px; line-height: 1.6; color: #475569;">
+                ${finalFee > 0
+                    ? `<strong>Next Step:</strong> Log in to EventHub and complete the final participation fee of <strong style="color: #EA580C;">₹${escapeHtml(finalFee)}</strong> to unlock your final gate pass.`
+                    : `Your final participation spot is confirmed! Check your dashboard for event-day check-in instructions.`}
+            </p>
+        `
+    })
+
+export const buildExpenseApprovedEmailHtml = ({
+    coordinatorName,
+    claimTitle,
+    approvedAmount
+}) =>
+    renderEmailLayout({
+        badge: "Accounts Desk",
+        heading: "Expense Claim Approved",
+        preheader: `Your reimbursement claim "${claimTitle}" (₹${approvedAmount}) was approved.`,
+        bodyHtml: `
+            <p style="margin: 0 0 16px 0; font-size: 15px; line-height: 1.65; color: #475569;">
+                Dear <strong style="color: #0F172A;">${escapeHtml(coordinatorName)}</strong>,<br />
+                Your reimbursement claim has been reviewed and approved by the EventHub Accounts Desk.
+            </p>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border: 1px solid #FED7AA; border-radius: 14px; overflow: hidden; margin: 18px 0;">
+                ${formatDetailRows([
+                    { label: "Claim Title", value: claimTitle },
+                    { label: "Approved Amount", value: `₹${approvedAmount}` },
+                    { label: "Status", value: "APPROVED" }
+                ])}
+            </table>
+            <p style="margin: 0; font-size: 13.5px; line-height: 1.6; color: #64748B;">
+                You can track the reimbursement status anytime in your EventHub Coordinator Finance dashboard.
+            </p>
+        `
+    })

@@ -9,6 +9,7 @@ import asyncHandler from "../utils/asyncHandler.js"
 import { deletFromCloudinary, uploadOnCloudinary } from "../utils/cloudinary.js"
 import { getCache, setCache, deleteCache } from "../utils/redis.helpers.js"
 import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
+import { buildOtpEmailHtml, buildPasswordResetEmailHtml } from "../utils/emailTemplates.js"
 import {
      SendOtpSchema,
      VerifyOtpSchema,
@@ -109,16 +110,7 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
     dispatchNotificationWithFallback({
         to: email,
         subject: "EventHub Registration Verification OTP",
-        html: `
-            <div style="font-family: Arial, sans-serif; padding: 20px; color: #333;">
-                <h2 style="color: #4CAF50;">Verify Your Email</h2>
-                <p>Your one-time verification code for EventHub registration is:</p>
-                <h1 style="color: #4CAF50; letter-spacing: 6px; font-size: 32px;">${otp}</h1>
-                <p>This code will expire in <strong>5 minutes</strong>. If you did not request this, please ignore this email.</p>
-                <br/>
-                <p>Best regards,<br/>EventHub Security Team</p>
-            </div>
-        `,
+        html: buildOtpEmailHtml({ otp, expiryMinutes: 5 }),
         qstashPayload: {
             type: "OTP_SENT",
             data: { email, otp }
@@ -473,14 +465,7 @@ export const forgotPassword = asyncHandler(async (req, res) => {
         sendDirectEmail({
             to: user.email,
             subject: "EventHub Password Reset Request",
-            html: `
-                <div style="font-family: Arial, sans-serif; padding: 20px; color: #333;">
-                    <h2 style="color: #FF6B00;">Password Reset Request</h2>
-                    <p>We received a request to reset your EventHub password.</p>
-                    <p><a href="${resetUrl}" style="display:inline-block;padding:10px 18px;background:#FF6B00;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Reset Password</a></p>
-                    <p>This link will expire in <strong>20 minutes</strong>. If you did not request this, you can safely ignore this email.</p>
-                </div>
-            `
+            html: buildPasswordResetEmailHtml({ resetUrl, expiryMinutes: 20 })
         }).catch((err) => {
             console.error("Password reset email failed:", err?.message)
         })

@@ -49,7 +49,10 @@ def get_reranker_model():
     if _reranker_model is None:
         with _reranker_lock:
             if _reranker_model is None:
-                _reranker_model = HuggingFaceCrossEncoder(model_name="BAAI/bge-reranker-base")
+                _reranker_model = HuggingFaceCrossEncoder(
+                    model_name="BAAI/bge-reranker-base",
+                    model_kwargs={"device": "cpu"}
+                )
     return _reranker_model
 
 

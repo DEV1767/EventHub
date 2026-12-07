@@ -56,6 +56,16 @@ services:
         value: production
       - key: BREVO_API_KEY
         sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
+      - key: BREVO_API_KEY_2
+        sync: false
+      - key: BREVO_SENDER_EMAIL_2
+        sync: false
+      - key: BREVO_API_KEY_3
+        sync: false
+      - key: BREVO_SENDER_EMAIL_3
+        sync: false
       - key: RESEND_API_KEY
         sync: false
       - key: EMAIL_WEBHOOK_URL
