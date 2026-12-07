@@ -333,13 +333,9 @@ export const updateUserProfile=asyncHandler(async(req,res)=>{
     const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000
     let updateFields = {}
 
-    if (name && name.trim() !== req.user.name) {
-        if (req.user.lastNameUpdateAt) {
-            const timeDiff = Date.now() - new Date(req.user.lastNameUpdateAt).getTime()
-            if (timeDiff < FOURTEEN_DAYS_MS) {
-                const daysLeft = Math.ceil((FOURTEEN_DAYS_MS - timeDiff) / (24 * 60 * 60 * 1000))
-                throw new ApiError(400, `You can only update your name once every 14 days. You can update it again in ${daysLeft} day(s).`)
-            }
+    if (name && name.trim() !== req.user.name?.trim()) {
+        if (req.user.name && req.user.name.trim().length > 0) {
+            throw new ApiError(403, "Your profile name is locked once set and cannot be changed.")
         }
         updateFields.name = name.trim()
         updateFields.lastNameUpdateAt = new Date()
@@ -424,20 +420,18 @@ export const updateIdCard = asyncHandler(async (req, res) => {
         throw new ApiError(400, "College ID card image file is required")
     }
 
-    const uploadedImage = await uploadOnCloudinary(idCardLocalPath, "eventhub/id_cards")
-    if (!uploadedImage?.url) {
-        throw new ApiError(500, "Failed to upload ID card image to cloud storage")
-    }
-
     const user = await User.findById(req.user._id)
     if (!user) {
         throw new ApiError(404, "User not found")
     }
 
-    if (user.idCard?.public_id) {
-        try {
-            await deletFromCloudinary(user.idCard.public_id)
-        } catch (_) {}
+    if (user.idCard?.url) {
+        throw new ApiError(403, "College ID card is already uploaded and cannot be changed.")
+    }
+
+    const uploadedImage = await uploadOnCloudinary(idCardLocalPath, "eventhub/id_cards")
+    if (!uploadedImage?.url) {
+        throw new ApiError(500, "Failed to upload ID card image to cloud storage")
     }
 
     user.idCard = {
