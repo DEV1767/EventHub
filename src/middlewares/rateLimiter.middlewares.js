@@ -61,7 +61,7 @@ export const otpSendRateLimiter = createLimiter({
         const hasEmail = typeof req.body?.email === "string" && req.body.email.trim().length > 0
         return hasEmail ? 3 : 60
     },
-    message: "Too many OTP requests. Maximum 3 OTP emails allowed every 15 minutes."
+    message: "Bas kar bhai, itne OTP mat bhej"
 })
 
 export const uploadRateLimiter = createLimiter({

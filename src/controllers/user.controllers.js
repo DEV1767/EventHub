@@ -113,7 +113,7 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
     if (sentCount >= MAX_OTP_SENDS_PER_WINDOW) {
         throw new ApiError(
             429,
-            `OTP send limit reached (max ${MAX_OTP_SENDS_PER_WINDOW} OTPs per 15 minutes). Please check your inbox/spam or try again later.`
+            "Bas kar bhai, itne OTP mat bhej"
         )
     }
 
