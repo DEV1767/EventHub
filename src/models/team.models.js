@@ -152,6 +152,17 @@ const TeamSchema=new mongoose.Schema({
             type: String,
             default: ""
         },
+        memberKey: {
+            type: String,
+            trim: true,
+            lowercase: true,
+            default: ""
+        },
+        memberName: {
+            type: String,
+            trim: true,
+            default: ""
+        },
         claimedAt: {
             type: Date,
             default: Date.now

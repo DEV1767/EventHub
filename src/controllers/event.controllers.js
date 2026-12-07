@@ -1110,7 +1110,8 @@ export const warmEventCheckInCache = async (event) => {
             for (const claim of teamMealClaims) {
                 if (claim?.slotId) {
                     if (!mealClaimsBySlot[claim.slotId]) mealClaimsBySlot[claim.slotId] = []
-                    mealClaimsBySlot[claim.slotId].push(regNo)
+                    const mKey = (claim.memberKey || "team").toLowerCase().trim()
+                    mealClaimsBySlot[claim.slotId].push(`${regNo}::${mKey}`)
                 }
             }
 
@@ -1127,6 +1128,7 @@ export const warmEventCheckInCache = async (event) => {
                     name: m.name,
                     email: m.email,
                     phonenumber: m.phonenumber,
+                    collegeId: m.collegeId || "",
                     department: m.department
                 })),
                 paymentMethod: team.paymentMethod,
@@ -1140,6 +1142,8 @@ export const warmEventCheckInCache = async (event) => {
                 mealClaims: teamMealClaims.map((c) => ({
                     slotId: c.slotId,
                     slotName: c.slotName,
+                    memberKey: (c.memberKey || "").toLowerCase().trim(),
+                    memberName: c.memberName || "",
                     claimedAt: c.claimedAt || null
                 })),
                 checkedIn: !!team.checkedIn,

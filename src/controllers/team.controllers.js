@@ -1091,8 +1091,39 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
     )
 })
 
+const buildMealMemberRoster = (members = [], mealClaims = [], slotId, leaderEmail = "", leaderName = "") => {
+    const rawMembers = Array.isArray(members) && members.length > 0
+        ? members
+        : [{ name: leaderName || "Participant", email: leaderEmail || "member-0", department: "" }]
+
+    const slotClaims = (Array.isArray(mealClaims) ? mealClaims : []).filter((c) => c?.slotId === slotId)
+    const hasLegacyTeamClaim = slotClaims.some((c) => !c.memberKey)
+    const legacyClaimTime = slotClaims.find((c) => !c.memberKey)?.claimedAt || null
+    const claimByKey = new Map()
+    for (const c of slotClaims) {
+        if (c.memberKey) {
+            claimByKey.set(c.memberKey.toLowerCase().trim(), c.claimedAt || null)
+        }
+    }
+
+    return rawMembers.map((m, idx) => {
+        const key = String(m.email || m.collegeId || `member-${idx}`).toLowerCase().trim()
+        const claimed = hasLegacyTeamClaim || claimByKey.has(key)
+        return {
+            memberKey: key,
+            name: m.name || `Member ${idx + 1}`,
+            email: m.email || "",
+            collegeId: m.collegeId || "",
+            department: m.department || "",
+            isLeader: idx === 0,
+            claimed,
+            claimedAt: claimByKey.get(key) || (hasLegacyTeamClaim ? legacyClaimTime : null)
+        }
+    })
+}
+
 export const claimMealPass = asyncHandler(async (req, res) => {
-    const { qrData, eventId, slotId } = req.body
+    const { qrData, eventId, slotId, memberKeys, action } = req.body
 
     if (!qrData || !slotId) {
         throw new ApiError(400, "qrData and slotId are required")
@@ -1135,6 +1166,140 @@ export const claimMealPass = asyncHandler(async (req, res) => {
 
     const userCollege = req.user.collegename?.toLowerCase().trim()
     const isStaffOrAdmin = ["faculty", "principal", "admin", "organiser"].includes(req.user.role?.toLowerCase())
+
+    const processMealAction = async ({
+        targetEventId,
+        targetTeamId,
+        targetRegNo,
+        teamName,
+        leaderName,
+        leaderEmail,
+        members,
+        mealClaims,
+        slotName,
+        updateRedisSnapshot
+    }) => {
+        const roster = buildMealMemberRoster(members, mealClaims, slotId, leaderEmail, leaderName)
+        const claimedCount = roster.filter((m) => m.claimed).length
+        const allClaimed = claimedCount === roster.length
+
+        // Step 1: Preview mode (no memberKeys selected yet) -> return roster & tick status
+        const requestedKeys = Array.isArray(memberKeys)
+            ? memberKeys.map((k) => String(k || "").toLowerCase().trim()).filter(Boolean)
+            : []
+
+        if (action === "preview" || requestedKeys.length === 0) {
+            return res.status(200).json(
+                new ApiResponse(200, {
+                    mode: "select_members",
+                    alreadyClaimed: allClaimed,
+                    claimed: false,
+                    teamId: targetTeamId,
+                    teamName,
+                    registrationNumber: targetRegNo,
+                    slotId,
+                    slotName,
+                    memberCount: roster.length,
+                    claimedCount,
+                    remainingCount: roster.length - claimedCount,
+                    leaderName,
+                    members: roster
+                }, allClaimed
+                    ? `All members of ${teamName} have already taken '${slotName}'.`
+                    : `Select team members receiving '${slotName}'.`)
+            )
+        }
+
+        // Step 2: Claim selected memberKeys
+        const validToClaim = roster.filter((m) => !m.claimed && requestedKeys.includes(m.memberKey))
+        if (validToClaim.length === 0) {
+            return res.status(400).json(
+                new ApiResponse(400, {
+                    alreadyClaimed: true,
+                    slotId,
+                    slotName,
+                    teamName,
+                    regNo: targetRegNo,
+                    members: roster
+                }, `Selected member(s) have already claimed '${slotName}'.`)
+            )
+        }
+
+        const redisKey = `event:${targetEventId}:meal:${slotId}:claimed`
+        const newlyAdded = []
+        for (const member of validToClaim) {
+            let added = 1
+            try {
+                added = await redisClient.sAdd(redisKey, `${targetRegNo}::${member.memberKey}`)
+            } catch (err) {
+                console.error("Redis sAdd error in meal claim:", err)
+            }
+            if (added === 1) {
+                newlyAdded.push(member)
+            }
+        }
+
+        if (newlyAdded.length === 0) {
+            return res.status(400).json(
+                new ApiResponse(400, {
+                    alreadyClaimed: true,
+                    slotId,
+                    slotName,
+                    teamName,
+                    regNo: targetRegNo,
+                    members: roster
+                }, `Selected member(s) have already claimed '${slotName}'.`)
+            )
+        }
+
+        const claimedAt = new Date()
+        const newClaimDocs = newlyAdded.map((m) => ({
+            slotId,
+            slotName,
+            memberKey: m.memberKey,
+            memberName: m.name,
+            claimedAt,
+            claimedBy: req.user._id
+        }))
+
+        const updatedRoster = buildMealMemberRoster(
+            members,
+            [...(Array.isArray(mealClaims) ? mealClaims : []), ...newClaimDocs],
+            slotId,
+            leaderEmail,
+            leaderName
+        )
+
+        res.status(200).json(
+            new ApiResponse(200, {
+                mode: "claimed",
+                alreadyClaimed: false,
+                claimed: true,
+                teamId: targetTeamId,
+                teamName,
+                registrationNumber: targetRegNo,
+                slotId,
+                slotName,
+                memberCount: updatedRoster.length,
+                servedNowCount: newlyAdded.length,
+                claimedCount: updatedRoster.filter((m) => m.claimed).length,
+                leaderName,
+                members: updatedRoster,
+                claimedAt
+            }, `Served ${newlyAdded.length} meal plate(s) for '${slotName}'.`)
+        )
+
+        Team.updateOne(
+            { _id: targetTeamId },
+            { $push: { mealClaims: { $each: newClaimDocs } } }
+        )
+            .then(() => {
+                if (updateRedisSnapshot) {
+                    updateRedisSnapshot(newClaimDocs).catch(() => {})
+                }
+            })
+            .catch((err) => console.error("Background Mongo meal claim sync error:", err))
+    }
 
     // Fast-path: serve meal verification from pre-warmed Redis event & team cache
     if (resolvedEventId) {
@@ -1195,57 +1360,30 @@ export const claimMealPass = asyncHandler(async (req, res) => {
                 const cachedTeam = JSON.parse(rawCached)
                 const finalRegNo = cachedTeam.registrationNumber || cacheRegNo || cachedTeam.teamId
 
-                const redisKey = `event:${resolvedEventId}:meal:${slotId}:claimed`
-                const wasAdded = await redisClient.sAdd(redisKey, finalRegNo)
-                if (wasAdded === 0) {
-                    return res.status(400).json(
-                        new ApiResponse(400, {
-                            alreadyClaimed: true,
-                            slotId,
-                            slotName,
-                            teamName: cachedTeam.teamName,
-                            regNo: finalRegNo
-                        }, `Meal token for '${slotName}' has already been claimed for this pass!`)
-                    )
-                }
-
-                const claimedAt = new Date()
-                const memberCount = cachedTeam.memberCount || (cachedTeam.members?.length || 1)
-                res.status(200).json(
-                    new ApiResponse(200, {
-                        alreadyClaimed: false,
-                        claimed: true,
-                        teamId: cachedTeam.teamId,
-                        teamName: cachedTeam.teamName,
-                        registrationNumber: finalRegNo,
-                        slotId,
-                        slotName,
-                        memberCount,
-                        leaderName: cachedTeam.leaderName,
-                        claimedAt
-                    }, `Meal token verified! Distribute meal plates for '${slotName}'.`)
-                )
-
-                // Write-behind update to Redis team snapshot & MongoDB
-                const updatedClaims = Array.isArray(cachedTeam.mealClaims) ? [...cachedTeam.mealClaims] : []
-                updatedClaims.push({ slotId, slotName, claimedAt })
-                cachedTeam.mealClaims = updatedClaims
-                redisClient.hSet(teamsHashKey, finalRegNo, JSON.stringify(cachedTeam)).catch(() => {})
-
-                Team.updateOne(
-                    { _id: cachedTeam.teamId },
-                    {
-                        $push: {
-                            mealClaims: {
-                                slotId,
-                                slotName,
-                                claimedAt,
-                                claimedBy: req.user._id
-                            }
-                        }
+                return await processMealAction({
+                    targetEventId: resolvedEventId,
+                    targetTeamId: cachedTeam.teamId,
+                    targetRegNo: finalRegNo,
+                    teamName: cachedTeam.teamName,
+                    leaderName: cachedTeam.leaderName,
+                    leaderEmail: cachedTeam.leaderEmail,
+                    members: cachedTeam.members,
+                    mealClaims: cachedTeam.mealClaims,
+                    slotName,
+                    updateRedisSnapshot: async (newDocs) => {
+                        cachedTeam.mealClaims = [
+                            ...(Array.isArray(cachedTeam.mealClaims) ? cachedTeam.mealClaims : []),
+                            ...newDocs.map((d) => ({
+                                slotId: d.slotId,
+                                slotName: d.slotName,
+                                memberKey: d.memberKey,
+                                memberName: d.memberName,
+                                claimedAt: d.claimedAt
+                            }))
+                        ]
+                        await redisClient.hSet(teamsHashKey, finalRegNo, JSON.stringify(cachedTeam))
                     }
-                ).catch((err) => console.error("Background Mongo meal claim sync error:", err))
-                return
+                })
             }
         } catch (cacheErr) {
             if (cacheErr instanceof ApiError) throw cacheErr
@@ -1291,8 +1429,6 @@ export const claimMealPass = asyncHandler(async (req, res) => {
     }
 
     const regNo = team.registrationNumber || team._id.toString()
-
-    // 1. Find configured slot and verify it is currently enabled
     const activeSlot = event.foodSlots?.find(s => s.slotId === slotId)
     const slotName = activeSlot ? activeSlot.name : slotId
 
@@ -1300,61 +1436,17 @@ export const claimMealPass = asyncHandler(async (req, res) => {
         throw new ApiError(400, `Meal distribution for '${slotName}' is currently disabled/paused by coordinators or faculty`)
     }
 
-    // 2. ATOMIC REDIS CHECK (Write-Behind Fast-Path: < 3ms)
-    const redisKey = `event:${event._id}:meal:${slotId}:claimed`
-    let wasAdded = 1
-    try {
-        wasAdded = await redisClient.sAdd(redisKey, regNo)
-    } catch (err) {
-        console.error("Redis sAdd error in meal claim:", err)
-    }
-
-    if (wasAdded === 0) {
-        warmEventCheckInCache(event).catch(() => {})
-        return res.status(400).json(
-            new ApiResponse(400, {
-                alreadyClaimed: true,
-                slotId,
-                slotName,
-                teamName: team.teamName,
-                regNo
-            }, `Meal token for '${slotName}' has already been claimed for this pass!`)
-        )
-    }
-
-    // 3. RESPOND IMMEDIATELY TO VOLUNTEER (Instant Green Screen)
-    const memberCount = team.members?.length || 1
-    const claimedAt = new Date()
-    res.status(200).json(
-        new ApiResponse(200, {
-            alreadyClaimed: false,
-            claimed: true,
-            teamId: team._id,
-            teamName: team.teamName,
-            registrationNumber: regNo,
-            slotId,
-            slotName,
-            memberCount,
-            leaderName: team.leaderId?.name,
-            claimedAt
-        }, `Meal token verified! Distribute meal plates for '${slotName}'.`)
-    )
-
-    // 4. WRITE-BEHIND: Update MongoDB & pre-warm Redis in the background without blocking the response
-    Team.updateOne(
-        { _id: team._id },
-        {
-            $push: {
-                mealClaims: {
-                    slotId,
-                    slotName,
-                    claimedAt,
-                    claimedBy: req.user._id
-                }
-            }
-        }
-    )
-        .then(async () => {
+    return await processMealAction({
+        targetEventId: event._id.toString(),
+        targetTeamId: team._id,
+        targetRegNo: regNo,
+        teamName: team.teamName,
+        leaderName: team.leaderId?.name,
+        leaderEmail: team.leaderId?.email,
+        members: team.members,
+        mealClaims: team.mealClaims,
+        slotName,
+        updateRedisSnapshot: async () => {
             try {
                 const metaExists = await redisClient.hExists(`event:${event._id}:meta`, "eventId")
                 if (!metaExists) {
@@ -1362,8 +1454,8 @@ export const claimMealPass = asyncHandler(async (req, res) => {
                 }
             } catch {
             }
-        })
-        .catch(err => console.error("Background Mongo meal claim sync error:", err))
+        }
+    })
 })
 
 export const getMealStats = asyncHandler(async (req, res) => {
