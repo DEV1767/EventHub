@@ -1129,13 +1129,134 @@ export const claimMealPass = asyncHandler(async (req, res) => {
         }
     }
 
+    if (!resolvedTeamId && !resolvedRegNo) {
+        throw new ApiError(400, "Invalid QR code payload: Could not identify team")
+    }
+
+    const userCollege = req.user.collegename?.toLowerCase().trim()
+    const isStaffOrAdmin = ["faculty", "principal", "admin", "organiser"].includes(req.user.role?.toLowerCase())
+
+    // Fast-path: serve meal verification from pre-warmed Redis event & team cache
+    if (resolvedEventId) {
+        try {
+            const teamsHashKey = `event:${resolvedEventId}:teams`
+            const lookupKey = `event:${resolvedEventId}:lookup`
+            const metaKey = `event:${resolvedEventId}:meta`
+
+            const [meta, directSnap, lookedUpReg, mealEnabledFlag, slotActiveFlag] = await Promise.all([
+                redisClient.hGetAll(metaKey),
+                resolvedRegNo ? redisClient.hGet(teamsHashKey, resolvedRegNo) : Promise.resolve(null),
+                !resolvedRegNo && resolvedTeamId ? redisClient.hGet(lookupKey, String(resolvedTeamId)) : Promise.resolve(null),
+                redisClient.get(`event:${resolvedEventId}:meal:enabled`),
+                redisClient.get(`event:${resolvedEventId}:meal:${slotId}:active`)
+            ])
+
+            let rawCached = directSnap
+            let cacheRegNo = resolvedRegNo
+            if (!rawCached && lookedUpReg) {
+                cacheRegNo = lookedUpReg
+                rawCached = await redisClient.hGet(teamsHashKey, lookedUpReg)
+            }
+
+            if (meta?.eventId && meta?.collegename && rawCached) {
+                if (meta.collegename !== userCollege) {
+                    throw new ApiError(403, "Access denied: Event belongs to another institution")
+                }
+
+                const isCreator = meta.createdBy === req.user._id.toString()
+                if (!isCreator && !isStaffOrAdmin) {
+                    const isCoordinator = await Coordinator.exists({
+                        eventId: resolvedEventId,
+                        userId: req.user._id,
+                        invitationStatus: "accepted"
+                    })
+                    if (!isCoordinator) {
+                        throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can verify meal distribution")
+                    }
+                }
+
+                if (mealEnabledFlag === "0" || meta.isMealDistributionEnabled === "0") {
+                    throw new ApiError(400, "Meal distribution is currently disabled for this entire event")
+                }
+
+                let cachedSlots = []
+                try {
+                    cachedSlots = JSON.parse(meta.foodSlots || "[]")
+                } catch {
+                    cachedSlots = []
+                }
+                const activeSlot = cachedSlots.find((s) => s.slotId === slotId)
+                const slotName = activeSlot ? activeSlot.name : slotId
+
+                if (slotActiveFlag === "0" || (slotActiveFlag === null && activeSlot && activeSlot.isActive === false)) {
+                    throw new ApiError(400, `Meal distribution for '${slotName}' is currently disabled/paused by coordinators or faculty`)
+                }
+
+                const cachedTeam = JSON.parse(rawCached)
+                const finalRegNo = cachedTeam.registrationNumber || cacheRegNo || cachedTeam.teamId
+
+                const redisKey = `event:${resolvedEventId}:meal:${slotId}:claimed`
+                const wasAdded = await redisClient.sAdd(redisKey, finalRegNo)
+                if (wasAdded === 0) {
+                    return res.status(400).json(
+                        new ApiResponse(400, {
+                            alreadyClaimed: true,
+                            slotId,
+                            slotName,
+                            teamName: cachedTeam.teamName,
+                            regNo: finalRegNo
+                        }, `Meal token for '${slotName}' has already been claimed for this pass!`)
+                    )
+                }
+
+                const claimedAt = new Date()
+                const memberCount = cachedTeam.memberCount || (cachedTeam.members?.length || 1)
+                res.status(200).json(
+                    new ApiResponse(200, {
+                        alreadyClaimed: false,
+                        claimed: true,
+                        teamId: cachedTeam.teamId,
+                        teamName: cachedTeam.teamName,
+                        registrationNumber: finalRegNo,
+                        slotId,
+                        slotName,
+                        memberCount,
+                        leaderName: cachedTeam.leaderName,
+                        claimedAt
+                    }, `Meal token verified! Distribute meal plates for '${slotName}'.`)
+                )
+
+                // Write-behind update to Redis team snapshot & MongoDB
+                const updatedClaims = Array.isArray(cachedTeam.mealClaims) ? [...cachedTeam.mealClaims] : []
+                updatedClaims.push({ slotId, slotName, claimedAt })
+                cachedTeam.mealClaims = updatedClaims
+                redisClient.hSet(teamsHashKey, finalRegNo, JSON.stringify(cachedTeam)).catch(() => {})
+
+                Team.updateOne(
+                    { _id: cachedTeam.teamId },
+                    {
+                        $push: {
+                            mealClaims: {
+                                slotId,
+                                slotName,
+                                claimedAt,
+                                claimedBy: req.user._id
+                            }
+                        }
+                    }
+                ).catch((err) => console.error("Background Mongo meal claim sync error:", err))
+                return
+            }
+        } catch (cacheErr) {
+            if (cacheErr instanceof ApiError) throw cacheErr
+        }
+    }
+
     const query = {}
     if (resolvedTeamId && mongoose.Types.ObjectId.isValid(resolvedTeamId)) {
         query._id = resolvedTeamId
     } else if (resolvedRegNo) {
         query.registrationNumber = resolvedRegNo
-    } else {
-        throw new ApiError(400, "Invalid QR code payload: Could not identify team")
     }
 
     if (resolvedEventId) {
@@ -1149,9 +1270,13 @@ export const claimMealPass = asyncHandler(async (req, res) => {
 
     const event = team.eventId
     const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = event.coordinators?.some(c => c.toString() === req.user._id.toString()) ||
-                          await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: "accepted" })
-    const isStaffOrAdmin = ["faculty", "principal", "admin", "organiser"].includes(req.user.role?.toLowerCase())
+    const isCoordinator =
+        isCreator || isStaffOrAdmin
+            ? false
+            : Boolean(
+                event.coordinators?.some(c => c.toString() === req.user._id.toString()) ||
+                await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: "accepted" })
+            )
 
     if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
         throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can verify meal distribution")
@@ -1185,6 +1310,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
     }
 
     if (wasAdded === 0) {
+        warmEventCheckInCache(event).catch(() => {})
         return res.status(400).json(
             new ApiResponse(400, {
                 alreadyClaimed: true,
@@ -1197,7 +1323,8 @@ export const claimMealPass = asyncHandler(async (req, res) => {
     }
 
     // 3. RESPOND IMMEDIATELY TO VOLUNTEER (Instant Green Screen)
-    const memberCount = (team.members?.length || 0) + 1
+    const memberCount = team.members?.length || 1
+    const claimedAt = new Date()
     res.status(200).json(
         new ApiResponse(200, {
             alreadyClaimed: false,
@@ -1209,11 +1336,11 @@ export const claimMealPass = asyncHandler(async (req, res) => {
             slotName,
             memberCount,
             leaderName: team.leaderId?.name,
-            claimedAt: new Date()
+            claimedAt
         }, `Meal token verified! Distribute meal plates for '${slotName}'.`)
     )
 
-    // 4. WRITE-BEHIND: Update MongoDB in the background without blocking the response
+    // 4. WRITE-BEHIND: Update MongoDB & pre-warm Redis in the background without blocking the response
     Team.updateOne(
         { _id: team._id },
         {
@@ -1221,12 +1348,22 @@ export const claimMealPass = asyncHandler(async (req, res) => {
                 mealClaims: {
                     slotId,
                     slotName,
-                    claimedAt: new Date(),
+                    claimedAt,
                     claimedBy: req.user._id
                 }
             }
         }
-    ).catch(err => console.error("Background Mongo meal claim sync error:", err))
+    )
+        .then(async () => {
+            try {
+                const metaExists = await redisClient.hExists(`event:${event._id}:meta`, "eventId")
+                if (!metaExists) {
+                    await warmEventCheckInCache(event)
+                }
+            } catch {
+            }
+        })
+        .catch(err => console.error("Background Mongo meal claim sync error:", err))
 })
 
 export const getMealStats = asyncHandler(async (req, res) => {

@@ -1072,17 +1072,31 @@ export const warmEventCheckInCache = async (event) => {
     const pendingSetKey = `event:${event._id}:pending_checkin`
     const lookupKey = `event:${event._id}:lookup`
     const metaKey = `event:${event._id}:meta`
+    const mealEnabledKey = `event:${event._id}:meal:enabled`
 
-    await Promise.all([
-        redisClient.del(teamsHashKey),
-        redisClient.del(checkedInSetKey),
-        redisClient.del(pendingSetKey),
-        redisClient.del(lookupKey),
-        redisClient.del(metaKey)
-    ])
+    const foodSlotsList = Array.isArray(event.foodSlots) ? event.foodSlots : []
+    const slotIds = new Set(foodSlotsList.map((s) => s.slotId).filter(Boolean))
+    for (const team of confirmedTeams) {
+        if (Array.isArray(team.mealClaims)) {
+            for (const claim of team.mealClaims) {
+                if (claim?.slotId) slotIds.add(claim.slotId)
+            }
+        }
+    }
+
+    const keysToReset = [
+        teamsHashKey,
+        checkedInSetKey,
+        pendingSetKey,
+        lookupKey,
+        metaKey,
+        ...Array.from(slotIds).map((sid) => `event:${event._id}:meal:${sid}:claimed`)
+    ]
+    await Promise.all(keysToReset.map((k) => redisClient.del(k)))
 
     let checkedInCount = 0
     let pendingCount = 0
+    const mealClaimsBySlot = {}
 
     if (confirmedTeams.length > 0) {
         const hashPayload = {}
@@ -1092,6 +1106,14 @@ export const warmEventCheckInCache = async (event) => {
 
         for (const team of confirmedTeams) {
             const regNo = team.registrationNumber || team._id.toString()
+            const teamMealClaims = Array.isArray(team.mealClaims) ? team.mealClaims : []
+            for (const claim of teamMealClaims) {
+                if (claim?.slotId) {
+                    if (!mealClaimsBySlot[claim.slotId]) mealClaimsBySlot[claim.slotId] = []
+                    mealClaimsBySlot[claim.slotId].push(regNo)
+                }
+            }
+
             const teamSnapshot = {
                 teamId: team._id.toString(),
                 teamName: team.teamName,
@@ -1115,6 +1137,11 @@ export const warmEventCheckInCache = async (event) => {
                     amount: team.finalPayment?.amount || 0,
                     status: team.finalPayment?.status || "not_required"
                 },
+                mealClaims: teamMealClaims.map((c) => ({
+                    slotId: c.slotId,
+                    slotName: c.slotName,
+                    claimedAt: c.claimedAt || null
+                })),
                 checkedIn: !!team.checkedIn,
                 checkedInAt: team.checkedInAt || null
             }
@@ -1149,15 +1176,30 @@ export const warmEventCheckInCache = async (event) => {
         if (pendingIds.length > 0) {
             redisOps.push(redisClient.sAdd(pendingSetKey, pendingIds))
         }
+        for (const [sid, regList] of Object.entries(mealClaimsBySlot)) {
+            if (regList.length > 0) {
+                redisOps.push(redisClient.sAdd(`event:${event._id}:meal:${sid}:claimed`, regList))
+            }
+        }
 
         await Promise.all(redisOps)
     }
+
+    const serializedSlots = foodSlotsList.map((s) => ({
+        slotId: s.slotId,
+        name: s.name,
+        startTime: s.startTime || "",
+        endTime: s.endTime || "",
+        isActive: s.isActive !== false
+    }))
 
     const metaData = {
         eventId: event._id.toString(),
         eventTitle: event.title,
         collegename: event.collegename || "",
         createdBy: event.createdBy ? event.createdBy.toString() : "",
+        isMealDistributionEnabled: event.isMealDistributionEnabled !== false ? "1" : "0",
+        foodSlots: JSON.stringify(serializedSlots),
         loadedAt: new Date().toISOString(),
         totalConfirmed: String(confirmedTeams.length),
         checkedInCount: String(checkedInCount),
@@ -1165,14 +1207,27 @@ export const warmEventCheckInCache = async (event) => {
         status: "ready"
     }
 
-    await Promise.all([
+    const finalizeOps = [
         redisClient.hSet(metaKey, metaData),
+        redisClient.set(mealEnabledKey, event.isMealDistributionEnabled !== false ? "1" : "0", { EX: TTL }),
         redisClient.expire(teamsHashKey, TTL),
         redisClient.expire(checkedInSetKey, TTL),
         redisClient.expire(pendingSetKey, TTL),
         redisClient.expire(lookupKey, TTL),
-        redisClient.expire(metaKey, TTL)
-    ])
+        redisClient.expire(metaKey, TTL),
+        ...serializedSlots.map((slot) =>
+            redisClient.set(
+                `event:${event._id}:meal:${slot.slotId}:active`,
+                slot.isActive ? "1" : "0",
+                { EX: TTL }
+            )
+        ),
+        ...Object.keys(mealClaimsBySlot).map((sid) =>
+            redisClient.expire(`event:${event._id}:meal:${sid}:claimed`, TTL)
+        )
+    ]
+
+    await Promise.all(finalizeOps)
 
     return {
         eventId: event._id,
@@ -1180,6 +1235,7 @@ export const warmEventCheckInCache = async (event) => {
         totalConfirmed: confirmedTeams.length,
         checkedInCount,
         pendingCount,
+        mealSlotsLoaded: serializedSlots.length,
         cacheTTLSeconds: TTL,
         loadedAt: metaData.loadedAt
     }
