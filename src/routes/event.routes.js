@@ -39,7 +39,7 @@ router.route("/:id")
     .delete(verifyJWT, deleteEvent)
 
 router.route("/:id/load-event-data")
-    .post(verifyJWT, authorizeRoles("faculty", "principal", "admin"), analyticsRateLimiter, loadEventDataToRedis)
+    .post(verifyJWT, authorizeRoles("faculty", "principal", "admin", "student"), analyticsRateLimiter, loadEventDataToRedis)
 
 router.route("/:id/event-day-data")
     .get(verifyJWT, getEventDayData)

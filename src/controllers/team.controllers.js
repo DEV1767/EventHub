@@ -8,6 +8,7 @@ import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
 import { buildTeamRegistrationSuccessEmailHtml, buildSubmissionShortlistedEmailHtml } from "../utils/emailTemplates.js"
+import { warmEventCheckInCache } from "./event.controllers.js"
 import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
@@ -535,6 +536,10 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
     const event = team.eventId
     await assertPptReviewAccess(event, req.user)
 
+    if (!event?.submissionSettings?.isRequired) {
+        throw new ApiError(400, "PPT submission is not required for this event")
+    }
+
     const existingEmailSentAt = team.submissionReview?.emailSentAt
     const existingEmailSentBy = team.submissionReview?.emailSentBy
 
@@ -601,6 +606,10 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
     }
 
     await assertPptReviewAccess(event, req.user)
+
+    if (!event?.submissionSettings?.isRequired) {
+        throw new ApiError(400, "PPT shortlist confirmation emails are only available for events where PPT submission is required")
+    }
 
     const query = {
         eventId: event._id,
@@ -883,13 +892,106 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
         }
     }
 
+    if (!resolvedTeamId && !resolvedRegNo) {
+        throw new ApiError(400, "Invalid QR code payload: Could not identify team")
+    }
+
+    const userCollege = req.user.collegename?.toLowerCase().trim()
+    const isStaffOrAdmin = ["faculty", "principal", "admin"].includes(req.user.role)
+
+    // Fast-path: serve from pre-warmed Redis cache when available
+    if (resolvedEventId) {
+        try {
+            const teamsHashKey = `event:${resolvedEventId}:teams`
+            const lookupKey = `event:${resolvedEventId}:lookup`
+            const metaKey = `event:${resolvedEventId}:meta`
+
+            const [meta, directSnap, lookedUpReg] = await Promise.all([
+                redisClient.hGetAll(metaKey),
+                resolvedRegNo ? redisClient.hGet(teamsHashKey, resolvedRegNo) : Promise.resolve(null),
+                !resolvedRegNo && resolvedTeamId ? redisClient.hGet(lookupKey, String(resolvedTeamId)) : Promise.resolve(null)
+            ])
+
+            let rawCached = directSnap
+            let cacheRegNo = resolvedRegNo
+            if (!rawCached && lookedUpReg) {
+                cacheRegNo = lookedUpReg
+                rawCached = await redisClient.hGet(teamsHashKey, lookedUpReg)
+            }
+
+            if (meta?.eventId && meta?.collegename && rawCached) {
+                if (meta.collegename !== userCollege) {
+                    throw new ApiError(403, "Access denied: Event belongs to another institution")
+                }
+
+                const isCreator = meta.createdBy === req.user._id.toString()
+                if (!isCreator && !isStaffOrAdmin) {
+                    const isCoordinator = await Coordinator.exists({
+                        eventId: resolvedEventId,
+                        userId: req.user._id,
+                        invitationStatus: "accepted"
+                    })
+                    if (!isCoordinator) {
+                        throw new ApiError(403, "You do not have permission to verify check-in for this event")
+                    }
+                }
+
+                const cachedTeam = JSON.parse(rawCached)
+                const finalRegNo = cachedTeam.registrationNumber || cacheRegNo || cachedTeam.teamId
+
+                if (cachedTeam.checkedIn) {
+                    return res.status(200).json(
+                        new ApiResponse(200, {
+                            alreadyCheckedIn: true,
+                            teamId: cachedTeam.teamId,
+                            teamName: cachedTeam.teamName,
+                            registrationNumber: finalRegNo,
+                            leaderName: cachedTeam.leaderName,
+                            leaderPhone: cachedTeam.leaderPhone,
+                            checkedInAt: cachedTeam.checkedInAt,
+                            members: cachedTeam.members
+                        }, "Team is already checked in")
+                    )
+                }
+
+                const checkedInAt = new Date()
+                cachedTeam.checkedIn = true
+                cachedTeam.checkedInAt = checkedInAt
+
+                await Promise.all([
+                    redisClient.sRem(`event:${resolvedEventId}:pending_checkin`, finalRegNo),
+                    redisClient.sAdd(`event:${resolvedEventId}:checked_in`, finalRegNo),
+                    redisClient.hSet(teamsHashKey, finalRegNo, JSON.stringify(cachedTeam)),
+                    Team.updateOne(
+                        { _id: cachedTeam.teamId },
+                        { $set: { checkedIn: true, checkedInAt, checkedInBy: req.user._id } }
+                    )
+                ])
+
+                return res.status(200).json(
+                    new ApiResponse(200, {
+                        alreadyCheckedIn: false,
+                        checkedIn: true,
+                        teamId: cachedTeam.teamId,
+                        teamName: cachedTeam.teamName,
+                        registrationNumber: finalRegNo,
+                        leaderName: cachedTeam.leaderName,
+                        leaderPhone: cachedTeam.leaderPhone,
+                        checkedInAt,
+                        members: cachedTeam.members
+                    }, "Team successfully verified and checked in!")
+                )
+            }
+        } catch (cacheErr) {
+            if (cacheErr instanceof ApiError) throw cacheErr
+        }
+    }
+
     const query = {}
     if (resolvedTeamId) {
         query._id = resolvedTeamId
     } else if (resolvedRegNo) {
         query.registrationNumber = resolvedRegNo
-    } else {
-        throw new ApiError(400, "Invalid QR code payload: Could not identify team")
     }
 
     if (resolvedEventId) {
@@ -905,17 +1007,21 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
     }
 
     const event = team.eventId
-    if (event.collegename !== req.user.collegename?.toLowerCase().trim()) {
+    if (event.collegename !== userCollege) {
         throw new ApiError(403, "Access denied: Event belongs to another institution")
     }
 
     const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = await Coordinator.exists({
-        eventId: event._id,
-        userId: req.user._id,
-        invitationStatus: "accepted"
-    })
-    const isStaffOrAdmin = ["faculty", "principal", "admin"].includes(req.user.role)
+    const isCoordinator =
+        isCreator || isStaffOrAdmin
+            ? false
+            : Boolean(
+                await Coordinator.exists({
+                    eventId: event._id,
+                    userId: req.user._id,
+                    invitationStatus: "accepted"
+                })
+            )
 
     if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
         throw new ApiError(403, "You do not have permission to verify check-in for this event")
@@ -928,6 +1034,8 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
     const regNo = team.registrationNumber || team._id.toString()
 
     if (team.checkedIn) {
+        // Warm Redis cache in the background for subsequent scans at the gate
+        warmEventCheckInCache(event).catch(() => {})
         return res.status(200).json(
             new ApiResponse(200, {
                 alreadyCheckedIn: true,
@@ -948,16 +1056,22 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
     await team.save()
 
     try {
-        await Promise.all([
-            redisClient.sRem(`event:${event._id}:pending_checkin`, regNo),
-            redisClient.sAdd(`event:${event._id}:checked_in`, regNo)
-        ])
-        const rawTeam = await redisClient.hGet(`event:${event._id}:teams`, regNo)
-        if (rawTeam) {
-            const parsed = JSON.parse(rawTeam)
-            parsed.checkedIn = true
-            parsed.checkedInAt = team.checkedInAt
-            await redisClient.hSet(`event:${event._id}:teams`, regNo, JSON.stringify(parsed))
+        const metaExists = await redisClient.hExists(`event:${event._id}:meta`, "eventId")
+        if (!metaExists) {
+            warmEventCheckInCache(event).catch(() => {})
+        } else {
+            const rawTeam = await redisClient.hGet(`event:${event._id}:teams`, regNo)
+            const ops = [
+                redisClient.sRem(`event:${event._id}:pending_checkin`, regNo),
+                redisClient.sAdd(`event:${event._id}:checked_in`, regNo)
+            ]
+            if (rawTeam) {
+                const parsed = JSON.parse(rawTeam)
+                parsed.checkedIn = true
+                parsed.checkedInAt = team.checkedInAt
+                ops.push(redisClient.hSet(`event:${event._id}:teams`, regNo, JSON.stringify(parsed)))
+            }
+            await Promise.all(ops)
         }
     } catch {
     }

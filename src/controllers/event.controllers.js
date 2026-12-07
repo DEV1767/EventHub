@@ -1058,30 +1058,7 @@ export const deleteEvent = asyncHandler(async (req, res) => {
     )
 })
 
-export const loadEventDataToRedis = asyncHandler(async (req, res) => {
-    const { id } = req.params
-
-    const event = await Event.findById(id)
-    if (!event) {
-        throw new ApiError(404, "Event not found")
-    }
-
-    if (event.collegename !== req.user.collegename?.toLowerCase().trim()) {
-        throw new ApiError(403, "Access denied: Event belongs to another institution")
-    }
-
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = await Coordinator.exists({
-        eventId: event._id,
-        userId: req.user._id,
-        invitationStatus: "accepted"
-    })
-    const isStaffOrAdmin = ["faculty", "principal", "admin"].includes(req.user.role)
-
-    if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or coordinator can pre-warm event data")
-    }
-
+export const warmEventCheckInCache = async (event) => {
     const confirmedTeams = await Team.find({
         eventId: event._id,
         registrationStatus: "confirmed"
@@ -1143,6 +1120,7 @@ export const loadEventDataToRedis = asyncHandler(async (req, res) => {
             }
 
             hashPayload[regNo] = JSON.stringify(teamSnapshot)
+            lookupPayload[team._id.toString()] = regNo
 
             if (team.teamName) {
                 lookupPayload[team.teamName.toLowerCase().trim()] = regNo
@@ -1178,6 +1156,8 @@ export const loadEventDataToRedis = asyncHandler(async (req, res) => {
     const metaData = {
         eventId: event._id.toString(),
         eventTitle: event.title,
+        collegename: event.collegename || "",
+        createdBy: event.createdBy ? event.createdBy.toString() : "",
         loadedAt: new Date().toISOString(),
         totalConfirmed: String(confirmedTeams.length),
         checkedInCount: String(checkedInCount),
@@ -1194,16 +1174,50 @@ export const loadEventDataToRedis = asyncHandler(async (req, res) => {
         redisClient.expire(metaKey, TTL)
     ])
 
+    return {
+        eventId: event._id,
+        eventTitle: event.title,
+        totalConfirmed: confirmedTeams.length,
+        checkedInCount,
+        pendingCount,
+        cacheTTLSeconds: TTL,
+        loadedAt: metaData.loadedAt
+    }
+}
+
+export const loadEventDataToRedis = asyncHandler(async (req, res) => {
+    const { id } = req.params
+
+    const event = await Event.findById(id)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    if (event.collegename !== req.user.collegename?.toLowerCase().trim()) {
+        throw new ApiError(403, "Access denied: Event belongs to another institution")
+    }
+
+    const isCreator = event.createdBy.toString() === req.user._id.toString()
+    const isStaffOrAdmin = ["faculty", "principal", "admin"].includes(req.user.role)
+    const isCoordinator =
+        isCreator || isStaffOrAdmin
+            ? false
+            : Boolean(
+                await Coordinator.exists({
+                    eventId: event._id,
+                    userId: req.user._id,
+                    invitationStatus: "accepted"
+                })
+            )
+
+    if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
+        throw new ApiError(403, "Only the event faculty in-charge or coordinator can pre-warm event data")
+    }
+
+    const summary = await warmEventCheckInCache(event)
+
     return res.status(200).json(
-        new ApiResponse(200, {
-            eventId: event._id,
-            eventTitle: event.title,
-            totalConfirmed: confirmedTeams.length,
-            checkedInCount,
-            pendingCount,
-            cacheTTLSeconds: TTL,
-            loadedAt: metaData.loadedAt
-        }, "Event data successfully locked and pre-warmed into Redis")
+        new ApiResponse(200, summary, "Event data successfully locked and pre-warmed into Redis")
     )
 })
 
