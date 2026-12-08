@@ -46,9 +46,17 @@ const getLogRetentionMs = () => {
     return days * 24 * 60 * 60 * 1000
 }
 
+const hasHttpsEmailProvider = () =>
+    Boolean(
+        (process.env.RESEND_API_KEY || "").trim() ||
+        (process.env.BREVO_API_KEY || "").trim() ||
+        (process.env.BREVO_API_KEYS || "").trim() ||
+        (process.env.EMAIL_WEBHOOK_URL || "").trim()
+    )
+
 const sendAdminDirectMail = async ({ to, subject, html, logType }) => {
     let mailResult
-    if (process.env.APP_EMAIL && process.env.APP_EMAIL_PASSWORD) {
+    if (!hasHttpsEmailProvider() && process.env.APP_EMAIL && process.env.APP_EMAIL_PASSWORD) {
         try {
             const info = await transporter.sendMail({
                 from: process.env.EMAIL_FROM || `EventHub Admin <${process.env.APP_EMAIL}>`,
@@ -58,7 +66,6 @@ const sendAdminDirectMail = async ({ to, subject, html, logType }) => {
             })
             mailResult = { success: true, provider: "nodemailer", messageId: info.messageId }
         } catch (err) {
-            // Fallback to HTTPS provider if SMTP port is blocked
             mailResult = await sendDirectEmail({ to, subject, html })
             if (!mailResult?.success) {
                 mailResult = {

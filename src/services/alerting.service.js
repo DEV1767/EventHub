@@ -32,7 +32,14 @@ const sendAlertDirectEmail = async ({ alertKey, category, severity, title, messa
             </div>
         `
 
-        if (process.env.APP_EMAIL && process.env.APP_EMAIL_PASSWORD) {
+        const hasHttpsProvider = Boolean(
+            (process.env.RESEND_API_KEY || "").trim() ||
+            (process.env.BREVO_API_KEY || "").trim() ||
+            (process.env.BREVO_API_KEYS || "").trim() ||
+            (process.env.EMAIL_WEBHOOK_URL || "").trim()
+        )
+
+        if (!hasHttpsProvider && process.env.APP_EMAIL && process.env.APP_EMAIL_PASSWORD) {
             try {
                 const info = await transporter.sendMail({
                     from: process.env.EMAIL_FROM || `EventHub Alerts <${process.env.APP_EMAIL}>`,
