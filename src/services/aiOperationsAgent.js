@@ -40,18 +40,16 @@ export async function getRegistrationStatsTool(eventId) {
     const totalCollected = confirmedTeams * registrationFee
     const turnoutPercentage = confirmedTeams > 0 ? ((checkedInTeams / confirmedTeams) * 100).toFixed(1) : "0.0"
 
-    const markdown = `### 📊 Live Registration & Gate Statistics: ${event.title}
+    const markdown = `Live Registration & Gate Statistics: ${event.title}
 
-| Metric | Count / Value | Institutional Benchmark |
-| :--- | :--- | :--- |
-| **Total Teams Registered** | **${totalTeams}** | ${maxTeams} Max Capacity Cap |
-| **Confirmed & Paid** | **${confirmedTeams}** | Verified registrations |
-| **Awaiting Review / Payment** | **${submittedTeams + pendingTeams}** | Manual UPI & Pending Submissions |
-| **Gate Check-In Turnout** | **${checkedInTeams}** / ${confirmedTeams} | **${turnoutPercentage}%** Physical Gate Turnout |
-| **Registration Fee per Team** | ₹${registrationFee.toLocaleString()} | Standard Fest Rate |
-| **Estimated Revenue Generated** | **₹${totalCollected.toLocaleString()}** | Direct Inflow |
+- Total Teams Registered: ${totalTeams} (Max Capacity: ${maxTeams})
+- Confirmed & Paid: ${confirmedTeams}
+- Awaiting Review / Payment: ${submittedTeams + pendingTeams}
+- Gate Check-In Turnout: ${checkedInTeams} / ${confirmedTeams} (${turnoutPercentage}%)
+- Registration Fee per Team: ₹${registrationFee.toLocaleString()}
+- Estimated Revenue Generated: ₹${totalCollected.toLocaleString()}
 
-> **Operational Insight:** ${maxTeams - totalTeams > 0 ? `${maxTeams - totalTeams} registration slots remain open before capacity cap is reached.` : `Event has reached 100% maximum capacity cap.`}`
+Note: ${maxTeams - totalTeams > 0 ? `${maxTeams - totalTeams} registration slots remain open before capacity cap is reached.` : `Event has reached 100% maximum capacity cap.`}`
 
     return {
         toolName: "getRegistrationStats",
@@ -93,16 +91,16 @@ export async function filterTeamsTool(eventId, { department, status, search } = 
     }
 
     const titleCriteria = [
-        status ? `Status: **${status}**` : null,
-        department ? `Department: **${department.toUpperCase()}**` : null,
-        search ? `Search: **"${search}"**` : null
+        status ? `Status: ${status}` : null,
+        department ? `Department: ${department.toUpperCase()}` : null,
+        search ? `Search: "${search}"` : null
     ].filter(Boolean).join(" • ") || "All Registered Teams"
 
     if (filtered.length === 0) {
         return {
             toolName: "filterTeams",
             data: [],
-            markdown: `### 📋 Team Query Results (${titleCriteria})\n\nNo teams found matching these specific criteria in the database for this event.`
+            markdown: `Team Query Results (${titleCriteria})\n\nNo teams found matching these specific criteria in the database for this event.`
         }
     }
 
@@ -113,18 +111,14 @@ export async function filterTeamsTool(eventId, { department, status, search } = 
         const membersCount = t.members?.length || 1
         const dept = t.members?.find(m => m.department)?.department || "General"
         const regStatus = t.registrationStatus?.toUpperCase() || "PENDING"
-        const checked = t.checkedIn ? "✓ Yes" : "⏳ Pending"
-        return `| ${idx + 1} | **${t.teamName}** | ${leaderName} (${leaderPhone}) | ${dept} | ${membersCount} | ${regStatus} | ${checked} |`
+        const checked = t.checkedIn ? "Checked In" : "Pending Gate Entry"
+        return `${idx + 1}. ${t.teamName} — Leader: ${leaderName} (${leaderPhone}), Dept: ${dept}, Size: ${membersCount}, Status: ${regStatus}, Gate: ${checked}`
     }).join("\n")
 
-    const markdown = `### 📋 Team Query Results (${titleCriteria})
-*Found **${filtered.length}** matching team(s) in database.*
+    const markdown = `Team Query Results (${titleCriteria})
+Found ${filtered.length} matching team(s):
 
-| # | Team Name | Team Leader & Contact | Dept | Size | Reg Status | Gate Entry |
-| :-: | :--- | :--- | :-: | :-: | :-: | :-: |
-${rows}
-
-> **Audit Note:** All records retrieved directly from MongoDB instance with 100% numerical accuracy.`
+${rows}`
 
     return {
         toolName: "filterTeams",
@@ -150,7 +144,7 @@ export async function getPendingPaymentsTool(eventId) {
         return {
             toolName: "getPendingPayments",
             data: [],
-            markdown: `### 💳 Manual UPI Payment Queue\n\n✓ **All pending payments have been verified.** No outstanding unverified transaction references found for this event.`
+            markdown: `Manual UPI Payment Queue\n\nAll pending payments have been verified. No unverified transaction references found for this event.`
         }
     }
 
@@ -158,18 +152,16 @@ export async function getPendingPaymentsTool(eventId) {
         const leader = t.leaderId || {}
         const leaderName = leader.name || [leader.firstname, leader.lastname].filter(Boolean).join(" ") || "N/A"
         const phone = leader.phonenumber || "N/A"
-        const utr = t.transactionId ? `\`${t.transactionId}\`` : "*No UTR provided*"
+        const utr = t.transactionId ? t.transactionId : "No UTR provided"
         const date = t.createdAt ? new Date(t.createdAt).toLocaleDateString() : "Today"
-        return `| ${idx + 1} | **${t.teamName}** | ${leaderName} | ${phone} | ${utr} | ${date} | [Review Pending] |`
+        return `${idx + 1}. ${t.teamName} — Leader: ${leaderName} (${phone}), UTR: ${utr}, Date: ${date} [Pending Review]`
     }).join("\n")
 
-    const markdown = `### 💳 Outstanding Manual UPI Payments (${pendingTeams.length} Pending Review)
+    const markdown = `Outstanding Manual UPI Payments (${pendingTeams.length} Pending Review)
 
-| # | Team Name | Team Leader | Contact Number | Submitted 12-Digit UTR | Date | Action Status |
-| :-: | :--- | :--- | :--- | :--- | :-: | :--- |
 ${rows}
 
-> **Faculty Verification Alert:** Student coordinators or conveners must verify the 12-digit UTR against college bank statements before confirming.`
+Note: Faculty coordinators or conveners must verify the 12-digit UTR against bank statements before confirming.`
 
     return {
         toolName: "getPendingPayments",
@@ -197,24 +189,20 @@ export async function verifyUpiPaymentTool(eventId, utrNumber) {
         return {
             toolName: "verifyUpiPayment",
             data: null,
-            markdown: `### 🔍 UTR Lookup Result: \`${cleanUtr}\`\n\n❌ **Not Found:** No team under this event has submitted UTR reference \`${cleanUtr}\`. Please double check the bank receipt.`
+            markdown: `UTR Lookup Result: ${cleanUtr}\n\nNot Found: No team under this event has submitted UTR reference ${cleanUtr}. Please double check the bank receipt.`
         }
     }
 
     const leader = team.leaderId || {}
-    const markdown = `### 🔍 Verified UTR Record: \`${cleanUtr}\`
+    const markdown = `Verified UTR Record: ${cleanUtr}
 
-| Parameter | Database Record |
-| :--- | :--- |
-| **Team Name** | **${team.teamName}** |
-| **Team Leader** | ${leader.name || "N/A"} (${leader.email || "N/A"}) |
-| **Phone Number** | ${leader.phonenumber || "N/A"} |
-| **Payment Status** | \`${team.paymentStatus?.toUpperCase() || "PENDING"}\` |
-| **Registration Status** | \`${team.registrationStatus?.toUpperCase() || "SUBMITTED"}\` |
-| **Gate Check-In** | ${team.checkedIn ? "✓ Checked in at Gate" : "⏳ Awaiting Entry"} |
-| **Submitted At** | ${team.createdAt ? new Date(team.createdAt).toLocaleString() : "N/A"} |
-
-> **Audit Status:** Record matched successfully with database unique index constraint.`
+- Team Name: ${team.teamName}
+- Team Leader: ${leader.name || "N/A"} (${leader.email || "N/A"})
+- Phone Number: ${leader.phonenumber || "N/A"}
+- Payment Status: ${team.paymentStatus?.toUpperCase() || "PENDING"}
+- Registration Status: ${team.registrationStatus?.toUpperCase() || "SUBMITTED"}
+- Gate Check-In: ${team.checkedIn ? "Checked in at Gate" : "Awaiting Entry"}
+- Submitted At: ${team.createdAt ? new Date(team.createdAt).toLocaleString() : "N/A"}`
 
     return {
         toolName: "verifyUpiPayment",
@@ -273,25 +261,21 @@ export async function getBudgetStatusTool(eventId) {
 
     const catRows = Object.entries(categoryBreakdown).map(([name, val], idx) => {
         const pct = val.allocated > 0 ? ((val.spent / val.allocated) * 100).toFixed(0) : "N/A"
-        return `| ${idx + 1} | **${name}** | ₹${val.allocated.toLocaleString()} | ₹${val.spent.toLocaleString()} | ${pct === "N/A" ? "Ad-hoc" : `${pct}%`} |`
+        return `${idx + 1}. ${name}: Allocated ₹${val.allocated.toLocaleString()} | Spent ₹${val.spent.toLocaleString()} (${pct === "N/A" ? "Ad-hoc" : `${pct}%`})`
     }).join("\n")
 
-    const markdown = `### 💰 Event Budget & Expense Ledger: ${event.title}
+    const markdown = `Event Budget & Expense Ledger: ${event.title}
 
-| Metric | Amount | Utilization / Notes |
-| :--- | :--- | :--- |
-| **Total Allocated Fest Budget** | **₹${totalAllocated.toLocaleString()}** | Sanctioned by Dept/Principal |
-| **Total Approved / Spent** | **₹${totalApproved.toLocaleString()}** | **${utilizationPct}%** Utilized |
-| **Remaining Disposable Balance** | **₹${remainingBudget.toLocaleString()}** | Available for remaining activities |
-| **Disbursed & Settled (Reimbursed)** | ₹${totalReimbursed.toLocaleString()} | Settled with Bank UTR |
-| **Under Faculty Review (Pending)** | ₹${totalPending.toLocaleString()} | ${claims.filter(c => c.approvalStatus === "pending").length} voucher(s) awaiting sign-off |
+- Total Allocated Budget: ₹${totalAllocated.toLocaleString()}
+- Total Approved / Spent: ₹${totalApproved.toLocaleString()} (${utilizationPct}% utilized)
+- Remaining Balance: ₹${remainingBudget.toLocaleString()}
+- Disbursed & Settled (Reimbursed): ₹${totalReimbursed.toLocaleString()}
+- Pending Review: ₹${totalPending.toLocaleString()} (${claims.filter(c => c.approvalStatus === "pending").length} claim(s))
 
-${isOverLimitWarning ? `> ⚠️ **BUDGET LIMIT ALARM (PRD FR-08):** Cumulative approved expenses have reached **${utilizationPct}%** (≥ 90%) of the allocated cap! Approval lock engages at 100%.` : `> ✓ **Budget Safe:** Current expenditure is within standard institutional operating threshold.`}
+${isOverLimitWarning ? `Budget Limit Warning: Cumulative approved expenses have reached ${utilizationPct}% (>= 90%) of the allocated cap.` : `Budget Status: Spending is within the allocated threshold.`}
 
-#### Categorical Allocations:
-| # | Category | Allocated Cap | Approved Spent | Utilization % |
-| :-: | :--- | :--- | :--- | :-: |
-${catRows || "| 1 | General Operations | ₹50,000 | ₹" + totalApproved + " | " + utilizationPct + "% |"}
+Category Breakdown:
+${catRows || `1. General Operations: Allocated ₹50,000 | Spent ₹${totalApproved} (${utilizationPct}%)`}
 `
 
     return {
@@ -317,22 +301,18 @@ export async function getGateAttendanceTool(eventId) {
         const leader = t.leaderId || {}
         const name = leader.name || t.members?.[0]?.name || "N/A"
         const phone = leader.phonenumber || t.members?.[0]?.phonenumber || "N/A"
-        return `| ${idx + 1} | **${t.teamName}** | ${name} | ${phone} | ⏳ Pending Gate Arrival |`
+        return `${idx + 1}. ${t.teamName} — Leader: ${name} (${phone}) | Pending Gate Arrival`
     }).join("\n")
 
-    const markdown = `### 🚪 Real-Time Gate Attendance Summary
+    const markdown = `Real-Time Gate Attendance Summary
 
-| Status | Teams Count | Ratio |
-| :--- | :--- | :--- |
-| **Total Confirmed Registrations** | **${confirmed.length}** | 100% Expected Audience |
-| **Checked In at Gate** | **${checkedIn.length}** | **${turnoutPct}%** Present |
-| **Awaiting Arrival (Absent)** | **${absent.length}** | ${(100 - Number(turnoutPct)).toFixed(1)}% Yet to Arrive |
+- Total Confirmed Registrations: ${confirmed.length}
+- Checked In at Gate: ${checkedIn.length} (${turnoutPct}%)
+- Awaiting Arrival (Absent): ${absent.length} (${(100 - Number(turnoutPct)).toFixed(1)}%)
 
-${absent.length > 0 ? `#### Absent Teams Awaiting Check-In (${absent.length} Teams):
-| # | Team Name | Team Leader | Contact Phone | Status |
-| :-: | :--- | :--- | :--- | :--- |
+${absent.length > 0 ? `Absent Teams Awaiting Check-In (${absent.length} Teams):
 ${absentRows}
-` : `> ✓ **100% Attendance:** All confirmed teams have checked in at the entry gates!`}`
+` : `All confirmed teams have checked in at the entry gates!`}`
 
     return {
         toolName: "getGateAttendance",
