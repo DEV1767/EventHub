@@ -6,6 +6,7 @@ import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { qstashClient } from "../config/qstash.js"
+import { timed } from "../utils/requestContext.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { isSameCollege } from "../utils/accessControl.js"
@@ -139,7 +140,7 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
 
     try {
         if (process.env.QSTASH_TOKEN && process.env.APP_URL) {
-            await qstashClient.publishJSON({
+            await timed("qstash", () => qstashClient.publishJSON({
                 url: `${process.env.APP_URL}/api/v1/webhooks/ocr-process`,
                 body: {
                     expenseId: expense._id,
@@ -147,7 +148,7 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
                     fileType: expense.bill.fileType,
                     requestedAmount: expense.requestedAmount
                 }
-            })
+            }))
         }
     } catch (queueErr) {
         console.error("OCR queue dispatch skipped:", queueErr?.message)

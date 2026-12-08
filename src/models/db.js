@@ -1,28 +1,31 @@
 import mongoose from "mongoose"
+import dbTimingPlugin from "../utils/dbTimingPlugin.js"
 
-let cached=global.mongoose|| {conn:null,promise:null}
+// Register mainDb query/save/aggregate timing plugin before models compile
+mongoose.plugin(dbTimingPlugin)
 
-export const connect_db=async()=>{
-    const MONGO_URL=process.env.MONGO_URL
+let cached = global.mongoose || { conn: null, promise: null }
 
-    if(!MONGO_URL) throw new Error("MONGO_URL is missing")
-    
-    if(cached.conn) return cached.conn
-    if(!cached.promise){
-        cached.promise=mongoose.connect(MONGO_URL,{
+export const connect_db = async () => {
+    const MONGO_URL = process.env.MONGODB_URI || process.env.MONGO_URL
+
+    if (!MONGO_URL) throw new Error("MONGODB_URI / MONGO_URL is missing")
+
+    if (cached.conn) return cached.conn
+    if (!cached.promise) {
+        cached.promise = mongoose.connect(MONGO_URL, {
             serverSelectionTimeoutMS: 10000,
-            bufferCommands: false,
+            bufferCommands: false
         })
     }
 
     try {
-        cached.conn = await cached.promise;
+        cached.conn = await cached.promise
     } catch (error) {
-        cached.promise = null;
-        throw error;
+        cached.promise = null
+        throw error
     }
-    global.mongoose = cached;
-    console.log(" Database connected!");
-    return cached.conn;
-
+    global.mongoose = cached
+    console.log(" Database connected!")
+    return cached.conn
 }

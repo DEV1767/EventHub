@@ -329,6 +329,8 @@ export const registerTeam = asyncHandler(async (req, res) => {
         }),
         qstashPayload: {
             type: "REGISTRATION_CONFIRMED",
+            refType: "registration",
+            refId: String(team._id),
             data: {
                 userEmail: req.user.email,
                 userName: req.user.name,

@@ -1,5 +1,6 @@
 
 import mongoose from "mongoose"
+import softDeletePlugin from "../utils/softDeletePlugin.js"
 
 const ExpenseSchema = new mongoose.Schema({
 
@@ -190,9 +191,27 @@ const ExpenseSchema = new mongoose.Schema({
     settlementTransactionId: {
         type: String,
         trim: true
+    },
+
+    adminOverride: {
+        adminId: {
+            type: mongoose.Schema.Types.ObjectId,
+            default: null
+        },
+        at: {
+            type: Date,
+            default: null
+        },
+        reason: {
+            type: String,
+            trim: true,
+            default: ""
+        }
     }
 
 }, { timestamps: true })
+
+ExpenseSchema.plugin(softDeletePlugin)
 
 ExpenseSchema.index({ eventId: 1, approvalStatus: 1 })
 ExpenseSchema.index({ collegename: 1, assignedApproverRole: 1, approvalStatus: 1 })

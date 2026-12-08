@@ -1,4 +1,5 @@
 import mongoose from "mongoose"
+import softDeletePlugin from "../utils/softDeletePlugin.js"
 
 const TeammemberSchema=new mongoose.Schema({
     userId:{
@@ -291,8 +292,25 @@ const TeamSchema=new mongoose.Schema({
             trim: true,
             default: ""
         }
+    },
+    adminOverride: {
+        adminId: {
+            type: mongoose.Schema.Types.ObjectId,
+            default: null
+        },
+        at: {
+            type: Date,
+            default: null
+        },
+        reason: {
+            type: String,
+            trim: true,
+            default: ""
+        }
     }
 },{ timestamps: true })
+
+TeamSchema.plugin(softDeletePlugin)
 
 TeamSchema.index({ eventId: 1, teamName: 1 }, { unique: true })
 TeamSchema.index({ eventId: 1, leaderId: 1 }, { unique: true })

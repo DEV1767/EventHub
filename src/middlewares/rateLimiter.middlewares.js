@@ -1,104 +1,255 @@
-import rateLimit, { ipKeyGenerator } from "express-rate-limit"
+import redisClient, { ConnectRedis } from "../config/redis.js"
 import { ApiError } from "../utils/apiHandler.js"
+import { getOpsSnapshot, getReliableClientIp } from "../services/opsConfig.service.js"
+import User from "../models/user.models.js"
+import Coordinator from "../models/coordinator.models.js"
+import { generateStatusRef, setUserBlockInRedis, clearUserCache } from "../services/adminManagement.service.js"
+import { recordAuthOrSystemAudit } from "../services/audit.service.js"
+import { extractRoutePattern } from "../utils/logSanitizer.js"
 
-const getClientIpKey = (req) => ipKeyGenerator(req.ip || "127.0.0.1")
+const getRetentionSeconds = () => (Number(process.env.LOG_RETENTION_DAYS) || 3) * 86400
 
-const createLimiter = ({ windowMs, limit, message, keyByUser = false, keyGenerator, skip }) =>
-    rateLimit({
-        windowMs,
-        limit,
-        standardHeaders: true,
-        legacyHeaders: false,
-        message,
-        ...(skip && { skip }),
-        ...(keyGenerator
-            ? { keyGenerator }
-            : keyByUser && {
-                  keyGenerator: (req) =>
-                      req.user?._id ? `user:${req.user._id}` : getClientIpKey(req)
-              }),
-        handler: (req, res, next, options) => {
-            next(new ApiError(options.statusCode, options.message))
+const getUtcDayKey = () => {
+    const d = new Date()
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`
+}
+
+const recordRateLimitHit = async ({ userId, ip, route }) => {
+    try {
+        if (!redisClient.isOpen) return
+        const day = getUtcDayKey()
+        const ttl = getRetentionSeconds()
+        const multi = redisClient.multi()
+        if (userId) {
+            const uKey = `rl:hits:users:${day}`
+            multi.zIncrBy(uKey, 1, String(userId))
+            multi.expire(uKey, ttl)
         }
+        if (ip) {
+            const ipKey = `rl:hits:ips:${day}`
+            multi.zIncrBy(ipKey, 1, ip)
+            multi.expire(ipKey, ttl)
+        }
+        if (route) {
+            const rKey = `rl:hits:routes:${day}`
+            multi.zIncrBy(rKey, 1, route)
+            multi.expire(rKey, ttl)
+        }
+        await multi.exec()
+    } catch {
+        // ignore telemetry errors
+    }
+}
+
+const handleAutoFlagOn429 = async ({ req, userId, snapshot }) => {
+    if (!userId || !redisClient.isOpen) return
+
+    const hitLimit = Number(process.env.AUTO_FLAG_HITS || 20)
+    const windowSec = (Number(process.env.AUTO_FLAG_WINDOW_MIN || 10)) * 60
+    const restrictMin = Number(process.env.AUTO_RESTRICT_MINUTES || 30)
+
+    const counterKey = `rl:autoflag:user:${userId}`
+    const hits = await redisClient.incr(counterKey)
+    if (hits === 1) {
+        await redisClient.expire(counterKey, windowSec)
+    }
+
+    if (hits <= hitLimit) return
+
+    const user = await User.findById(userId)
+    if (!user) return
+
+    // Never auto-restrict Faculty or Principal
+    if (["faculty", "principal", "admin"].includes(user.role)) {
+        return
+    }
+
+    const isCoordinator = await Coordinator.exists({ userId: user._id, invitationStatus: "accepted" })
+    const isWhitelisted = snapshot.whitelistUsers.has(String(user._id))
+
+    if (isCoordinator || isWhitelisted) {
+        if (!user.needsReview) {
+            user.needsReview = true
+            await user.save({ validateBeforeSave: false })
+            await clearUserCache(user._id)
+            await recordAuthOrSystemAudit({
+                req,
+                actorType: "system",
+                action: "review.resolve",
+                target: { type: "user", id: String(user._id) },
+                reason: `Auto-flagged for review after ${hits} rate-limit hits (exempt from auto-restrict)`,
+                status: "done"
+            })
+        }
+        return
+    }
+
+    if (user.status === "restricted" && user.needsReview) {
+        return
+    }
+
+    const until = new Date(Date.now() + restrictMin * 60 * 1000)
+    const ref = generateStatusRef("AUTO")
+    const reason = `Auto-restricted for ${restrictMin}m after exceeding ${hitLimit} rate-limit hits in ${Math.round(windowSec / 60)}m`
+
+    await setUserBlockInRedis({
+        userId: String(user._id),
+        status: "restricted",
+        until,
+        ref
     })
 
-// Global API guard: high ceiling for shared campus Wi-Fi NAT IPs, skips CORS preflights
-export const apiRateLimiter = createLimiter({
-    windowMs: 15 * 60 * 1000,
-    limit: 5000,
-    skip: (req) => req.method === "OPTIONS",
+    user.status = "restricted"
+    user.statusReason = reason
+    user.statusUntil = until
+    user.statusSource = "auto"
+    user.statusChangedAt = new Date()
+    user.statusRef = ref
+    user.needsReview = true
+    await user.save({ validateBeforeSave: false })
+    await clearUserCache(user._id)
+
+    await recordAuthOrSystemAudit({
+        req,
+        actorType: "system",
+        action: "user.restrict",
+        target: { type: "user", id: String(user._id) },
+        reason,
+        status: "done"
+    })
+}
+
+const incrWindow = async (key, windowSec) => {
+    const count = await redisClient.incr(key)
+    if (count === 1) {
+        await redisClient.expire(key, windowSec)
+    }
+    return count
+}
+
+export const createDynamicRateLimiter = (limiterName, { message = "Too many requests. Please slow down.", skip } = {}) => {
+    return async (req, res, next) => {
+        if (req.method === "OPTIONS") return next()
+        if (typeof skip === "function" && skip(req)) return next()
+
+        try {
+            const snapshot = await getOpsSnapshot()
+            const cfg = snapshot.rateLimits[limiterName] || snapshot.rateLimits.default
+            const limit = Number(cfg.limit) || 100
+            const windowSec = Number(cfg.windowSec) || 900
+
+            const ip = getReliableClientIp(req) || "unknown"
+            const userId = req.user?._id ? String(req.user._id) : ""
+
+            if (snapshot.whitelistIps.has(ip) || (userId && snapshot.whitelistUsers.has(userId))) {
+                return next()
+            }
+
+            await ConnectRedis()
+            if (!redisClient.isOpen) {
+                return next()
+            }
+
+            const bucket = Math.floor(Date.now() / (windowSec * 1000))
+
+            if (cfg.keyMode === "email_ip") {
+                const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : ""
+                const ipCeiling = Number(cfg.ipCeiling) || 1000
+
+                const ipKey = `rl:${limiterName}:ip:${ip}:${bucket}`
+                const ipCount = await incrWindow(ipKey, windowSec)
+                if (ipCount > ipCeiling) {
+                    await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
+                    return next(new ApiError(429, message))
+                }
+
+                if (rawEmail) {
+                    const emailKey = `rl:${limiterName}:email:${rawEmail}:${ip}:${bucket}`
+                    const emailCount = await incrWindow(emailKey, windowSec)
+                    res.setHeader("RateLimit-Limit", String(limit))
+                    res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - emailCount)))
+                    if (emailCount > limit) {
+                        await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
+                        return next(new ApiError(429, message))
+                    }
+                }
+                return next()
+            }
+
+            const subjectKey = userId ? `user:${userId}` : `ip:${ip}`
+            const rlKey = `rl:${limiterName}:${subjectKey}:${bucket}`
+            const count = await incrWindow(rlKey, windowSec)
+
+            res.setHeader("RateLimit-Limit", String(limit))
+            res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - count)))
+
+            if (count > limit) {
+                await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
+                if (userId) {
+                    await handleAutoFlagOn429({ req, userId, snapshot })
+                }
+                return next(new ApiError(429, message))
+            }
+
+            return next()
+        } catch (err) {
+            console.error(`[rateLimiter:${limiterName}] Redis error (failing open):`, err?.message)
+            return next()
+        }
+    }
+}
+
+export const apiRateLimiter = createDynamicRateLimiter("default", {
+    skip: (req) => req.method === "OPTIONS" || (req.originalUrl || "").startsWith("/api/v1/admin"),
     message: "Too many API requests from this network. Please slow down and try again shortly."
 })
 
-// Auth guard: key by authenticated user or email+IP so students on the same campus Wi-Fi don't block each other
-export const authRateLimiter = createLimiter({
-    windowMs: 15 * 60 * 1000,
-    keyGenerator: (req) => {
-        if (req.user?._id) {
-            return `auth:user:${req.user._id}`
-        }
-        const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : ""
-        const ipKey = getClientIpKey(req)
-        return rawEmail ? `auth:email:${rawEmail}:${ipKey}` : `auth:ip:${ipKey}`
-    },
-    limit: (req) => {
-        if (req.user?._id) return 15
-        const hasEmail = typeof req.body?.email === "string" && req.body.email.trim().length > 0
-        return hasEmail ? 15 : 250
-    },
+export const loginRateLimiter = createDynamicRateLimiter("auth.login", {
+    message: "Too many login attempts. Please try again after 15 minutes."
+})
+
+export const authRateLimiter = createDynamicRateLimiter("auth.other", {
     message: "Too many authentication requests. Please try again after 15 minutes."
 })
 
-// Strict OTP send guard: 3 OTP sends per 15 minutes per email+IP (protects Brevo email quota)
-export const otpSendRateLimiter = createLimiter({
-    windowMs: 15 * 60 * 1000,
-    keyGenerator: (req) => {
-        const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : ""
-        const ipKey = getClientIpKey(req)
-        return rawEmail ? `otp:email:${rawEmail}:${ipKey}` : `otp:ip:${ipKey}`
-    },
-    limit: (req) => {
-        const hasEmail = typeof req.body?.email === "string" && req.body.email.trim().length > 0
-        return hasEmail ? 3 : 60
-    },
+export const otpSendRateLimiter = createDynamicRateLimiter("otp", {
     message: "Too many OTP requests. Maximum 3 OTP emails allowed every 15 minutes."
 })
 
-export const uploadRateLimiter = createLimiter({
-    windowMs: 15 * 60 * 1000,
-    limit: 30,
-    keyByUser: true,
-    message: "Upload limit reached: Maximum 30 file uploads per 15 minutes. Please try again later."
+export const uploadRateLimiter = createDynamicRateLimiter("upload", {
+    message: "Upload limit reached. Please try again later."
 })
 
-// Public RAG endpoint has no verifyJWT, so give shared campus IPs higher headroom than single-user keys
-export const ragChatRateLimiter = createLimiter({
-    windowMs: 5 * 60 * 1000,
-    keyByUser: true,
-    limit: (req) => (req.user?._id ? 20 : 180),
+export const ragChatRateLimiter = createDynamicRateLimiter("ai.rag", {
     message: "Too many RAG chatbot queries. Please wait a few minutes before asking again."
 })
 
-export const aiOpsRateLimiter = createLimiter({
-    windowMs: 15 * 60 * 1000,
-    limit: 30,
-    keyByUser: true,
+export const aiOpsRateLimiter = createDynamicRateLimiter("ai", {
     message: "AI operations rate limit reached. Please wait 15 minutes before sending more queries."
 })
 
-export const analyticsRateLimiter = createLimiter({
-    windowMs: 15 * 60 * 1000,
-    limit: 60,
-    keyByUser: true,
+export const analyticsRateLimiter = createDynamicRateLimiter("analytics", {
     message: "Analytics rate limit reached. Please try again after 15 minutes."
 })
 
+export const registerRateLimiter = createDynamicRateLimiter("register", {
+    message: "Too many registration attempts. Please slow down and try again shortly."
+})
+
+export const paymentRateLimiter = createDynamicRateLimiter("payment", {
+    message: "Too many payment attempts. Please try again shortly."
+})
+
 export default {
+    createDynamicRateLimiter,
     apiRateLimiter,
+    loginRateLimiter,
     authRateLimiter,
     otpSendRateLimiter,
     uploadRateLimiter,
     ragChatRateLimiter,
     aiOpsRateLimiter,
-    analyticsRateLimiter
+    analyticsRateLimiter,
+    registerRateLimiter,
+    paymentRateLimiter
 }

@@ -1,81 +1,105 @@
-import AuditLog from "../models/auditLog.models.js"
-
-const SENSITIVE_KEYS = new Set([
-    "password",
-    "oldpassword",
-    "newpassword",
-    "confirmpassword",
-    "token",
-    "otp",
-    "refreshtoken",
-    "accesstoken",
-    "bankdetails",
-    "accountnumber"
-])
-
-const sanitizePayload = (obj, depth = 0) => {
-    if (!obj || typeof obj !== "object" || depth > 3) {
-        return obj
-    }
-
-    if (Array.isArray(obj)) {
-        return obj.slice(0, 20).map(item => sanitizePayload(item, depth + 1))
-    }
-
-    const sanitized = {}
-    for (const [key, value] of Object.entries(obj)) {
-        const lowerKey = key.toLowerCase()
-        if (SENSITIVE_KEYS.has(lowerKey)) {
-            sanitized[key] = "[REDACTED]"
-        } else if (typeof value === "object" && value !== null) {
-            sanitized[key] = sanitizePayload(value, depth + 1)
-        } else if (typeof value === "string" && value.length > 500) {
-            sanitized[key] = value.slice(0, 500) + "...[TRUNCATED]"
-        } else {
-            sanitized[key] = value
-        }
-    }
-    return sanitized
-}
+import crypto from "crypto"
+import { pushRequestLogToBuffer, shouldIgnoreRoute } from "../services/logBuffer.service.js"
+import { computeErrorFingerprint, classifyError } from "../utils/errorClassifier.js"
+import {
+    extractClientIp,
+    extractEventId,
+    extractRoutePattern,
+    maskSensitiveText
+} from "../utils/logSanitizer.js"
+import { createInitialTimings } from "../utils/requestContext.js"
 
 export const requestLogger = (req, res, next) => {
-    if (req.path === "/favicon.ico") {
+    const rawPath = (req.originalUrl || req.url || req.path || "/").split("?")[0]
+    if (rawPath === "/favicon.ico") {
         return next()
     }
 
-    const startTime = Date.now()
+    const startTime = performance.now()
 
     res.on("finish", () => {
-        const durationMs = Date.now() - startTime
-        const statusCode = res.statusCode
-        const isError = statusCode >= 400
+        try {
+            const routePattern = extractRoutePattern(req)
+            if (shouldIgnoreRoute(rawPath, routePattern)) {
+                return
+            }
 
-        const ip = req.ip ||
-            req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
-            req.socket?.remoteAddress ||
-            ""
+            const status = res.statusCode || 200
+            const isError = status >= 400
+            const durationMs = Math.max(0, Number((performance.now() - startTime).toFixed(2)))
+            const requestId = req.requestId || res.locals.requestId || crypto.randomUUID()
+            const timings = req._timings || createInitialTimings()
 
-        const logEntry = {
-            method: req.method,
-            url: req.originalUrl || req.url,
-            statusCode,
-            durationMs,
-            ip,
-            userId: req.user?._id || null,
-            userEmail: req.user?.email || "",
-            userRole: req.user?.role || "anonymous",
-            collegename: req.user?.collegename || "",
-            userAgent: req.headers["user-agent"] || "",
-            isError,
-            errorMessage: res.locals.errorMessage || (isError ? `HTTP ${statusCode}` : ""),
-            errorStack: res.locals.errorStack || "",
-            requestQuery: sanitizePayload(req.query),
-            requestBody: req.method !== "GET" ? sanitizePayload(req.body) : {}
+            let errorMessage = ""
+            let stack = ""
+            let errorFingerprint = ""
+            let errorCategory = null
+
+            if (isError) {
+                const rawMessage = res.locals.errorMessage || `HTTP ${status}`
+                const rawStack = res.locals.errorStack || ""
+                errorMessage = maskSensitiveText(rawMessage, 500)
+                stack = rawStack ? maskSensitiveText(rawStack, 4000) : ""
+                errorFingerprint = computeErrorFingerprint({
+                    message: rawMessage,
+                    stack: rawStack
+                }).fingerprint
+                errorCategory = classifyError({
+                    statusCode: status,
+                    errorName: res.locals.errorName || "",
+                    errorMessage: rawMessage,
+                    route: routePattern,
+                    stack: rawStack
+                })
+            }
+
+            const isAdminActor = Boolean(req.admin?._id)
+            const actorType = isAdminActor ? "admin" : req.user?._id ? "user" : "anonymous"
+            const actorId = isAdminActor
+                ? String(req.admin._id)
+                : req.user?._id
+                    ? String(req.user._id)
+                    : null
+            const actorRole = isAdminActor ? "Admin" : req.user?.role || "anonymous"
+
+            const extractedEventId = extractEventId(req, res, req._requestContext)
+            const logRefs = {
+                registrationId: String(res.locals?.logRefs?.registrationId || req.params?.teamId || req.params?.registrationId || ""),
+                expenseId: String(res.locals?.logRefs?.expenseId || req.params?.expenseId || ""),
+                eventId: String(res.locals?.logRefs?.eventId || extractedEventId || ""),
+                userId: String(res.locals?.logRefs?.userId || req.params?.userId || actorId || "")
+            }
+
+            const compactEntry = {
+                requestId,
+                method: (req.method || "GET").toUpperCase(),
+                route: routePattern,
+                status,
+                durationMs,
+                actorType,
+                userId: actorId,
+                role: actorRole,
+                ip: extractClientIp(req),
+                eventId: extractedEventId,
+                refs: logRefs,
+                errorMessage,
+                stack,
+                errorFingerprint,
+                errorCategory,
+                timings: {
+                    db: Number((timings.db || 0).toFixed(2)),
+                    razorpay: Number((timings.razorpay || 0).toFixed(2)),
+                    cloudinary: Number((timings.cloudinary || 0).toFixed(2)),
+                    gemini: Number((timings.gemini || 0).toFixed(2)),
+                    qstash: Number((timings.qstash || 0).toFixed(2))
+                },
+                timestamp: new Date().toISOString()
+            }
+
+            pushRequestLogToBuffer(compactEntry)
+        } catch {
+            // Logging must never break or slow a request
         }
-
-        AuditLog.create(logEntry).catch(err => {
-            console.error("Logger error:", err.message)
-        })
     })
 
     next()

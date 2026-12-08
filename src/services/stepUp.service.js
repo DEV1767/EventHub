@@ -1,0 +1,399 @@
+import crypto from "crypto"
+import redisClient, { ConnectRedis } from "../config/redis.js"
+import { connectLogDb } from "../config/logDb.js"
+import { getEmailLogModel } from "../models/log/emailLog.model.js"
+import { getActionDefinition } from "../admin/actions.js"
+import { hashTarget, recordAuthOrSystemAudit } from "./audit.service.js"
+import { sendDirectEmail, transporter } from "../utils/email.js"
+import { maskEmail, maskSensitiveText } from "../utils/logSanitizer.js"
+
+const OTP_KEY_PREFIX = "admin:stepup:otp:"
+const TOKEN_KEY_PREFIX = "admin:stepup:token:"
+const REQ_COUNT_PREFIX = "admin:stepup:req:"
+const COOLDOWN_PREFIX = "admin:stepup:cd:"
+const DESTROYED_PREFIX = "admin:stepup:destroyed:"
+const LOCKED_PREFIX = "admin:stepup:locked:"
+
+const OTP_TTL_SECONDS = 5 * 60
+const TOKEN_TTL_SECONDS = 2 * 60
+const MAX_OTP_ATTEMPTS = 3
+const MAX_OTP_REQUESTS_PER_15M = 5
+const REQ_WINDOW_SECONDS = 15 * 60
+const RESEND_COOLDOWN_SECONDS = 30
+const DESTROYED_WINDOW_SECONDS = 30 * 60
+const MAX_DESTROYED_OTPS = 3
+const STEPUP_LOCK_SECONDS = 15 * 60
+
+const getOtpPepper = () => {
+    const pepper = (process.env.ADMIN_OTP_PEPPER || "").trim()
+    if (!pepper || pepper.length < 32) {
+        throw new Error("ADMIN_OTP_PEPPER must be configured and at least 32 characters")
+    }
+    return pepper
+}
+
+const hashOtpCode = (code, stepUpId) => {
+    const key = `${getOtpPepper()}${stepUpId}`
+    return crypto.createHmac("sha256", key).update(String(code).trim()).digest("hex")
+}
+
+const hashStepUpToken = (rawToken) => {
+    return crypto.createHash("sha256").update(String(rawToken).trim()).digest("hex")
+}
+
+const getLogRetentionMs = () => {
+    const days = Number(process.env.LOG_RETENTION_DAYS) || 3
+    return days * 24 * 60 * 60 * 1000
+}
+
+const sendAdminDirectMail = async ({ to, subject, html, logType }) => {
+    let mailResult
+    if (process.env.APP_EMAIL && process.env.APP_EMAIL_PASSWORD) {
+        try {
+            const info = await transporter.sendMail({
+                from: process.env.EMAIL_FROM || `EventHub Admin <${process.env.APP_EMAIL}>`,
+                to,
+                subject,
+                html
+            })
+            mailResult = { success: true, provider: "nodemailer", messageId: info.messageId }
+        } catch (err) {
+            // Fallback to HTTPS provider if SMTP port is blocked
+            mailResult = await sendDirectEmail({ to, subject, html })
+            if (!mailResult?.success) {
+                mailResult = {
+                    success: false,
+                    provider: "nodemailer",
+                    error: err?.message || mailResult?.error || "Email delivery failed"
+                }
+            }
+        }
+    } else {
+        mailResult = await sendDirectEmail({ to, subject, html })
+    }
+
+    try {
+        await connectLogDb()
+        const EmailLog = getEmailLogModel()
+        const now = new Date()
+        await EmailLog.create({
+            type: logType,
+            maskedRecipient: maskEmail(to) || "unknown",
+            status: mailResult?.success ? "sent" : "failed",
+            error: mailResult?.success ? "" : maskSensitiveText(mailResult?.error || "Failed", 500),
+            messageId: mailResult?.messageId || "",
+            provider: mailResult?.provider || "nodemailer",
+            retryCount: 0,
+            timestamp: now,
+            expireAt: new Date(now.getTime() + getLogRetentionMs())
+        })
+    } catch (err) {
+        console.error(`[stepUp] Failed to write ${logType} to email_log:`, err?.message)
+    }
+
+    return mailResult
+}
+
+const getDelAtomically = async (key) => {
+    if (typeof redisClient.getDel === "function") {
+        try {
+            return await redisClient.getDel(key)
+        } catch {
+            // Fall back to Lua if Redis server version lacks GETDEL
+        }
+    }
+    return await redisClient.eval(
+        "local v = redis.call('get', KEYS[1]); if v then redis.call('del', KEYS[1]); end; return v",
+        { keys: [key], arguments: [] }
+    )
+}
+
+export const requestStepUpOtp = async ({ admin, action, target, req }) => {
+    await ConnectRedis()
+    const actionDef = getActionDefinition(action)
+    if (!actionDef || !actionDef.requiresOtp) {
+        const err = new Error("Action does not exist or does not support step-up OTP")
+        err.statusCode = 400
+        throw err
+    }
+
+    const adminIdStr = String(admin._id)
+
+    const isLocked = await redisClient.get(`${LOCKED_PREFIX}${adminIdStr}`)
+    if (isLocked) {
+        const err = new Error("Step-up verification is temporarily locked due to repeated failed attempts")
+        err.statusCode = 429
+        throw err
+    }
+
+    const cooldownKey = `${COOLDOWN_PREFIX}${adminIdStr}`
+    const cooldownHit = await redisClient.set(cooldownKey, "1", { NX: true, EX: RESEND_COOLDOWN_SECONDS })
+    if (cooldownHit !== "OK") {
+        const err = new Error(`Please wait ${RESEND_COOLDOWN_SECONDS} seconds before requesting another OTP`)
+        err.statusCode = 429
+        throw err
+    }
+
+    const reqCountKey = `${REQ_COUNT_PREFIX}${adminIdStr}`
+    const reqCount = await redisClient.incr(reqCountKey)
+    if (reqCount === 1) {
+        await redisClient.expire(reqCountKey, REQ_WINDOW_SECONDS)
+    }
+    if (reqCount > MAX_OTP_REQUESTS_PER_15M) {
+        const err = new Error("Step-up OTP request limit exceeded. Try again in 15 minutes.")
+        err.statusCode = 429
+        throw err
+    }
+
+    const otpRecipient = (admin.otpEmail || process.env.ADMIN_OTP_EMAIL || "").trim().toLowerCase()
+    if (!otpRecipient) {
+        const err = new Error("Admin OTP inbox is not configured")
+        err.statusCode = 500
+        throw err
+    }
+
+    const stepUpId = crypto.randomBytes(16).toString("hex")
+    const code = String(crypto.randomInt(100000, 1000000))
+    const otpHash = hashOtpCode(code, stepUpId)
+    const targetHash = hashTarget(target)
+    const expiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000)
+
+    const record = {
+        adminId: adminIdStr,
+        action: actionDef.key,
+        targetHash,
+        otpHash,
+        attempts: 0
+    }
+
+    await redisClient.set(`${OTP_KEY_PREFIX}${stepUpId}`, JSON.stringify(record), {
+        EX: OTP_TTL_SECONDS
+    })
+
+    const summary = actionDef.describe(target)
+    const ip = req?.ip || req?.headers?.["x-forwarded-for"] || ""
+    const targetStr = typeof target === "string" ? target : JSON.stringify(target || {})
+
+    const mailRes = await sendAdminDirectMail({
+        to: otpRecipient,
+        subject: `EventHub Admin Step-Up OTP: ${actionDef.key}`,
+        logType: "ADMIN_OTP",
+        html: `
+            <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #111827;">
+                <h2>EventHub Admin Verification Code</h2>
+                <p>Use this one-time verification code to authorize the requested admin action:</p>
+                <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; padding: 14px 18px; background: #f3f4f6; border-radius: 6px; display: inline-block; margin: 12px 0;">
+                    ${code}
+                </div>
+                <table style="width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px;">
+                    <tr><td style="padding: 6px 0; color: #6b7280;">Action:</td><td><strong>${actionDef.key}</strong></td></tr>
+                    <tr><td style="padding: 6px 0; color: #6b7280;">Summary:</td><td>${summary}</td></tr>
+                    <tr><td style="padding: 6px 0; color: #6b7280;">Target:</td><td><code>${maskSensitiveText(targetStr, 250)}</code></td></tr>
+                    <tr><td style="padding: 6px 0; color: #6b7280;">Requester IP:</td><td>${maskSensitiveText(String(ip), 64)}</td></tr>
+                    <tr><td style="padding: 6px 0; color: #6b7280;">Expires:</td><td>5 minutes</td></tr>
+                </table>
+                <p style="margin-top: 16px; font-size: 12px; color: #6b7280;">
+                    If you did not initiate this action, do not share this code and review your admin sessions immediately.
+                </p>
+            </div>
+        `
+    })
+
+    if (!mailRes?.success) {
+        await redisClient.del(`${OTP_KEY_PREFIX}${stepUpId}`)
+        const err = new Error("Failed to send step-up OTP email")
+        err.statusCode = 502
+        throw err
+    }
+
+    await recordAuthOrSystemAudit({
+        req,
+        actorType: "admin",
+        adminId: admin._id,
+        adminEmail: admin.email,
+        action: "admin.otp.requested",
+        target: { type: "stepup", id: actionDef.key },
+        status: "done",
+        reason: summary
+    })
+
+    return {
+        stepUpId,
+        action: actionDef.key,
+        summary,
+        expiresAt: expiresAt.toISOString()
+    }
+}
+
+export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
+    await ConnectRedis()
+    const adminIdStr = String(admin._id)
+
+    const isLocked = await redisClient.get(`${LOCKED_PREFIX}${adminIdStr}`)
+    if (isLocked) {
+        const err = new Error("Step-up verification is locked for 15 minutes due to repeated failures")
+        err.statusCode = 429
+        throw err
+    }
+
+    const otpKey = `${OTP_KEY_PREFIX}${stepUpId}`
+    const raw = await redisClient.get(otpKey)
+    if (!raw) {
+        await recordAuthOrSystemAudit({
+            req,
+            actorType: "admin",
+            adminId: admin._id,
+            adminEmail: admin.email,
+            action: "admin.otp.failed",
+            target: { type: "stepup", id: String(stepUpId || "") },
+            status: "failed",
+            error: "OTP expired or not found"
+        })
+        const err = new Error("Step-up OTP has expired or is invalid")
+        err.statusCode = 400
+        throw err
+    }
+
+    const record = JSON.parse(raw)
+    if (record.adminId !== adminIdStr) {
+        const err = new Error("Step-up OTP does not belong to this admin")
+        err.statusCode = 403
+        throw err
+    }
+
+    const expectedBuf = Buffer.from(record.otpHash, "utf8")
+    const providedBuf = Buffer.from(hashOtpCode(code, stepUpId), "utf8")
+    const isMatch = expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf)
+
+    if (!isMatch) {
+        const nextAttempts = (Number(record.attempts) || 0) + 1
+        if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+            await redisClient.del(otpKey)
+
+            const destroyedKey = `${DESTROYED_PREFIX}${adminIdStr}`
+            const destroyedCount = await redisClient.incr(destroyedKey)
+            if (destroyedCount === 1) {
+                await redisClient.expire(destroyedKey, DESTROYED_WINDOW_SECONDS)
+            }
+
+            if (destroyedCount >= MAX_DESTROYED_OTPS) {
+                await redisClient.set(`${LOCKED_PREFIX}${adminIdStr}`, "1", { EX: STEPUP_LOCK_SECONDS })
+                await redisClient.del(destroyedKey)
+
+                const alertEmail = (process.env.ADMIN_ALERT_EMAIL || process.env.ADMIN_OTP_EMAIL || "").trim()
+                if (alertEmail) {
+                    sendAdminDirectMail({
+                        to: alertEmail,
+                        subject: "SECURITY ALERT: Admin Step-Up OTP Locked",
+                        logType: "ADMIN_ALERT",
+                        html: `<p>Admin <strong>${maskEmail(admin.email)}</strong> triggered 3 destroyed step-up OTPs within 30 minutes. Step-up verification has been locked for 15 minutes.</p>`
+                    }).catch(() => {})
+                }
+            }
+
+            await recordAuthOrSystemAudit({
+                req,
+                actorType: "admin",
+                adminId: admin._id,
+                adminEmail: admin.email,
+                action: "admin.otp.failed",
+                target: { type: "stepup", id: record.action },
+                status: "failed",
+                error: "OTP invalidated after 3 failed attempts"
+            })
+
+            const err = new Error("Invalid OTP. Maximum attempts exceeded; OTP destroyed.")
+            err.statusCode = 400
+            throw err
+        }
+
+        const remainingTtl = await redisClient.ttl(otpKey)
+        record.attempts = nextAttempts
+        await redisClient.set(otpKey, JSON.stringify(record), {
+            EX: remainingTtl > 0 ? remainingTtl : OTP_TTL_SECONDS
+        })
+
+        await recordAuthOrSystemAudit({
+            req,
+            actorType: "admin",
+            adminId: admin._id,
+            adminEmail: admin.email,
+            action: "admin.otp.failed",
+            target: { type: "stepup", id: record.action },
+            status: "failed",
+            error: `Invalid OTP attempt ${nextAttempts}/${MAX_OTP_ATTEMPTS}`
+        })
+
+        const err = new Error(`Invalid OTP. ${MAX_OTP_ATTEMPTS - nextAttempts} attempt(s) remaining.`)
+        err.statusCode = 400
+        throw err
+    }
+
+    // Success: destroy OTP and issue single-use 32-byte stepUpToken
+    await redisClient.del(otpKey)
+
+    const stepUpToken = crypto.randomBytes(32).toString("hex")
+    const tokenHash = hashStepUpToken(stepUpToken)
+
+    await redisClient.set(
+        `${TOKEN_KEY_PREFIX}${tokenHash}`,
+        JSON.stringify({
+            adminId: adminIdStr,
+            action: record.action,
+            targetHash: record.targetHash
+        }),
+        { EX: TOKEN_TTL_SECONDS }
+    )
+
+    await recordAuthOrSystemAudit({
+        req,
+        actorType: "admin",
+        adminId: admin._id,
+        adminEmail: admin.email,
+        action: "admin.otp.verified",
+        target: { type: "stepup", id: record.action },
+        status: "done"
+    })
+
+    return {
+        stepUpToken,
+        expiresAt: new Date(Date.now() + TOKEN_TTL_SECONDS * 1000).toISOString()
+    }
+}
+
+export const consumeStepUpToken = async ({ token, adminId, action, target }) => {
+    if (!token || typeof token !== "string") {
+        return { ok: false, reason: "Missing step-up token" }
+    }
+
+    await ConnectRedis()
+    const tokenHash = hashStepUpToken(token)
+    const raw = await getDelAtomically(`${TOKEN_KEY_PREFIX}${tokenHash}`)
+    if (!raw) {
+        return { ok: false, reason: "Invalid, expired, or already used step-up token" }
+    }
+
+    let bound
+    try {
+        bound = JSON.parse(raw)
+    } catch {
+        return { ok: false, reason: "Malformed step-up token payload" }
+    }
+
+    const expectedTargetHash = hashTarget(target)
+    if (
+        bound.adminId !== String(adminId) ||
+        bound.action !== action ||
+        bound.targetHash !== expectedTargetHash
+    ) {
+        return { ok: false, reason: "Step-up token does not match this action or target" }
+    }
+
+    return { ok: true }
+}
+
+export default {
+    requestStepUpOtp,
+    verifyStepUpOtp,
+    consumeStepUpToken
+}

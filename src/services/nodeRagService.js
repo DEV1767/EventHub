@@ -303,7 +303,7 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
             metadata: { ls_provider: "groq", ls_model_name: modelName }
         })
 
-        const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        const response = await timed("gemini", () => fetch("https://api.groq.com/openai/v1/chat/completions", {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -317,7 +317,7 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
                 messages: llmMessages
             }),
             signal: AbortSignal.timeout(12000)
-        })
+        }))
 
         if (!response.ok) {
             const errBody = await response.text()

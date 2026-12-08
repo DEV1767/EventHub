@@ -8,7 +8,12 @@
     "dev": "nodemon index.js",
     "dev:frontend": "npm --prefix EventHub run dev",
     "build:frontend": "npm --prefix EventHub run build",
-    "dev:ai": "cd python_ai && uvicorn main:app --port 8001 --reload"
+    "dev:admin": "npm --prefix ../eventhub-admin run dev",
+    "build:admin": "npm --prefix ../eventhub-admin run build",
+    "dev:ai": "cd python_ai && uvicorn main:app --port 8001 --reload",
+    "setup:log-indexes": "node scripts/setup-log-indexes.js",
+    "setup:qstash-flush": "node scripts/setup-qstash-flush.js",
+    "admin:cli": "node scripts/admin-cli.js"
   },
   "keywords": [],
   "author": "",

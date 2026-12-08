@@ -18,16 +18,17 @@ import {
     onboardCoordinator,
     createPrivilegedUser
 } from "../controllers/user.controllers.js"
-import { verifyJWT, authorizeRoles } from "../middlewares/auth.middleware.js"
+import { verifyJWT, authorizeRoles, blockRestricted } from "../middlewares/auth.middleware.js"
 import { uploadImage, uploadImageOrPdf } from "../middlewares/multer.middlewares.js"
-import { authRateLimiter, otpSendRateLimiter, uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
+import { loginRateLimiter, authRateLimiter, otpSendRateLimiter, uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
+import { checkUploadSwitch } from "../middlewares/opsGuards.middleware.js"
 
 const router = Router()
 
 router.route("/send-otp").post(otpSendRateLimiter, sendRegistrationOTP)
 router.route("/verify-otp").post(authRateLimiter, verifyRegistrationOTP)
 router.route("/register").post(authRateLimiter, registerUser)
-router.route("/login").post(authRateLimiter, loginUser)
+router.route("/login").post(loginRateLimiter, loginUser)
 router.route("/refresh-token").post(authRateLimiter, refreshAccessToken)
 router.route("/forgot-password").post(authRateLimiter, forgotPassword)
 router.route("/reset-password/:token").post(authRateLimiter, resetPassword)
@@ -37,8 +38,8 @@ router.route("/reset-password-otp").post(authRateLimiter, resetPasswordWithOtp)
 router.route("/logout").post(verifyJWT, logoutUser)
 router.route("/me").get(verifyJWT, getCurrentUser)
 router.route("/profile").patch(verifyJWT, updateUserProfile)
-router.route("/avatar").patch(verifyJWT,uploadRateLimiter, uploadImage.single("profilePicture"), updateProfilePicture)
-router.route("/id-card").patch(verifyJWT, uploadRateLimiter, uploadImageOrPdf.single("idCard"), updateIdCard)
+router.route("/avatar").patch(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImage.single("profilePicture"), updateProfilePicture)
+router.route("/id-card").patch(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImageOrPdf.single("idCard"), updateIdCard)
 router.route("/change-password").post(verifyJWT, authRateLimiter, changeCurrentPassword)
 router.route("/onboard-coordinator").post(verifyJWT, authRateLimiter, onboardCoordinator)
 router.route("/admin/staff").post(verifyJWT, authorizeRoles("admin"), createPrivilegedUser)

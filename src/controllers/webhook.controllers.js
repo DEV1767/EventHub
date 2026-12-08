@@ -8,8 +8,10 @@ import {
 } from "../utils/emailTemplates.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
+import { flushLogBuffer } from "../services/logFlush.service.js"
+import { recordEmailDelivery, resolveNotificationRecipient } from "../services/emailLog.service.js"
 
-export const handleQStashNotification = asyncHandler(async (req, res) => {
+const verifyQStashRequest = async (req) => {
     const signature = req.headers["upstash-signature"]
     if (!signature) {
         throw new ApiError(401, "Missing QStash webhook signature")
@@ -37,6 +39,12 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
         throw new ApiError(401, "Invalid QStash webhook signature")
     }
 
+    return rawBody
+}
+
+export const handleQStashNotification = asyncHandler(async (req, res) => {
+    const rawBody = await verifyQStashRequest(req)
+
     let payload
     try {
         payload = JSON.parse(rawBody)
@@ -44,8 +52,12 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid JSON webhook payload")
     }
     const { type, data } = payload || {}
+    const retryCount = Math.max(0, parseInt(req.headers["upstash-retried"] || "0", 10) || 0)
+    const qstashMessageId = String(req.headers["upstash-message-id"] || "")
+    const recipient = resolveNotificationRecipient(payload)
 
     let mailResult = { success: true }
+    let handledEmail = true
     if (type === "REGISTRATION_CONFIRMED") {
         mailResult = await sendDirectEmail({
             to: data.userEmail,
@@ -92,6 +104,40 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
             subject: "EventHub Registration Verification OTP",
             html: buildOtpEmailHtml({ otp: data.otp, expiryMinutes: 5 })
         })
+    } else if (payload?.to && payload?.subject && payload?.html) {
+        mailResult = await sendDirectEmail({
+            to: payload.to,
+            subject: payload.subject,
+            html: payload.html
+        })
+    } else {
+        handledEmail = false
+    }
+
+    if (handledEmail) {
+        const inferredRefType =
+            payload?.refType ||
+            (type === "REGISTRATION_CONFIRMED" || type === "SUBMISSION_SHORTLISTED"
+                ? "registration"
+                : type === "EXPENSE_APPROVED"
+                    ? "expense"
+                    : "")
+        const inferredRefId =
+            payload?.refId ||
+            data?.teamId ||
+            data?.registrationId ||
+            data?.expenseId ||
+            ""
+        await recordEmailDelivery({
+            type: type || "GENERIC",
+            to: recipient,
+            mailResult,
+            retryCount,
+            qstashMessageId,
+            requestId: req.requestId || "",
+            refType: inferredRefType,
+            refId: inferredRefId
+        })
     }
 
     if (mailResult && mailResult.success === false) {
@@ -100,5 +146,15 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Webhook processed successfully")
+    )
+})
+
+export const handleLogFlushWebhook = asyncHandler(async (req, res) => {
+    await verifyQStashRequest(req)
+
+    const result = await flushLogBuffer()
+
+    return res.status(200).json(
+        new ApiResponse(200, result, "Log buffer flush completed")
     )
 })

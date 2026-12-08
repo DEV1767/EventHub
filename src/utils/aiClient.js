@@ -1,5 +1,6 @@
 import fs from "fs"
 import path from "path"
+import { timed } from "./requestContext.js"
 
 const normalizeAiBaseUrl = (rawUrl) => {
     const cleaned = (rawUrl || "http://127.0.0.1:8001").trim().replace(/\/+$/, "")
@@ -35,11 +36,11 @@ export const uploadPdfToVectorStore = async (filePath, eventId, title = "", coll
     formData.append("title", title || "")
     formData.append("college_name", collegeName || "")
 
-    const response = await fetch(`${AI_BASE_URL}/api/documents/upload-pdf`, {
+    const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/documents/upload-pdf`, {
         method: "POST",
         headers: getInternalHeaders(),
         body: formData
-    })
+    }))
 
     if (!response.ok) {
         const errText = await response.text()
@@ -50,14 +51,14 @@ export const uploadPdfToVectorStore = async (filePath, eventId, title = "", coll
 }
 
 export const syncEventToVectorStore = async (event) => {
-    const response = await fetch(`${AI_BASE_URL}/api/documents/sync-event`, {
+    const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/documents/sync-event`, {
         method: "POST",
         headers: getInternalHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
             event_id: String(event._id || event.id),
             event: event
         })
-    })
+    }))
 
     if (!response.ok) {
         const errText = await response.text()
@@ -68,7 +69,7 @@ export const syncEventToVectorStore = async (event) => {
 }
 
 export const askRag = async (eventId, query) => {
-    const response = await fetch(`${AI_BASE_URL}/api/rag/chat`, {
+    const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/rag/chat`, {
         method: "POST",
         headers: getInternalHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -76,7 +77,7 @@ export const askRag = async (eventId, query) => {
             query: query
         }),
         signal: AbortSignal.timeout(25000)
-    })
+    }))
 
     if (!response.ok) {
         const errText = await response.text()
@@ -87,7 +88,7 @@ export const askRag = async (eventId, query) => {
 }
 
 export const syncTextNoticeToVectorStore = async (eventId, text, title = "", docType = "notice") => {
-    const response = await fetch(`${AI_BASE_URL}/api/documents/sync-text`, {
+    const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/documents/sync-text`, {
         method: "POST",
         headers: getInternalHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -96,7 +97,7 @@ export const syncTextNoticeToVectorStore = async (eventId, text, title = "", doc
             title: title || "",
             doc_type: docType || "notice"
         })
-    })
+    }))
 
     if (!response.ok) {
         const errText = await response.text()
@@ -107,10 +108,10 @@ export const syncTextNoticeToVectorStore = async (eventId, text, title = "", doc
 }
 
 export const fetchEventKnowledgeList = async (eventId) => {
-    const response = await fetch(`${AI_BASE_URL}/api/documents/list/${eventId}`, {
+    const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/documents/list/${eventId}`, {
         method: "GET",
         headers: getInternalHeaders()
-    })
+    }))
 
     if (!response.ok) {
         return { success: false, documents: [], notices: [] }
@@ -120,7 +121,7 @@ export const fetchEventKnowledgeList = async (eventId) => {
 }
 
 export const askOperationsAgent = async (eventId, query, threadId = "default_session") => {
-    const response = await fetch(`${AI_BASE_URL}/api/agent/query`, {
+    const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/agent/query`, {
         method: "POST",
         headers: getInternalHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -129,7 +130,7 @@ export const askOperationsAgent = async (eventId, query, threadId = "default_ses
             thread_id: threadId
         }),
         signal: AbortSignal.timeout(25000)
-    })
+    }))
 
     if (!response.ok) {
         const errText = await response.text()

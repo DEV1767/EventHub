@@ -9,15 +9,16 @@ import {
     getExpenseById,
     getExpenseSettlementBankDetails
 } from "../controllers/expense.controllers.js"
-import { verifyJWT, authorizeRoles, verifyInternalSignatureOrAdmin } from "../middlewares/auth.middleware.js"
+import { verifyJWT, authorizeRoles, verifyInternalSignatureOrAdmin, blockRestricted } from "../middlewares/auth.middleware.js"
 import { uploadImageOrPdf } from "../middlewares/multer.middlewares.js"
 import { uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
+import { checkUploadSwitch } from "../middlewares/opsGuards.middleware.js"
 
 
 const router = Router()
 
 router.route("/events/:eventId/claim")
-    .post(verifyJWT,uploadRateLimiter, uploadImageOrPdf.single("bill"), submitExpenseClaim)
+    .post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImageOrPdf.single("bill"), submitExpenseClaim)
 
 router.route("/events/:eventId/expenses")
     .get(verifyJWT, getEventExpenses)

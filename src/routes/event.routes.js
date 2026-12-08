@@ -18,9 +18,10 @@ import {
     uploadEventDocument,
     syncEventToAi
 } from "../controllers/event.controllers.js"
-import { verifyJWT, authorizeRoles } from "../middlewares/auth.middleware.js";
+import { verifyJWT, authorizeRoles, blockRestricted } from "../middlewares/auth.middleware.js";
 import { upload, uploadPdf } from "../middlewares/multer.middlewares.js"
 import { uploadRateLimiter, aiOpsRateLimiter, analyticsRateLimiter } from "../middlewares/rateLimiter.middlewares.js";
+import { checkUploadSwitch } from "../middlewares/opsGuards.middleware.js";
 
 const router = Router()
 
@@ -31,11 +32,11 @@ const eventUploadFields = upload.fields([
 
 router.route("/")
     .get(getAllEvents)
-    .post(verifyJWT, authorizeRoles("faculty", "admin"), uploadRateLimiter, eventUploadFields, createEvent)
+    .post(verifyJWT, blockRestricted, checkUploadSwitch, authorizeRoles("faculty", "admin"), uploadRateLimiter, eventUploadFields, createEvent)
 
 router.route("/:id")
     .get(getEventById)
-    .put(verifyJWT, uploadRateLimiter, eventUploadFields, updateEvent)
+    .put(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, eventUploadFields, updateEvent)
     .delete(verifyJWT, deleteEvent)
 
 router.route("/:id/load-event-data")
@@ -65,7 +66,7 @@ router.route("/:id/mentors/:mentorId")
     .delete(verifyJWT, removeMentor)
 
 router.route("/:id/ai-documents")
-    .post(verifyJWT, uploadRateLimiter, uploadPdf.single("document"), uploadEventDocument)
+    .post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadPdf.single("document"), uploadEventDocument)
 
 router.route("/:id/ai-sync")
     .post(verifyJWT, aiOpsRateLimiter, syncEventToAi)

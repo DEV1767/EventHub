@@ -1,5 +1,6 @@
 import {v2 as cloudinary} from "cloudinary"
 import fs from "fs"
+import { timed } from "./requestContext.js"
 
 cloudinary.config({
     cloud_name:process.env.CLOUDINARY_CLOUD_NAME,
@@ -12,10 +13,10 @@ export const uploadOnCloudinary=async(localFieldPath,folder="eventhub")=>{
     try{
         if(!localFieldPath) return null
 
-        const responce=await cloudinary.uploader.upload(localFieldPath,{
+        const responce=await timed("cloudinary", () => cloudinary.uploader.upload(localFieldPath,{
             resource_type:"auto",
             folder
-        })
+        }))
 
         if (fs.existsSync(localFieldPath)){
             fs.unlinkSync(localFieldPath)
@@ -36,7 +37,7 @@ export const uploadOnCloudinary=async(localFieldPath,folder="eventhub")=>{
 export const deletFromCloudinary=async(publicId,resource_type="image")=>{
     try{
         if(!publicId) return null
-        return await cloudinary.uploader.destroy(publicId,{resource_type:resource_type})
+        return await timed("cloudinary", () => cloudinary.uploader.destroy(publicId,{resource_type:resource_type}))
     }catch(error){
         return null
     }

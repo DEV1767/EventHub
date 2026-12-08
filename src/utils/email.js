@@ -1,5 +1,7 @@
 import nodemailer from "nodemailer"
 import { qstashClient } from "../config/qstash.js"
+import { getRequestId, timed } from "./requestContext.js"
+import { recordEmailQueued } from "../services/emailLog.service.js"
 
 const SMTP_PORT = Number(process.env.SMTP_PORT || 587)
 
@@ -228,15 +230,24 @@ export const sendDirectEmail = async ({ to, subject, html }) => {
     return { success: false, error: combinedError }
 }
 
-export const dispatchNotificationWithFallback = async ({ to, subject, html, qstashPayload }) => {
+export const dispatchNotificationWithFallback = async ({ to, subject, html, qstashPayload, deduplicationId }) => {
     let queued = false
     if (process.env.QSTASH_TOKEN && process.env.APP_URL) {
         try {
-            await qstashClient.publishJSON({
+            const publishRes = await timed("qstash", () => qstashClient.publishJSON({
                 url: `${process.env.APP_URL.replace(/\/$/, "")}/api/v1/webhooks/notifications`,
-                body: qstashPayload || { to, subject, html }
-            })
+                body: qstashPayload || { to, subject, html },
+                ...(deduplicationId ? { deduplicationId } : {})
+            }))
             queued = true
+            recordEmailQueued({
+                type: qstashPayload?.type || "GENERIC",
+                to,
+                messageId: publishRes?.messageId || "",
+                requestId: getRequestId() || "",
+                refType: qstashPayload?.refType || "",
+                refId: qstashPayload?.refId || ""
+            }).catch(() => {})
         } catch {
             console.warn("QStash queue unavailable. Triggering direct email fallback...")
         }

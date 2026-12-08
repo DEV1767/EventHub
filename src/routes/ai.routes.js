@@ -7,25 +7,26 @@ import {
     handleGetEventKnowledgeBase,
     handleToggleAiChat
 } from "../controllers/ai.controllers.js"
-import { verifyJWT } from "../middlewares/auth.middleware.js"
+import { verifyJWT, blockRestricted, blockRestrictedIfLoggedIn } from "../middlewares/auth.middleware.js"
 import { uploadPdf } from "../middlewares/multer.middlewares.js"
 import {
     ragChatRateLimiter,
     aiOpsRateLimiter,
     uploadRateLimiter
 } from "../middlewares/rateLimiter.middlewares.js"
+import { checkAiSwitch, checkUploadSwitch } from "../middlewares/opsGuards.middleware.js"
 
 const router = Router()
 
 // Public / Student RAG Chatbot (reads knowledge base internally server-side)
-router.route("/rag/chat").post(ragChatRateLimiter, handleRagChat)
+router.route("/rag/chat").post(blockRestrictedIfLoggedIn, checkAiSwitch, ragChatRateLimiter, handleRagChat)
 
 // Faculty / Coordinator AI Operations Agent
-router.route("/agent/query").post(verifyJWT, aiOpsRateLimiter, handleAgentQuery)
+router.route("/agent/query").post(verifyJWT, blockRestricted, checkAiSwitch, aiOpsRateLimiter, handleAgentQuery)
 
 // Faculty / Coordinator Vector RAG Document Upload & Event-Day Updates
-router.route("/documents/upload-pdf").post(verifyJWT, uploadRateLimiter, uploadPdf.single("file"), handleUploadEventPdf)
-router.route("/documents/sync-notice").post(verifyJWT, aiOpsRateLimiter, handleSyncEventNotice)
+router.route("/documents/upload-pdf").post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadPdf.single("file"), handleUploadEventPdf)
+router.route("/documents/sync-notice").post(verifyJWT, blockRestricted, aiOpsRateLimiter, handleSyncEventNotice)
 router.route("/documents/knowledge/:eventId").get(verifyJWT, handleGetEventKnowledgeBase)
 router.route("/settings/toggle-chat").post(verifyJWT, aiOpsRateLimiter, handleToggleAiChat)
 

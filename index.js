@@ -1,11 +1,6 @@
-import fs from "fs"
-import dotenv from "dotenv"
-dotenv.config()
-if (fs.existsSync("/etc/secrets/.env")) {
-    dotenv.config({ path: "/etc/secrets/.env" })
-}
-import validateRequiredSecrets from "./src/config/validateEnv.js";
-validateRequiredSecrets();
+import "./src/config/loadEnv.js"
+import validateRequiredSecrets from "./src/config/validateEnv.js"
+validateRequiredSecrets()
 
 import app from "./app.js";
 import { connect_db } from "./src/models/db.js";

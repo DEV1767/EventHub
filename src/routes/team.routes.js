@@ -17,16 +17,20 @@ import {
     toggleEventMealDistribution,
     getTeamWinnerBankDetails
 } from "../controllers/team.controllers.js"
-import { verifyJWT } from "../middlewares/auth.middleware.js"
+import { verifyJWT, blockRestricted } from "../middlewares/auth.middleware.js"
 import { upload, uploadImageOrPdf } from "../middlewares/multer.middlewares.js"
-import { uploadRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
+import { uploadRateLimiter, registerRateLimiter, paymentRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
+import { checkEventRegistrationSwitch, checkUploadSwitch } from "../middlewares/opsGuards.middleware.js"
 
 const router = Router()
 
 router.route("/events/:eventId/register")
     .post(
         verifyJWT,
-        uploadRateLimiter,
+        blockRestricted,
+        checkEventRegistrationSwitch,
+        checkUploadSwitch,
+        registerRateLimiter,
         upload.fields([
             { name: "leaderIdCard", maxCount: 1 },
             { name: "paymentScreenshot", maxCount: 1 },
@@ -42,7 +46,7 @@ router.route("/events/:eventId/teams")
     .get(verifyJWT, getEventTeams)
 
 router.route("/:teamId/verify-payment")
-    .patch(verifyJWT, verifyPayment)
+    .patch(verifyJWT, paymentRateLimiter, verifyPayment)
 
 router.route("/:teamId/check-in")
     .patch(verifyJWT, checkInTeam)
@@ -54,10 +58,10 @@ router.route("/events/:eventId/send-shortlist-emails")
     .post(verifyJWT, sendShortlistEmails)
 
 router.route("/:teamId/final-payment")
-    .post(verifyJWT, uploadRateLimiter, uploadImageOrPdf.single("paymentScreenshot"), submitFinalPayment)
+    .post(verifyJWT, blockRestricted, checkUploadSwitch, paymentRateLimiter, uploadImageOrPdf.single("paymentScreenshot"), submitFinalPayment)
 
 router.route("/:teamId/verify-final-payment")
-    .patch(verifyJWT, verifyFinalPayment)
+    .patch(verifyJWT, paymentRateLimiter, verifyFinalPayment)
 
 router.route("/:teamId/qr-pass")
     .get(verifyJWT, getTeamQrPass)

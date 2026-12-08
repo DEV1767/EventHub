@@ -3,6 +3,7 @@ import mongoose from "mongoose"
 import bcrypt from "bcrypt"
 import jwt from "jsonwebtoken"
 import crypto from "crypto"
+import softDeletePlugin from "../utils/softDeletePlugin.js"
 
 const Userschema = new mongoose.Schema({
 
@@ -136,6 +137,53 @@ const Userschema = new mongoose.Schema({
         enum: ["active", "inactive", "suspended"],
         default: "active"
     },
+    status: {
+        type: String,
+        enum: ["active", "suspended", "restricted"],
+        default: "active",
+        index: true
+    },
+    statusReason: {
+        type: String,
+        trim: true,
+        default: ""
+    },
+    statusUntil: {
+        type: Date,
+        default: null
+    },
+    statusChangedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        default: null
+    },
+    statusSource: {
+        type: String,
+        enum: ["admin", "auto", null],
+        default: null
+    },
+    statusChangedAt: {
+        type: Date,
+        default: null
+    },
+    statusRef: {
+        type: String,
+        trim: true,
+        default: "",
+        index: true
+    },
+    needsReview: {
+        type: Boolean,
+        default: false,
+        index: true
+    },
+    reviewedAt: {
+        type: Date,
+        default: null
+    },
+    reviewedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        default: null
+    },
     refreshToken: {
         type: String,
         select: false
@@ -221,5 +269,7 @@ Userschema.methods.generateTemporaryToken = function () {
 
 }
 
+
+Userschema.plugin(softDeletePlugin)
 
 export default mongoose.model("User", Userschema)

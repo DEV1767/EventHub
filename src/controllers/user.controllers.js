@@ -237,6 +237,27 @@ export const loginUser = asyncHandler(async (req, res) => {
         throw new ApiError(401, "Invalid email or password")
     }
 
+    if (user.status && user.status !== "active" && user.statusUntil && Date.now() > new Date(user.statusUntil).getTime()) {
+        user.status = "active"
+        user.accountStatus = "active"
+        user.statusReason = ""
+        user.statusUntil = null
+        user.statusSource = null
+        user.statusRef = ""
+        await user.save({ validateBeforeSave: false })
+        await deleteCache(`block:user:${user._id}`)
+    }
+
+    if (user.status === "suspended" || user.accountStatus === "suspended") {
+        throw new ApiError(
+            403,
+            `Account is suspended. Reference code: ${user.statusRef || "N/A"}`,
+            [],
+            "",
+            { code: "ACCOUNT_SUSPENDED", ref: user.statusRef || "" }
+        )
+    }
+
     if (user.accountStatus !== "active") {
         throw new ApiError(403, "Account is inactive or suspended")
     }
@@ -295,7 +316,7 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
     try {
         const decodedToken = jwt.verify(incomingRefreshToken, process.env.REFRESH_TOKEN_SECRET)
         const user = await User.findById(decodedToken?._id).select("+refreshToken")
-        if (!user || user.accountStatus !== "active") {
+        if (!user || user.status === "suspended" || user.accountStatus !== "active") {
             throw new ApiError(401, "Invalid refresh token")
         }
 

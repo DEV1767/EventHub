@@ -1,0 +1,952 @@
+import Joi from "joi"
+import mongoose from "mongoose"
+import Event from "../models/event.models.js"
+import Team from "../models/team.models.js"
+import Expense from "../models/expense.models.js"
+import User from "../models/user.models.js"
+import Coordinator from "../models/coordinator.models.js"
+import { ApiError, ApiResponse } from "../utils/apiHandler.js"
+import asyncHandler from "../utils/asyncHandler.js"
+import { escapeRegex } from "../middlewares/sanitize.middleware.js"
+import { withAudit } from "../services/audit.service.js"
+import { connectLogDb } from "../config/logDb.js"
+import { getAdminAuditModel } from "../models/log/adminAudit.model.js"
+import { getRequestLogModel } from "../models/log/requestLog.model.js"
+import { sendDirectEmail } from "../utils/email.js"
+import { buildOtpEmailHtml, buildPasswordResetEmailHtml } from "../utils/emailTemplates.js"
+import { qstashClient } from "../config/qstash.js"
+import { recordEmailQueued } from "../services/emailLog.service.js"
+import { generateRegistrationQR } from "../utils/qr.js"
+import { setCache } from "../utils/redis.helpers.js"
+import crypto from "crypto"
+import {
+    clearUserCache,
+    generateStatusRef,
+    getRecordImpactSummary,
+    recomputeEventBudgetFromExpenses,
+    recountEventRegistrations,
+    setUserBlockInRedis
+} from "../services/adminManagement.service.js"
+
+const MODEL_MAP = {
+    events: { Model: Event, singular: "event", targetType: "event" },
+    users: { Model: User, singular: "user", targetType: "user" },
+    registrations: { Model: Team, singular: "registration", targetType: "registration" },
+    expenses: { Model: Expense, singular: "expense", targetType: "expense" }
+}
+
+const FINANCIAL_FIELDS_BY_TYPE = {
+    events: new Set(["registrationFee", "budget"]),
+    registrations: new Set(["paymentStatus", "registrationStatus", "amountPaid", "transactionId", "paymentMethod", "finalPayment"]),
+    expenses: new Set(["approvalStatus", "approvedAmount", "requestedAmount", "paymentStatus", "settlementTransactionId"]),
+    users: new Set([])
+}
+
+const PATCH_SCHEMAS = {
+    events: Joi.object({
+        title: Joi.string().trim().min(2).max(200),
+        description: Joi.string().trim().max(5000),
+        venue: Joi.string().trim().max(200),
+        status: Joi.string().valid("Draft", "Upcoming", "Ongoing", "Completed", "Cancelled"),
+        registrationStatus: Joi.string().valid("Upcoming", "Open", "Closed"),
+        isPublished: Joi.boolean(),
+        maxParticipants: Joi.number().integer().min(1),
+        registrationFee: Joi.number().min(0),
+        budget: Joi.object({
+            totalAllocated: Joi.number().min(0),
+            categories: Joi.array().items(
+                Joi.object({
+                    name: Joi.string().required(),
+                    allocatedAmount: Joi.number().min(0).required(),
+                    spentAmount: Joi.number().min(0),
+                    otherCategoryDetails: Joi.string().allow("")
+                })
+            )
+        }),
+        updatedAt: Joi.date().required(),
+        reason: Joi.string().trim().allow("")
+    }).unknown(false),
+
+    users: Joi.object({
+        name: Joi.string().trim().min(2).max(120),
+        collegename: Joi.string().trim().min(2).max(120),
+        department: Joi.string().trim().allow("").max(100),
+        role: Joi.string().valid("student", "faculty", "principal", "admin"),
+        isVerified: Joi.boolean(),
+        updatedAt: Joi.date().required(),
+        reason: Joi.string().trim().allow("")
+    }).unknown(false),
+
+    registrations: Joi.object({
+        teamName: Joi.string().trim().min(2).max(120),
+        paymentStatus: Joi.string().valid("not_required", "pending", "verified", "rejected"),
+        registrationStatus: Joi.string().valid("pending", "confirmed", "cancelled"),
+        paymentMethod: Joi.string().valid("free", "razorpay", "manual_upi"),
+        amountPaid: Joi.number().min(0),
+        transactionId: Joi.string().trim().pattern(/^\d{12}$/).allow("", null),
+        rejectionReason: Joi.string().trim().allow("").max(500),
+        updatedAt: Joi.date().required(),
+        reason: Joi.string().trim().allow("")
+    }).unknown(false),
+
+    expenses: Joi.object({
+        title: Joi.string().trim().min(2).max(200),
+        approvalStatus: Joi.string().valid("pending", "approved", "rejected"),
+        requestedAmount: Joi.number().min(0),
+        approvedAmount: Joi.number().min(0),
+        paymentStatus: Joi.string().valid("not_paid", "processing", "paid"),
+        settlementTransactionId: Joi.string().trim().allow("", null),
+        rejectionReason: Joi.string().trim().allow("").max(500),
+        updatedAt: Joi.date().required(),
+        reason: Joi.string().trim().allow("")
+    }).unknown(false)
+}
+
+const resolveTypeMeta = (rawType) => {
+    const meta = MODEL_MAP[String(rawType || "").toLowerCase()]
+    if (!meta) {
+        throw new ApiError(400, "Invalid resource type. Must be events, users, registrations, or expenses.")
+    }
+    return meta
+}
+
+export const detectPatchSensitiveRequirement = (req) => {
+    const type = String(req.params?.type || "").toLowerCase()
+    const bodyKeys = Object.keys(req.body || {})
+    if (type === "users" && bodyKeys.includes("role")) {
+        return "user.role.change"
+    }
+    const finFields = FINANCIAL_FIELDS_BY_TYPE[type]
+    if (finFields && bodyKeys.some((k) => finFields.has(k))) {
+        return "financial.override"
+    }
+    return null
+}
+
+export const globalAdminSearch = asyncHandler(async (req, res) => {
+    const q = String(req.query.q || "").trim()
+    if (!q) {
+        return res.status(200).json(
+            new ApiResponse(200, { events: [], users: [], registrations: [], expenses: [] }, "Empty search query")
+        )
+    }
+
+    const escaped = escapeRegex(q)
+    const prefixRegex = new RegExp(`^${escaped}`, "i")
+    const isId = mongoose.isValidObjectId(q)
+    const objId = isId ? new mongoose.Types.ObjectId(q) : null
+
+    const [events, users, registrations, expenses] = await Promise.all([
+        Event.find({
+            $or: [{ title: prefixRegex }, ...(objId ? [{ _id: objId }] : [])]
+        })
+            .setOptions({ withDeleted: true })
+            .select("title collegename status startDate registeredCount maxParticipants isDeleted")
+            .limit(20)
+            .lean(),
+        User.find({
+            $or: [
+                { email: prefixRegex },
+                { name: prefixRegex },
+                { statusRef: q.toUpperCase() },
+                ...(objId ? [{ _id: objId }] : [])
+            ]
+        })
+            .setOptions({ withDeleted: true })
+            .select("name email role collegename status accountStatus statusRef isDeleted")
+            .limit(20)
+            .lean(),
+        Team.find({
+            $or: [
+                { teamName: prefixRegex },
+                { transactionId: q },
+                ...(objId ? [{ _id: objId }] : [])
+            ]
+        })
+            .setOptions({ withDeleted: true })
+            .select("teamName eventId registrationStatus paymentStatus transactionId amountPaid isDeleted")
+            .limit(20)
+            .lean(),
+        Expense.find({
+            $or: [
+                { title: prefixRegex },
+                { settlementTransactionId: q },
+                ...(objId ? [{ _id: objId }] : [])
+            ]
+        })
+            .setOptions({ withDeleted: true })
+            .select("title eventId approvalStatus paymentStatus requestedAmount approvedAmount isDeleted")
+            .limit(20)
+            .lean()
+    ])
+
+    return res.status(200).json(
+        new ApiResponse(200, { events, users, registrations, expenses }, "Global search completed")
+    )
+})
+
+export const listAdminRecords = asyncHandler(async (req, res) => {
+    const typeKey = String(req.params.type || "").toLowerCase()
+    const { Model } = resolveTypeMeta(typeKey)
+
+    const { q, status, includeDeleted = "false", cursor, limit = 25, eventId, needsReview } = req.query
+    const limitNum = Math.max(1, Math.min(50, parseInt(limit, 10) || 25))
+    const showDeleted = includeDeleted === "true"
+
+    const filter = {}
+    if (showDeleted === false) {
+        filter.isDeleted = { $ne: true }
+    } else if (req.query.onlyDeleted === "true") {
+        filter.isDeleted = true
+    }
+
+    if (eventId && mongoose.isValidObjectId(eventId)) {
+        filter.eventId = new mongoose.Types.ObjectId(eventId)
+    }
+    if (needsReview === "true" && typeKey === "users") {
+        filter.needsReview = true
+    }
+    if (status) {
+        if (typeKey === "events") filter.status = status
+        else if (typeKey === "users") filter.status = status
+        else if (typeKey === "registrations") filter.registrationStatus = status
+        else if (typeKey === "expenses") filter.approvalStatus = status
+    }
+
+    if (q && String(q).trim()) {
+        const cleanQ = String(q).trim()
+        const prefix = new RegExp(`^${escapeRegex(cleanQ)}`, "i")
+        if (typeKey === "events") filter.$or = [{ title: prefix }]
+        else if (typeKey === "users") filter.$or = [{ email: prefix }, { name: prefix }, { statusRef: cleanQ.toUpperCase() }]
+        else if (typeKey === "registrations") filter.$or = [{ teamName: prefix }, { transactionId: cleanQ }]
+        else if (typeKey === "expenses") filter.$or = [{ title: prefix }, { settlementTransactionId: cleanQ }]
+    }
+
+    if (cursor && mongoose.isValidObjectId(cursor)) {
+        filter._id = { $lt: new mongoose.Types.ObjectId(cursor) }
+    }
+
+    const docs = await Model.find(filter)
+        .setOptions({ withDeleted: true })
+        .sort({ _id: -1 })
+        .limit(limitNum + 1)
+        .lean()
+
+    const hasMore = docs.length > limitNum
+    const items = hasMore ? docs.slice(0, limitNum) : docs
+    const nextCursor = hasMore ? String(items[items.length - 1]._id) : null
+
+    return res.status(200).json(
+        new ApiResponse(200, { items, nextCursor, hasMore }, `${typeKey} list fetched`)
+    )
+})
+
+export const getAdminRecordDetail = asyncHandler(async (req, res) => {
+    const typeKey = String(req.params.type || "").toLowerCase()
+    const { Model, targetType } = resolveTypeMeta(typeKey)
+    const { id } = req.params
+
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid record ID")
+    }
+
+    const record = await Model.findById(id).setOptions({ withDeleted: true }).lean()
+    if (!record) {
+        throw new ApiError(404, "Record not found")
+    }
+
+    await connectLogDb()
+    const AdminAudit = getAdminAuditModel()
+    const auditHistory = await AdminAudit.find({
+        "target.type": targetType,
+        "target.id": String(id)
+    })
+        .sort({ createdAt: -1 })
+        .limit(30)
+        .lean()
+
+    let related = {}
+    if (typeKey === "events") {
+        const [registrations, expenses, coordinators] = await Promise.all([
+            Team.find({ eventId: id }).setOptions({ withDeleted: true }).limit(50).lean(),
+            Expense.find({ eventId: id }).setOptions({ withDeleted: true }).limit(50).lean(),
+            Coordinator.find({ eventId: id }).populate("userId", "name email").lean()
+        ])
+        related = { registrations, expenses, coordinators }
+    } else if (typeKey === "users") {
+        const RequestLog = getRequestLogModel()
+        const [registrations, recentRequests] = await Promise.all([
+            Team.find({ leaderId: id }).setOptions({ withDeleted: true }).limit(25).lean(),
+            RequestLog.find({ userId: new mongoose.Types.ObjectId(id) })
+                .sort({ timestamp: -1 })
+                .limit(30)
+                .lean()
+        ])
+        related = { registrations, recentRequests }
+    } else if (typeKey === "registrations") {
+        const [event, leader] = await Promise.all([
+            Event.findById(record.eventId).setOptions({ withDeleted: true }).select("title venue startDate registrationFee").lean(),
+            User.findById(record.leaderId).setOptions({ withDeleted: true }).select("name email status").lean()
+        ])
+        related = { event, leader }
+    } else if (typeKey === "expenses") {
+        const [event, coordinator] = await Promise.all([
+            Event.findById(record.eventId).setOptions({ withDeleted: true }).select("title budget").lean(),
+            User.findById(record.coordinatorId).setOptions({ withDeleted: true }).select("name email status").lean()
+        ])
+        related = { event, coordinator }
+    }
+
+    return res.status(200).json(
+        new ApiResponse(200, { record, related, auditHistory }, "Record detail fetched")
+    )
+})
+
+export const getAdminRecordImpact = asyncHandler(async (req, res) => {
+    const typeKey = String(req.params.type || "").toLowerCase()
+    resolveTypeMeta(typeKey)
+    const { id } = req.params
+
+    const impact = await getRecordImpactSummary(typeKey, id)
+    if (!impact) {
+        throw new ApiError(404, "Record not found")
+    }
+
+    return res.status(200).json(new ApiResponse(200, impact, "Impact summary calculated"))
+})
+
+export const patchAdminRecord = asyncHandler(async (req, res) => {
+    const typeKey = String(req.params.type || "").toLowerCase()
+    const { Model, targetType } = resolveTypeMeta(typeKey)
+    const { id } = req.params
+
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid record ID")
+    }
+
+    const { error, value } = PATCH_SCHEMAS[typeKey].validate(req.body)
+    if (error) {
+        throw new ApiError(400, error.details[0].message)
+    }
+
+    const { updatedAt, reason = "", ...updates } = value
+    const sensitiveAction = detectPatchSensitiveRequirement(req)
+    if (sensitiveAction === "financial.override" && !reason.trim()) {
+        throw new ApiError(400, "Reason is mandatory for financial overrides")
+    }
+
+    if (Object.keys(updates).length === 0) {
+        throw new ApiError(400, "No editable fields provided")
+    }
+
+    const existing = await Model.findById(id).setOptions({ withDeleted: true }).lean()
+    if (!existing) {
+        throw new ApiError(404, "Record not found")
+    }
+
+    const clientUpdatedAt = new Date(updatedAt).getTime()
+    const serverUpdatedAt = new Date(existing.updatedAt).getTime()
+    if (Math.abs(clientUpdatedAt - serverUpdatedAt) > 1000) {
+        return res.status(409).json({
+            success: false,
+            statusCode: 409,
+            code: "CONFLICT_STALE_EDIT",
+            requestId: req.requestId || null,
+            message: "Record was modified since you loaded it. Refresh and try again.",
+            data: { current: existing }
+        })
+    }
+
+    const auditAction = sensitiveAction || "record.update"
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: auditAction,
+        target: { type: targetType, id },
+        reason,
+        stepUp: Boolean(sensitiveAction),
+        getBefore: async () => existing,
+        perform: async () => {
+            if (typeKey === "registrations" && updates.transactionId) {
+                const dup = await Team.findOne({
+                    _id: { $ne: id },
+                    transactionId: updates.transactionId
+                }).setOptions({ withDeleted: true }).lean()
+                if (dup) {
+                    throw new ApiError(400, "Duplicate transactionId already exists")
+                }
+            }
+
+            if (sensitiveAction === "financial.override" && (typeKey === "registrations" || typeKey === "expenses")) {
+                updates.adminOverride = {
+                    adminId: req.admin._id,
+                    at: new Date(),
+                    reason: reason.trim()
+                }
+            }
+
+            const updated = await Model.findByIdAndUpdate(
+                id,
+                { $set: updates },
+                { new: true, runValidators: true, withDeleted: true }
+            ).lean()
+
+            if (typeKey === "expenses") {
+                await recomputeEventBudgetFromExpenses(updated.eventId)
+            } else if (typeKey === "registrations") {
+                await recountEventRegistrations(updated.eventId)
+            } else if (typeKey === "users") {
+                await clearUserCache(id)
+            }
+
+            return updated
+        },
+        getAfter: async (doc) => doc
+    })
+
+    return res.status(200).json(new ApiResponse(200, { record: result, auditId }, "Record updated successfully"))
+})
+
+export const softDeleteAdminRecord = asyncHandler(async (req, res) => {
+    const typeKey = String(req.params.type || "").toLowerCase()
+    const { Model, singular, targetType } = resolveTypeMeta(typeKey)
+    const { id } = req.params
+    const reason = String(req.body?.reason || "").trim()
+
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid record ID")
+    if (!reason) throw new ApiError(400, "Delete reason is mandatory")
+
+    const action = `${singular}.delete`
+
+    const { result, auditId } = await withAudit({
+        req,
+        action,
+        target: { type: targetType, id },
+        reason,
+        stepUp: true,
+        getBefore: async () => await Model.findById(id).setOptions({ withDeleted: true }).lean(),
+        perform: async () => {
+            const doc = await Model.findById(id).setOptions({ withDeleted: true })
+            if (!doc) throw new ApiError(404, "Record not found")
+            if (doc.isDeleted) throw new ApiError(400, "Record is already soft-deleted")
+
+            doc.isDeleted = true
+            doc.deletedAt = new Date()
+            doc.deletedBy = req.admin._id
+            doc.deleteReason = reason
+
+            if (typeKey === "users") {
+                const ref = doc.statusRef || generateStatusRef("DEL")
+                doc.status = "suspended"
+                doc.accountStatus = "suspended"
+                doc.statusReason = `Account deleted: ${reason}`
+                doc.statusSource = "admin"
+                doc.statusChangedBy = req.admin._id
+                doc.statusChangedAt = new Date()
+                doc.statusRef = ref
+                doc.refreshToken = undefined
+            }
+
+            await doc.save({ validateBeforeSave: false })
+
+            if (typeKey === "users") {
+                await setUserBlockInRedis({ userId: id, status: "suspended", ref: doc.statusRef })
+                await clearUserCache(id)
+            } else if (typeKey === "registrations") {
+                await recountEventRegistrations(doc.eventId)
+            } else if (typeKey === "expenses") {
+                await recomputeEventBudgetFromExpenses(doc.eventId)
+            }
+
+            return doc.toObject()
+        },
+        getAfter: async (doc) => doc
+    })
+
+    return res.status(200).json(new ApiResponse(200, { record: result, auditId }, "Record soft-deleted"))
+})
+
+export const restoreAdminRecord = asyncHandler(async (req, res) => {
+    const typeKey = String(req.params.type || "").toLowerCase()
+    const { Model, targetType } = resolveTypeMeta(typeKey)
+    const { id } = req.params
+    const reason = String(req.body?.reason || "Restored by admin").trim()
+
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid record ID")
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: "record.restore",
+        target: { type: targetType, id },
+        reason,
+        stepUp: false,
+        getBefore: async () => await Model.findById(id).setOptions({ withDeleted: true }).lean(),
+        perform: async () => {
+            const doc = await Model.findById(id).setOptions({ withDeleted: true })
+            if (!doc) throw new ApiError(404, "Record not found")
+            if (!doc.isDeleted) throw new ApiError(400, "Record is not deleted")
+
+            if (typeKey === "registrations") {
+                const event = await Event.findById(doc.eventId).setOptions({ withDeleted: true }).lean()
+                if (!event || event.isDeleted) {
+                    throw new ApiError(409, "Cannot restore registration because parent event is missing or deleted")
+                }
+                const currentCount = await Team.countDocuments({
+                    eventId: event._id,
+                    registrationStatus: { $ne: "cancelled" }
+                })
+                if (currentCount >= event.maxParticipants && doc.registrationStatus !== "cancelled") {
+                    throw new ApiError(409, `Cannot restore registration: event capacity (${event.maxParticipants}) is full`)
+                }
+            }
+
+            doc.isDeleted = false
+            doc.deletedAt = null
+            doc.deletedBy = null
+            doc.deleteReason = ""
+
+            if (typeKey === "users") {
+                doc.status = "active"
+                doc.accountStatus = "active"
+                doc.statusReason = ""
+                doc.statusUntil = null
+                doc.statusRef = ""
+            }
+
+            await doc.save({ validateBeforeSave: false })
+
+            if (typeKey === "users") {
+                await setUserBlockInRedis({ userId: id, status: "active" })
+                await clearUserCache(id)
+            } else if (typeKey === "registrations") {
+                await recountEventRegistrations(doc.eventId)
+            } else if (typeKey === "expenses") {
+                await recomputeEventBudgetFromExpenses(doc.eventId)
+            }
+
+            return doc.toObject()
+        },
+        getAfter: async (doc) => doc
+    })
+
+    return res.status(200).json(new ApiResponse(200, { record: result, auditId }, "Record restored"))
+})
+
+export const purgeAdminRecord = asyncHandler(async (req, res) => {
+    const typeKey = String(req.params.type || "").toLowerCase()
+    const { Model, singular, targetType } = resolveTypeMeta(typeKey)
+    const { id } = req.params
+    const reason = String(req.body?.reason || "").trim()
+
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid record ID")
+    if (!reason) throw new ApiError(400, "Purge reason is mandatory")
+
+    const action = `${singular}.purge`
+
+    const { result, auditId } = await withAudit({
+        req,
+        action,
+        target: { type: targetType, id },
+        reason,
+        stepUp: true,
+        getBefore: async () => await Model.findById(id).setOptions({ withDeleted: true }).lean(),
+        perform: async () => {
+            const doc = await Model.findById(id).setOptions({ withDeleted: true }).lean()
+            if (!doc) throw new ApiError(404, "Record not found")
+            if (!doc.isDeleted && req.body?.direct !== true) {
+                throw new ApiError(409, "Permanent purge is allowed only after soft delete")
+            }
+
+            if (typeKey === "registrations") {
+                if (doc.transactionId || doc.registrationStatus === "confirmed" || doc.paymentStatus === "verified") {
+                    throw new ApiError(409, "Cannot purge a confirmed or paid registration with financial records (FR-06/NFR-05)")
+                }
+            }
+
+            if (typeKey === "expenses") {
+                if (doc.approvalStatus === "approved" || doc.paymentStatus === "paid") {
+                    throw new ApiError(409, "Cannot purge an approved or paid expense record (NFR-05)")
+                }
+            }
+
+            await Model.deleteOne({ _id: id })
+            if (typeKey === "users") {
+                await setUserBlockInRedis({ userId: id, status: "active" })
+                await clearUserCache(id)
+            } else if (typeKey === "registrations") {
+                await recountEventRegistrations(doc.eventId)
+            } else if (typeKey === "expenses") {
+                await recomputeEventBudgetFromExpenses(doc.eventId)
+            }
+            return { purged: true, id }
+        },
+        getAfter: async (r) => r
+    })
+
+    return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Record permanently purged"))
+})
+
+export const executeBulkAdminAction = asyncHandler(async (req, res) => {
+    const { type, operation, ids, reason = "" } = req.body || {}
+    const typeKey = String(type || "").toLowerCase()
+    const { Model, targetType } = resolveTypeMeta(typeKey)
+
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100) {
+        throw new ApiError(400, "ids must be a non-empty array of at most 100 items")
+    }
+    if (!["delete", "restore", "suspend", "unsuspend"].includes(operation)) {
+        throw new ApiError(400, "Unsupported bulk operation")
+    }
+    if (operation === "delete" && !String(reason).trim()) {
+        throw new ApiError(400, "Reason is mandatory for bulk delete")
+    }
+
+    const actionKey = `bulk.${typeKey}.${operation}`
+    const results = []
+
+    for (const id of ids) {
+        if (!mongoose.isValidObjectId(id)) {
+            results.push({ id, ok: false, error: "Invalid ObjectId" })
+            continue
+        }
+        try {
+            const { auditId } = await withAudit({
+                req,
+                action: actionKey,
+                target: { type: targetType, id: String(id) },
+                reason: String(reason || `Bulk ${operation}`),
+                stepUp: true,
+                getBefore: async () => await Model.findById(id).setOptions({ withDeleted: true }).lean(),
+                perform: async () => {
+                    const doc = await Model.findById(id).setOptions({ withDeleted: true })
+                    if (!doc) throw new ApiError(404, "Not found")
+
+                    if (operation === "delete") {
+                        doc.isDeleted = true
+                        doc.deletedAt = new Date()
+                        doc.deletedBy = req.admin._id
+                        doc.deleteReason = reason
+                        if (typeKey === "users") {
+                            doc.status = "suspended"
+                            doc.accountStatus = "suspended"
+                            doc.refreshToken = undefined
+                            doc.statusRef = doc.statusRef || generateStatusRef("BLK")
+                            await setUserBlockInRedis({ userId: id, status: "suspended", ref: doc.statusRef })
+                        }
+                        await doc.save({ validateBeforeSave: false })
+                    } else if (operation === "restore") {
+                        doc.isDeleted = false
+                        doc.deletedAt = null
+                        doc.deletedBy = null
+                        doc.deleteReason = ""
+                        await doc.save({ validateBeforeSave: false })
+                    } else if (operation === "suspend" && typeKey === "users") {
+                        const ref = generateStatusRef("SUS")
+                        doc.status = "suspended"
+                        doc.accountStatus = "suspended"
+                        doc.statusReason = reason || "Bulk suspended"
+                        doc.statusRef = ref
+                        doc.refreshToken = undefined
+                        await doc.save({ validateBeforeSave: false })
+                        await setUserBlockInRedis({ userId: id, status: "suspended", ref })
+                    } else if (operation === "unsuspend" && typeKey === "users") {
+                        doc.status = "active"
+                        doc.accountStatus = "active"
+                        doc.statusReason = ""
+                        doc.statusUntil = null
+                        doc.statusRef = ""
+                        await doc.save({ validateBeforeSave: false })
+                        await setUserBlockInRedis({ userId: id, status: "active" })
+                    }
+
+                    if (typeKey === "registrations") await recountEventRegistrations(doc.eventId)
+                    if (typeKey === "expenses") await recomputeEventBudgetFromExpenses(doc.eventId)
+                    if (typeKey === "users") await clearUserCache(id)
+                    return doc.toObject()
+                },
+                getAfter: async (doc) => doc
+            })
+            results.push({ id, ok: true, auditId })
+        } catch (err) {
+            results.push({ id, ok: false, error: err?.message || "Failed" })
+        }
+    }
+
+    return res.status(200).json(new ApiResponse(200, { results }, "Bulk action completed"))
+})
+
+const changeUserStatusHandler = (targetStatus) =>
+    asyncHandler(async (req, res) => {
+        const { id } = req.params
+        const { reason = "", until = null } = req.body || {}
+
+        if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid user ID")
+        if (targetStatus !== "active" && !String(reason).trim()) {
+            throw new ApiError(400, "Reason is required when suspending or restricting a user")
+        }
+
+        const actionMap = {
+            suspended: "user.suspend",
+            restricted: "user.restrict",
+            active: "user.unsuspend"
+        }
+
+        const statusUntil = until ? new Date(until) : null
+        const ref = targetStatus === "active" ? "" : generateStatusRef(targetStatus === "suspended" ? "SUS" : "RST")
+
+        const { result, auditId } = await withAudit({
+            req,
+            action: actionMap[targetStatus],
+            target: { type: "user", id },
+            reason: String(reason || ""),
+            stepUp: false,
+            getBefore: async () => await User.findById(id).setOptions({ withDeleted: true }).lean(),
+            perform: async () => {
+                const user = await User.findById(id).setOptions({ withDeleted: true })
+                if (!user) throw new ApiError(404, "User not found")
+
+                user.status = targetStatus
+                user.accountStatus = targetStatus === "suspended" ? "suspended" : "active"
+                user.statusReason = targetStatus === "active" ? "" : String(reason).trim()
+                user.statusUntil = targetStatus === "active" ? null : statusUntil
+                user.statusChangedBy = req.admin._id
+                user.statusSource = "admin"
+                user.statusChangedAt = new Date()
+                user.statusRef = ref
+                if (targetStatus === "suspended") {
+                    user.refreshToken = undefined
+                }
+
+                await user.save({ validateBeforeSave: false })
+                await setUserBlockInRedis({ userId: id, status: targetStatus, until: statusUntil, ref })
+                await clearUserCache(id)
+                return user.toObject()
+            },
+            getAfter: async (u) => u
+        })
+
+        return res.status(200).json(
+            new ApiResponse(200, { user: result, ref, auditId }, `User status updated to ${targetStatus}`)
+        )
+    })
+
+export const suspendUser = changeUserStatusHandler("suspended")
+export const restrictUser = changeUserStatusHandler("restricted")
+export const unsuspendUser = changeUserStatusHandler("active")
+
+export const forceLogoutUser = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid user ID")
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: "user.forceLogout",
+        target: { type: "user", id },
+        reason: req.body?.reason || "Forced logout by admin",
+        stepUp: false,
+        getBefore: async () => ({ hasRefreshToken: Boolean((await User.findById(id).select("+refreshToken").lean())?.refreshToken) }),
+        perform: async () => {
+            const updated = await User.findByIdAndUpdate(
+                id,
+                { $unset: { refreshToken: 1 } },
+                { new: true }
+            ).lean()
+            if (!updated) throw new ApiError(404, "User not found")
+            return { forcedLogout: true, id }
+        },
+        getAfter: async (r) => r
+    })
+
+    return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "User refresh token cleared"))
+})
+
+export const resendUserVerification = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid user ID")
+
+    const user = await User.findById(id).lean()
+    if (!user) throw new ApiError(404, "User not found")
+
+    const otp = String(crypto.randomInt(100000, 1000000))
+    const hash = crypto
+        .createHmac("sha256", process.env.ACCESS_TOKEN_SECRET)
+        .update(`${String(user.email).toLowerCase().trim()}:${otp}`)
+        .digest("hex")
+    await setCache(`otp:${user.email}`, hash, 300)
+
+    const emailRes = await sendDirectEmail({
+        to: user.email,
+        subject: "EventHub Account Verification OTP",
+        html: buildOtpEmailHtml({ otp, expiryMinutes: 5 })
+    })
+
+    return res.status(200).json(
+        new ApiResponse(200, { sent: Boolean(emailRes?.success) }, "Verification email triggered")
+    )
+})
+
+export const triggerUserPasswordReset = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid user ID")
+
+    const user = await User.findById(id)
+    if (!user) throw new ApiError(404, "User not found")
+
+    const resetToken = user.generateTemporaryToken()
+    await user.save({ validateBeforeSave: false })
+
+    const frontendBase = (process.env.FRONTEND_URL || process.env.CORS_ORIGIN || "http://localhost:5173").replace(/\/$/, "")
+    const resetUrl = `${frontendBase}/reset-password/${resetToken}`
+
+    const emailRes = await sendDirectEmail({
+        to: user.email,
+        subject: "EventHub Password Reset Request",
+        html: buildPasswordResetEmailHtml({ resetUrl, expiryMinutes: 20 })
+    })
+
+    return res.status(200).json(
+        new ApiResponse(200, { sent: Boolean(emailRes?.success) }, "Password reset email triggered")
+    )
+})
+
+export const confirmStuckRegistration = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    const reason = String(req.body?.reason || "Confirmed stuck pending registration").trim()
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid registration ID")
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: "registration.confirmStuck",
+        target: { type: "registration", id },
+        reason,
+        stepUp: false,
+        getBefore: async () => await Team.findById(id).lean(),
+        perform: async () => {
+            const team = await Team.findById(id).populate("eventId", "title venue startDate").populate("leaderId", "name email")
+            if (!team) throw new ApiError(404, "Registration not found")
+
+            team.registrationStatus = "confirmed"
+            if (team.paymentMethod !== "free") {
+                team.paymentStatus = "verified"
+                team.verifiedAt = team.verifiedAt || new Date()
+            }
+            team.adminOverride = {
+                adminId: req.admin._id,
+                at: new Date(),
+                reason
+            }
+            if (!team.qrCode) {
+                const regNo = team.registrationNumber || team._id.toString()
+                team.qrCode = await generateRegistrationQR(team._id, regNo, team.eventId?._id || team.eventId)
+            }
+            await team.save()
+
+            if (team.leaderId?.email && process.env.QSTASH_TOKEN && process.env.APP_URL) {
+                const dedupeId = `confirm-stuck-${team._id}-${Math.floor(Date.now() / 60000)}`
+                const payload = {
+                    type: "REGISTRATION_CONFIRMED",
+                    refType: "registration",
+                    refId: String(team._id),
+                    data: {
+                        userEmail: team.leaderId.email,
+                        userName: team.leaderId.name,
+                        eventTitle: team.eventId?.title || "Event",
+                        registrationNumber: team.registrationNumber,
+                        teamName: team.teamName,
+                        paymentStatus: team.paymentStatus,
+                        registrationStatus: team.registrationStatus,
+                        venue: team.eventId?.venue || "",
+                        startDate: team.eventId?.startDate,
+                        members: team.members || []
+                    }
+                }
+                const pub = await qstashClient.publishJSON({
+                    url: `${process.env.APP_URL.replace(/\/$/, "")}/api/v1/webhooks/notifications`,
+                    body: payload,
+                    deduplicationId: dedupeId
+                }).catch(() => null)
+                if (pub?.messageId) {
+                    await recordEmailQueued({
+                        type: "REGISTRATION_CONFIRMED",
+                        to: team.leaderId.email,
+                        messageId: pub.messageId,
+                        requestId: req.requestId || "",
+                        refType: "registration",
+                        refId: String(team._id)
+                    })
+                }
+            }
+
+            return team.toObject()
+        },
+        getAfter: async (doc) => doc
+    })
+
+    return res.status(200).json(new ApiResponse(200, { registration: result, auditId }, "Stuck registration confirmed"))
+})
+
+export const recountEventTeamsHandler = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid event ID")
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: "event.recount",
+        target: { type: "event", id },
+        reason: "Recount registeredCount from non-deleted registrations",
+        stepUp: false,
+        getBefore: async () => await Event.findById(id).select("registeredCount").lean(),
+        perform: async () => {
+            const registeredCount = await recountEventRegistrations(id)
+            if (registeredCount === null) throw new ApiError(404, "Event not found")
+            return { registeredCount }
+        },
+        getAfter: async (r) => r
+    })
+
+    return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Event registration count recalculated"))
+})
+
+export const recalculateEventBudgetHandler = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid event ID")
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: "event.recalculateBudget",
+        target: { type: "event", id },
+        reason: "Recalculate event budget from non-deleted approved expenses",
+        stepUp: false,
+        getBefore: async () => await Event.findById(id).select("budget").lean(),
+        perform: async () => {
+            const budget = await recomputeEventBudgetFromExpenses(id)
+            if (!budget) throw new ApiError(404, "Event not found")
+            return { budget }
+        },
+        getAfter: async (r) => r
+    })
+
+    return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Event budget recalculated"))
+})
+
+export default {
+    detectPatchSensitiveRequirement,
+    globalAdminSearch,
+    listAdminRecords,
+    getAdminRecordDetail,
+    getAdminRecordImpact,
+    patchAdminRecord,
+    softDeleteAdminRecord,
+    restoreAdminRecord,
+    purgeAdminRecord,
+    executeBulkAdminAction,
+    suspendUser,
+    restrictUser,
+    unsuspendUser,
+    forceLogoutUser,
+    resendUserVerification,
+    triggerUserPasswordReset,
+    confirmStuckRegistration,
+    recountEventTeamsHandler,
+    recalculateEventBudgetHandler
+}

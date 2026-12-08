@@ -3,7 +3,8 @@ class ApiError extends Error {
         statusCode,
         message="Something went  wrong",
         errors=[],
-        stack=""
+        stack="",
+        meta=null
     ){
         super(message)
         this.statusCode=statusCode
@@ -11,6 +12,10 @@ class ApiError extends Error {
         this.message=message
         this.success=false
         this.errors=errors
+        if (meta && typeof meta === "object") {
+            if (meta.code) this.code = meta.code
+            if (meta.ref !== undefined) this.ref = meta.ref
+        }
 
         if(stack){
             this.stack=stack

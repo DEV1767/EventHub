@@ -1,4 +1,5 @@
 import mongoose from "mongoose"
+import softDeletePlugin from "../utils/softDeletePlugin.js"
 
 
 const BudgetCategorySchema = new mongoose.Schema({
@@ -456,6 +457,8 @@ const EventSchema = new mongoose.Schema({
 }, { timestamps: true })
 
 
+
+EventSchema.plugin(softDeletePlugin)
 
 EventSchema.index({ collegename: 1, status: 1, startDate: 1 })
 EventSchema.index({ createdBy: 1 })
