@@ -46,6 +46,7 @@ const MAX_OTP_ATTEMPTS = 5
 const MAX_OTP_SENDS_PER_WINDOW = 3
 const MAX_LOGIN_ATTEMPTS = 5
 const OTP_TTL_SECONDS = 300
+const OTP_VERIFIED_TTL_SECONDS = 900
 const OTP_SEND_COOLDOWN_SECONDS = 60
 const OTP_SEND_WINDOW_SECONDS = 900
 const LOGIN_LOCK_SECONDS = 900
@@ -172,6 +173,7 @@ export const verifyRegistrationOTP = asyncHandler(async (req, res) => {
 
     const { email, otp } = value
     await verifyStoredOtpOrThrow(email, otp)
+    await setCache(`otp_verified:${email}`, hashOtp(email, otp), OTP_VERIFIED_TTL_SECONDS)
 
     return res.status(200).json(
         new ApiResponse(200, { verified: true }, "OTP verified successfully")
@@ -186,7 +188,19 @@ export const registerUser = asyncHandler(async (req, res) => {
 
     const { name, email, phonenumber, collegename, password, department, otp, role } = value
     const safeRole = role === "faculty" ? "faculty" : "student"
-    await verifyStoredOtpOrThrow(email, otp)
+
+    const verifiedHash = await getCache(`otp_verified:${email}`)
+    if (verifiedHash) {
+        const providedHash = hashOtp(email, otp)
+        const cachedBuf = Buffer.from(String(verifiedHash), "utf8")
+        const providedBuf = Buffer.from(providedHash, "utf8")
+        const isMatch = cachedBuf.length === providedBuf.length && crypto.timingSafeEqual(cachedBuf, providedBuf)
+        if (!isMatch) {
+            await verifyStoredOtpOrThrow(email, otp)
+        }
+    } else {
+        await verifyStoredOtpOrThrow(email, otp)
+    }
 
     const existingUser = await User.findOne({
         $or: [{ email }, { phonenumber }]
@@ -208,6 +222,7 @@ export const registerUser = asyncHandler(async (req, res) => {
     })
 
     await deleteCache(`otp:${email}`)
+    await deleteCache(`otp_verified:${email}`)
     await deleteCache(`otp_attempts:${email}`)
 
     const createdUser = await User.findById(user._id).select("-password -refreshToken")
