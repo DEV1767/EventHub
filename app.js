@@ -25,6 +25,7 @@ import aiRouter from "./src/routes/ai.routes.js"
 import { requestIdMiddleware } from "./src/middlewares/requestId.middleware.js"
 import { requestLogger } from "./src/middlewares/logger.middleware.js"
 import { banCheckMiddleware, maintenanceGuard } from "./src/middlewares/opsGuards.middleware.js"
+import { adminCors } from "./src/middlewares/adminAuth.middleware.js"
 import errorHandler from "./src/middlewares/error.middleware.js"
 import { apiRateLimiter } from "./src/middlewares/rateLimiter.middlewares.js"
 import { sanitizeNoSqlInputs } from "./src/middlewares/sanitize.middleware.js"
@@ -67,7 +68,7 @@ const globalCors = cors({
 
 app.use((req, res, next) => {
     if (req.path.startsWith("/api/v1/admin")) {
-        return next()
+        return adminCors(req, res, next)
     }
     return globalCors(req, res, next)
 })

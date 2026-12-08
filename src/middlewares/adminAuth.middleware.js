@@ -37,7 +37,10 @@ export const adminCors = cors({
         }
         return callback(null, false)
     },
-    credentials: true
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "X-CSRF-Token", "X-StepUp-Token"],
+    optionsSuccessStatus: 204
 })
 
 export const adminNoStore = (req, res, next) => {
