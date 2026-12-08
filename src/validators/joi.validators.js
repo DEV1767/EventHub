@@ -60,6 +60,12 @@ export const resetPasswordSchema = joi.object({
     password: joi.string().min(6).max(64).required()
 })
 
+export const resetPasswordOtpSchema = joi.object({
+    email: joi.string().trim().lowercase().email().required(),
+    otp: joi.string().trim().length(6).pattern(/^\d{6}$/).required(),
+    password: joi.string().min(6).max(64).required()
+})
+
 export const coordinatorOnboardSchema = joi.object({
     eventId: joi.string().trim().pattern(objectIdRegex).required(),
     invitationCode: joi.string().trim().required(),
@@ -174,6 +180,7 @@ export default {
     UpdateUserProfileSchema,
     changePasswordSchema,
     resetPasswordSchema,
+    resetPasswordOtpSchema,
     forgotPasswordSchema,
     coordinatorOnboardSchema
 }

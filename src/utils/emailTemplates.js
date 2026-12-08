@@ -151,6 +151,37 @@ export const buildOtpEmailHtml = ({ otp, expiryMinutes = 5 }) =>
         `
     })
 
+export const buildPasswordResetOtpEmailHtml = ({ otp, expiryMinutes = 10 }) =>
+    renderEmailLayout({
+        badge: "Password Reset",
+        heading: "Reset Your Password",
+        preheader: `Your EventHub password reset OTP is ${otp}. Valid for ${expiryMinutes} minutes.`,
+        bodyHtml: `
+            <p style="margin: 0 0 18px 0; font-size: 15px; line-height: 1.65; color: #475569;">
+                Use the 6-digit verification code below to reset your EventHub account password:
+            </p>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 20px 0;">
+                <tr>
+                    <td align="center" style="background-color: #FFF7ED; border: 2px dashed #FB923C; border-radius: 14px; padding: 22px 16px;">
+                        <div style="font-size: 11px; font-weight: 700; letter-spacing: 1.4px; text-transform: uppercase; color: #EA580C; margin-bottom: 8px;">
+                            Password Reset OTP
+                        </div>
+                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 36px; font-weight: 800; letter-spacing: 9px; color: #EA580C; line-height: 1.1; padding-left: 9px;">
+                            ${escapeHtml(otp)}
+                        </div>
+                    </td>
+                </tr>
+            </table>
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border-left: 4px solid #FF6B00; border-radius: 0 10px 10px 0;">
+                <tr>
+                    <td style="padding: 12px 16px; font-size: 13.5px; line-height: 1.55; color: #475569;">
+                        This code expires in <strong style="color: #0F172A;">${escapeHtml(expiryMinutes)} minutes</strong>. If you did not request a password reset, you can safely ignore this email.
+                    </td>
+                </tr>
+            </table>
+        `
+    })
+
 export const buildPasswordResetEmailHtml = ({ resetUrl, expiryMinutes = 20 }) => {
     const safeUrl = escapeHtml(resetUrl)
     return renderEmailLayout({

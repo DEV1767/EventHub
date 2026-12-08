@@ -13,6 +13,8 @@ import {
     changeCurrentPassword,
     forgotPassword,
     resetPassword,
+    sendPasswordResetOtp,
+    resetPasswordWithOtp,
     onboardCoordinator,
     createPrivilegedUser
 } from "../controllers/user.controllers.js"
@@ -29,6 +31,8 @@ router.route("/login").post(authRateLimiter, loginUser)
 router.route("/refresh-token").post(authRateLimiter, refreshAccessToken)
 router.route("/forgot-password").post(authRateLimiter, forgotPassword)
 router.route("/reset-password/:token").post(authRateLimiter, resetPassword)
+router.route("/forgot-password-otp").post(otpSendRateLimiter, sendPasswordResetOtp)
+router.route("/reset-password-otp").post(authRateLimiter, resetPasswordWithOtp)
 
 router.route("/logout").post(verifyJWT, logoutUser)
 router.route("/me").get(verifyJWT, getCurrentUser)

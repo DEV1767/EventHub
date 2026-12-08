@@ -9,7 +9,7 @@ import asyncHandler from "../utils/asyncHandler.js"
 import { deletFromCloudinary, uploadOnCloudinary } from "../utils/cloudinary.js"
 import { getCache, setCache, deleteCache } from "../utils/redis.helpers.js"
 import { sendDirectEmail } from "../utils/email.js"
-import { buildOtpEmailHtml, buildPasswordResetEmailHtml } from "../utils/emailTemplates.js"
+import { buildOtpEmailHtml, buildPasswordResetEmailHtml, buildPasswordResetOtpEmailHtml } from "../utils/emailTemplates.js"
 import {
      SendOtpSchema,
      VerifyOtpSchema,
@@ -20,6 +20,7 @@ import {
      changePasswordSchema,
      forgotPasswordSchema,
      resetPasswordSchema,
+     resetPasswordOtpSchema,
      coordinatorOnboardSchema 
  } from "../validators/joi.validators.js"
 
@@ -493,18 +494,27 @@ export const forgotPassword = asyncHandler(async (req, res) => {
 
         const frontendBase = (
             process.env.FRONTEND_URL ||
-            process.env.CORS_ORIGIN ||
+            (process.env.CORS_ORIGIN || "").split(",")[0] ||
             "http://localhost:5173"
-        ).replace(/\/$/, "")
+        ).trim().replace(/\/$/, "")
         const resetUrl = `${frontendBase}/reset-password/${resetToken}`
 
-        sendDirectEmail({
+        const emailResult = await sendDirectEmail({
             to: user.email,
             subject: "EventHub Password Reset Request",
             html: buildPasswordResetEmailHtml({ resetUrl, expiryMinutes: 20 })
-        }).catch((err) => {
-            console.error("Password reset email failed:", err?.message)
         })
+
+        if (!emailResult?.success) {
+            user.resetPasswordToken = undefined
+            user.resetPasswordExpiry = undefined
+            await user.save({ validateBeforeSave: false })
+            const errDetails = emailResult?.error || "Unable to send reset email"
+            const friendlyErr = /authorised_ips|unrecognised IP/i.test(errDetails)
+                ? "Email provider blocked this server IP. Disable IP restriction in Brevo (Security > Authorised IPs)."
+                : "Failed to deliver password reset email right now. Please try again shortly."
+            throw new ApiError(502, friendlyErr)
+        }
     }
 
     return res.status(200).json(
@@ -513,6 +523,144 @@ export const forgotPassword = asyncHandler(async (req, res) => {
             {},
             "If an account with that email exists, a password reset link has been sent."
         )
+    )
+})
+
+const RESET_OTP_TTL_SECONDS = 600
+
+export const sendPasswordResetOtp = asyncHandler(async (req, res) => {
+    const { error, value } = forgotPasswordSchema.validate(req.body)
+    if (error) {
+        throw new ApiError(400, error.details[0].message)
+    }
+    const { email } = value
+
+    const user = await User.findOne({ email })
+    if (!user) {
+        throw new ApiError(404, "No account found with this email address. Please check your email or register.")
+    }
+    if (user.accountStatus !== "active") {
+        throw new ApiError(403, "This account is not active. Please contact campus administrators.")
+    }
+
+    const cooldownKey = `reset_otp_cooldown:${email}`
+    const sendCountKey = `reset_otp_count:${email}`
+    const otpKey = `reset_otp:${email}`
+    const attemptKey = `reset_otp_attempts:${email}`
+
+    const hasCooldown = await getCache(cooldownKey)
+    if (hasCooldown) {
+        throw new ApiError(429, `Please wait ${OTP_SEND_COOLDOWN_SECONDS} seconds before requesting another OTP.`)
+    }
+
+    const sentCount = Number(await getCache(sendCountKey) || 0)
+    if (sentCount >= MAX_OTP_SENDS_PER_WINDOW) {
+        throw new ApiError(
+            429,
+            `OTP send limit reached (max ${MAX_OTP_SENDS_PER_WINDOW} OTPs per 15 minutes). Please check your inbox/spam or try again later.`
+        )
+    }
+
+    const otp = crypto.randomInt(100000, 999999).toString()
+    const otpHash = hashOtp(`reset:${email}`, otp)
+
+    const cached = await setCache(otpKey, otpHash, RESET_OTP_TTL_SECONDS)
+    if (!cached) {
+        throw new ApiError(500, "Unable to save reset session in Redis. Please try again.")
+    }
+
+    await Promise.all([
+        setCache(attemptKey, "0", RESET_OTP_TTL_SECONDS),
+        setCache(cooldownKey, "1", OTP_SEND_COOLDOWN_SECONDS),
+        setCache(sendCountKey, String(sentCount + 1), OTP_SEND_WINDOW_SECONDS)
+    ])
+
+    const emailResult = await sendDirectEmail({
+        to: user.email,
+        subject: "EventHub Password Reset OTP",
+        html: buildPasswordResetOtpEmailHtml({ otp, expiryMinutes: 10 })
+    })
+
+    if (!emailResult?.success) {
+        await Promise.all([
+            deleteCache(otpKey),
+            deleteCache(attemptKey),
+            deleteCache(cooldownKey),
+            sentCount > 0 ? setCache(sendCountKey, String(sentCount), OTP_SEND_WINDOW_SECONDS) : deleteCache(sendCountKey)
+        ])
+        const errDetails = emailResult?.error || "Unable to send password reset OTP"
+        const friendlyErr = /authorised_ips|unrecognised IP/i.test(errDetails)
+            ? "Email provider blocked this server IP. Disable IP restriction in Brevo (Security > Authorised IPs)."
+            : "Failed to deliver password reset OTP right now. Please try again shortly."
+        throw new ApiError(502, friendlyErr)
+    }
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                cooldownSeconds: OTP_SEND_COOLDOWN_SECONDS,
+                expiryMinutes: 10,
+                remainingSends: Math.max(0, MAX_OTP_SENDS_PER_WINDOW - (sentCount + 1))
+            },
+            "6-digit password reset OTP sent to your email."
+        )
+    )
+})
+
+export const resetPasswordWithOtp = asyncHandler(async (req, res) => {
+    const { error, value } = resetPasswordOtpSchema.validate(req.body)
+    if (error) {
+        throw new ApiError(400, error.details[0].message)
+    }
+    const { email, otp, password } = value
+
+    const otpKey = `reset_otp:${email}`
+    const attemptKey = `reset_otp_attempts:${email}`
+
+    const attempts = Number(await getCache(attemptKey) || 0)
+    if (attempts >= MAX_OTP_ATTEMPTS) {
+        await Promise.all([deleteCache(otpKey), deleteCache(attemptKey)])
+        throw new ApiError(429, "Too many failed OTP attempts. Please request a new password reset OTP.")
+    }
+
+    const cachedHash = await getCache(otpKey)
+    if (!cachedHash) {
+        throw new ApiError(400, "Password reset OTP has expired or was not requested.")
+    }
+
+    const providedHash = hashOtp(`reset:${email}`, otp)
+    if (
+        cachedHash.length !== providedHash.length ||
+        !crypto.timingSafeEqual(Buffer.from(cachedHash, "utf8"), Buffer.from(providedHash, "utf8"))
+    ) {
+        const nextAttempts = attempts + 1
+        if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+            await Promise.all([deleteCache(otpKey), deleteCache(attemptKey)])
+            throw new ApiError(429, "Too many failed OTP attempts. Please request a new password reset OTP.")
+        }
+        await setCache(attemptKey, String(nextAttempts), RESET_OTP_TTL_SECONDS)
+        throw new ApiError(400, `Invalid OTP. ${MAX_OTP_ATTEMPTS - nextAttempts} attempt(s) remaining.`)
+    }
+
+    const user = await User.findOne({ email }).select("+password")
+    if (!user) {
+        throw new ApiError(404, "User account not found")
+    }
+
+    user.password = password
+    user.resetPasswordToken = undefined
+    user.resetPasswordExpiry = undefined
+    await user.save()
+
+    await Promise.all([
+        deleteCache(otpKey),
+        deleteCache(attemptKey),
+        deleteCache(`reset_otp_cooldown:${email}`)
+    ])
+
+    return res.status(200).json(
+        new ApiResponse(200, {}, "Password reset successfully! You can now sign in with your new password.")
     )
 })
 
