@@ -8,7 +8,7 @@ import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { deletFromCloudinary, uploadOnCloudinary } from "../utils/cloudinary.js"
 import { getCache, setCache, deleteCache } from "../utils/redis.helpers.js"
-import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
+import { sendDirectEmail } from "../utils/email.js"
 import { buildOtpEmailHtml, buildPasswordResetEmailHtml } from "../utils/emailTemplates.js"
 import {
      SendOtpSchema,
@@ -130,15 +130,26 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
         setCache(sendCountKey, String(sentCount + 1), OTP_SEND_WINDOW_SECONDS)
     ])
 
-    dispatchNotificationWithFallback({
+    const emailResult = await sendDirectEmail({
         to: email,
         subject: "EventHub Registration Verification OTP",
-        html: buildOtpEmailHtml({ otp, expiryMinutes: 5 }),
-        qstashPayload: {
-            type: "OTP_SENT",
-            data: { email, otp }
-        }
+        html: buildOtpEmailHtml({ otp, expiryMinutes: 5 })
     })
+
+    if (!emailResult?.success) {
+        // Roll back OTP & send limit counters when delivery failed so the user isn't penalized
+        await Promise.all([
+            deleteCache(`otp:${email}`),
+            deleteCache(`otp_attempts:${email}`),
+            deleteCache(cooldownKey),
+            sentCount > 0 ? setCache(sendCountKey, String(sentCount), OTP_SEND_WINDOW_SECONDS) : deleteCache(sendCountKey)
+        ])
+        const errDetails = emailResult?.error || "Unable to send OTP email"
+        const friendlyErr = /authorised_ips|unrecognised IP/i.test(errDetails)
+            ? "Email provider blocked this server IP. Disable IP restriction in Brevo (Security > Authorised IPs)."
+            : "Failed to deliver OTP email right now. Please try again shortly."
+        throw new ApiError(502, friendlyErr)
+    }
 
     return res.status(200).json(
         new ApiResponse(

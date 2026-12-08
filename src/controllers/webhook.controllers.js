@@ -45,8 +45,9 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
     }
     const { type, data } = payload || {}
 
+    let mailResult = { success: true }
     if (type === "REGISTRATION_CONFIRMED") {
-        await sendDirectEmail({
+        mailResult = await sendDirectEmail({
             to: data.userEmail,
             subject: data.registrationStatus === "pending"
                 ? `Team Registration Received: ${data.eventTitle}`
@@ -64,7 +65,7 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
             })
         })
     } else if (type === "SUBMISSION_SHORTLISTED") {
-        await sendDirectEmail({
+        mailResult = await sendDirectEmail({
             to: data.userEmail,
             subject: `Shortlisted for Final Round: ${data.eventTitle}`,
             html: buildSubmissionShortlistedEmailHtml({
@@ -76,7 +77,7 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
             })
         })
     } else if (type === "EXPENSE_APPROVED") {
-        await sendDirectEmail({
+        mailResult = await sendDirectEmail({
             to: data.coordinatorEmail,
             subject: `Expense Claim Approved: ${data.claimTitle}`,
             html: buildExpenseApprovedEmailHtml({
@@ -86,11 +87,15 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
             })
         })
     } else if (type === "OTP_SENT") {
-        await sendDirectEmail({
+        mailResult = await sendDirectEmail({
             to: data.email,
             subject: "EventHub Registration Verification OTP",
             html: buildOtpEmailHtml({ otp: data.otp, expiryMinutes: 5 })
         })
+    }
+
+    if (mailResult && mailResult.success === false) {
+        throw new ApiError(502, mailResult.error || "Email delivery failed inside webhook")
     }
 
     return res.status(200).json(
