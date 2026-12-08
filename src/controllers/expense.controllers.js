@@ -9,6 +9,7 @@ import { qstashClient } from "../config/qstash.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { isSameCollege } from "../utils/accessControl.js"
+import { deleteCache, deleteCachePattern } from "../utils/redis.helpers.js"
 
 export const submitExpenseClaim = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -291,13 +292,14 @@ export const getApproverQueue = asyncHandler(async (req, res) => {
     }
 
     const filter = {
-        collegename: req.user.collegename,
-        approvalStatus: status
+        collegename: req.user.collegename?.toLowerCase().trim()
+    }
+    if (status && status !== "all") {
+        filter.approvalStatus = status
     }
 
     if (userRole === "faculty") {
         filter.facultyId = req.user._id
-        filter.assignedApproverRole = "faculty"
     } else if (userRole === "principal") {
         filter.assignedApproverRole = "principal"
     }
@@ -431,6 +433,12 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
     const catAllocated = updatedCatDoc?.allocatedAmount || 0
     const catSpent = updatedCatDoc?.spentAmount || 0
     const isCategoryWarning = catAllocated > 0 && (catSpent / catAllocated) >= 0.9
+
+    await Promise.all([
+        deleteCache(`event:${event._id}`),
+        deleteCache(`events:${event.collegename}`),
+        deleteCachePattern("events:*")
+    ]).catch(() => {})
 
     return res.status(200).json(
         new ApiResponse(
