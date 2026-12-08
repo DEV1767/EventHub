@@ -25,7 +25,7 @@ import {
 } from "../services/adminCache.service.js"
 import { computePercentiles, createEmptyBuckets, mergeBuckets } from "../utils/histogram.js"
 import { hashTarget, withAudit } from "../services/audit.service.js"
-import { recordEmailQueued } from "../services/emailLog.service.js"
+import { getDailyEmailSummary, recordEmailQueued } from "../services/emailLog.service.js"
 import {
     buildExpenseApprovedEmailHtml,
     buildTeamRegistrationSuccessEmailHtml
@@ -143,7 +143,7 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
     const todayKey = getUtcDayKey(now)
     const hourKeys = getHourKeysForRange(range.since, now)
 
-    const [metricRows, activeUsersCount, uniqueUsersToday, uniqueIpsToday, emailDailyHash, bufferLength, lastFlushAt, sheddingFlag, regCounts] =
+    const [metricRows, activeUsersCount, uniqueUsersToday, uniqueIpsToday, emailDailySummary, bufferLength, lastFlushAt, sheddingFlag, regCounts] =
         await Promise.all([
             Metrics1Min.find({
                 minute: { $gte: range.since },
@@ -154,7 +154,7 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
             redisClient.zCount("metrics:active_users", Date.now() - 5 * 60 * 1000, "+inf").catch(() => 0),
             redisClient.pfCount(`metrics:hll:users:${todayKey}`).catch(() => 0),
             redisClient.pfCount(`metrics:hll:ips:${todayKey}`).catch(() => 0),
-            redisClient.hGetAll(`metrics:email:daily:${todayKey}`).catch(() => ({})),
+            getDailyEmailSummary(now).catch(() => ({ sent: 0, failed: 0, retried: 0, queued: 0, byType: {} })),
             redisClient.lLen(LOG_BUFFER_KEY).catch(() => 0),
             redisClient.get("log:flush:lastAt").catch(() => null),
             redisClient.get("log:buffer:shedding").catch(() => null),
@@ -192,18 +192,8 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
         mergeBuckets(totalBuckets, row.latencyBuckets)
     }
 
-    const emailByType = {}
-    for (const [field, val] of Object.entries(emailDailyHash || {})) {
-        const parts = field.split(":")
-        if (parts.length === 2 && parts[0] !== "total") {
-            const [t, st] = parts
-            if (!emailByType[t]) emailByType[t] = { sent: 0, failed: 0, retried: 0, queued: 0 }
-            emailByType[t][st] = Number(val) || 0
-        }
-    }
-
     const dailyLimit = Number(process.env.EMAIL_DAILY_LIMIT) || 300
-    const sentToday = Number(emailDailyHash?.["total:sent"] || 0)
+    const sentToday = Number(emailDailySummary?.sent || 0)
 
     const payload = {
         range: range.key,
@@ -229,11 +219,11 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
         })),
         emails: {
             sentToday,
-            failedToday: Number(emailDailyHash?.["total:failed"] || 0),
-            retriedToday: Number(emailDailyHash?.["total:retried"] || 0),
-            queuedToday: Number(emailDailyHash?.["total:queued"] || 0),
+            failedToday: Number(emailDailySummary?.failed || 0),
+            retriedToday: Number(emailDailySummary?.retried || 0),
+            queuedToday: Number(emailDailySummary?.queued || 0),
             dailyLimit,
-            byType: emailByType
+            byType: emailDailySummary?.byType || {}
         },
         bufferHealth: {
             listLength: Number(bufferLength) || 0,
@@ -618,10 +608,9 @@ export const getAdminEmails = asyncHandler(async (req, res) => {
     if (status) filter.status = String(status).trim()
     if (type) filter.type = String(type).trim()
 
-    const todayKey = getUtcDayKey()
-    const [items, dailyHash] = await Promise.all([
+    const [items, dailySummary] = await Promise.all([
         EmailLog.find(filter).sort({ timestamp: -1 }).limit(limitNum).lean(),
-        redisClient.hGetAll(`metrics:email:daily:${todayKey}`).catch(() => ({}))
+        getDailyEmailSummary().catch(() => ({ sent: 0, failed: 0, retried: 0, queued: 0 }))
     ])
 
     const dailyLimit = Number(process.env.EMAIL_DAILY_LIMIT) || 300
@@ -629,10 +618,10 @@ export const getAdminEmails = asyncHandler(async (req, res) => {
         dataAsOf: new Date().toISOString(),
         range: parsedRange.key,
         today: {
-            sent: Number(dailyHash?.["total:sent"] || 0),
-            failed: Number(dailyHash?.["total:failed"] || 0),
-            retried: Number(dailyHash?.["total:retried"] || 0),
-            queued: Number(dailyHash?.["total:queued"] || 0),
+            sent: Number(dailySummary?.sent || 0),
+            failed: Number(dailySummary?.failed || 0),
+            retried: Number(dailySummary?.retried || 0),
+            queued: Number(dailySummary?.queued || 0),
             dailyLimit
         },
         items

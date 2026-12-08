@@ -6,6 +6,7 @@ import { getActionDefinition } from "../admin/actions.js"
 import { hashTarget, recordAuthOrSystemAudit } from "./audit.service.js"
 import { sendDirectEmail, transporter } from "../utils/email.js"
 import { maskEmail, maskSensitiveText } from "../utils/logSanitizer.js"
+import { recordEmailDelivery } from "./emailLog.service.js"
 
 const OTP_KEY_PREFIX = "admin:stepup:otp:"
 const TOKEN_KEY_PREFIX = "admin:stepup:token:"
@@ -66,7 +67,7 @@ const sendAdminDirectMail = async ({ to, subject, html, logType }) => {
             })
             mailResult = { success: true, provider: "nodemailer", messageId: info.messageId }
         } catch (err) {
-            mailResult = await sendDirectEmail({ to, subject, html })
+            mailResult = await sendDirectEmail({ to, subject, html, telemetry: { skip: true } })
             if (!mailResult?.success) {
                 mailResult = {
                     success: false,
@@ -76,27 +77,16 @@ const sendAdminDirectMail = async ({ to, subject, html, logType }) => {
             }
         }
     } else {
-        mailResult = await sendDirectEmail({ to, subject, html })
+        mailResult = await sendDirectEmail({ to, subject, html, telemetry: { skip: true } })
     }
 
-    try {
-        await connectLogDb()
-        const EmailLog = getEmailLogModel()
-        const now = new Date()
-        await EmailLog.create({
-            type: logType,
-            maskedRecipient: maskEmail(to) || "unknown",
-            status: mailResult?.success ? "sent" : "failed",
-            error: mailResult?.success ? "" : maskSensitiveText(mailResult?.error || "Failed", 500),
-            messageId: mailResult?.messageId || "",
-            provider: mailResult?.provider || "nodemailer",
-            retryCount: 0,
-            timestamp: now,
-            expireAt: new Date(now.getTime() + getLogRetentionMs())
-        })
-    } catch (err) {
+    await recordEmailDelivery({
+        type: logType,
+        to,
+        mailResult
+    }).catch((err) => {
         console.error(`[stepUp] Failed to write ${logType} to email_log:`, err?.message)
-    }
+    })
 
     return mailResult
 }

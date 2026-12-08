@@ -827,7 +827,8 @@ export const resendUserVerification = asyncHandler(async (req, res) => {
     const emailRes = await sendDirectEmail({
         to: user.email,
         subject: "EventHub Account Verification OTP",
-        html: buildOtpEmailHtml({ otp, expiryMinutes: 5 })
+        html: buildOtpEmailHtml({ otp, expiryMinutes: 5 }),
+        telemetry: { type: "OTP_SENT", requestId: req.requestId || "", refType: "user", refId: id }
     })
 
     return res.status(200).json(
@@ -851,7 +852,8 @@ export const triggerUserPasswordReset = asyncHandler(async (req, res) => {
     const emailRes = await sendDirectEmail({
         to: user.email,
         subject: "EventHub Password Reset Request",
-        html: buildPasswordResetEmailHtml({ resetUrl, expiryMinutes: 20 })
+        html: buildPasswordResetEmailHtml({ resetUrl, expiryMinutes: 20 }),
+        telemetry: { type: "PASSWORD_RESET", requestId: req.requestId || "", refType: "user", refId: id }
     })
 
     return res.status(200).json(

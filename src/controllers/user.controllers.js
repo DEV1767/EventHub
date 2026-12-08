@@ -135,7 +135,8 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
     const emailResult = await sendDirectEmail({
         to: email,
         subject: "EventHub Registration Verification OTP",
-        html: buildOtpEmailHtml({ otp, expiryMinutes: 5 })
+        html: buildOtpEmailHtml({ otp, expiryMinutes: 5 }),
+        telemetry: { type: "OTP_SENT", requestId: req.requestId || "" }
     })
 
     if (!emailResult?.success) {
@@ -538,7 +539,8 @@ export const forgotPassword = asyncHandler(async (req, res) => {
         const emailResult = await sendDirectEmail({
             to: user.email,
             subject: "EventHub Password Reset Request",
-            html: buildPasswordResetEmailHtml({ resetUrl, expiryMinutes: 20 })
+            html: buildPasswordResetEmailHtml({ resetUrl, expiryMinutes: 20 }),
+            telemetry: { type: "PASSWORD_RESET", requestId: req.requestId || "", refType: "user", refId: String(user._id) }
         })
 
         if (!emailResult?.success) {
@@ -614,7 +616,8 @@ export const sendPasswordResetOtp = asyncHandler(async (req, res) => {
     const emailResult = await sendDirectEmail({
         to: user.email,
         subject: "EventHub Password Reset OTP",
-        html: buildPasswordResetOtpEmailHtml({ otp, expiryMinutes: 10 })
+        html: buildPasswordResetOtpEmailHtml({ otp, expiryMinutes: 10 }),
+        telemetry: { type: "PASSWORD_RESET", requestId: req.requestId || "", refType: "user", refId: String(user._id) }
     })
 
     if (!emailResult?.success) {

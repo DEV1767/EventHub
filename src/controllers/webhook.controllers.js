@@ -61,6 +61,7 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
     if (type === "REGISTRATION_CONFIRMED") {
         mailResult = await sendDirectEmail({
             to: data.userEmail,
+            telemetry: { skip: true },
             subject: data.registrationStatus === "pending"
                 ? `Team Registration Received: ${data.eventTitle}`
                 : `Team Registration Successful: ${data.eventTitle}`,
@@ -79,6 +80,7 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
     } else if (type === "SUBMISSION_SHORTLISTED") {
         mailResult = await sendDirectEmail({
             to: data.userEmail,
+            telemetry: { skip: true },
             subject: `Shortlisted for Final Round: ${data.eventTitle}`,
             html: buildSubmissionShortlistedEmailHtml({
                 userName: data.userName,
@@ -91,6 +93,7 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
     } else if (type === "EXPENSE_APPROVED") {
         mailResult = await sendDirectEmail({
             to: data.coordinatorEmail,
+            telemetry: { skip: true },
             subject: `Expense Claim Approved: ${data.claimTitle}`,
             html: buildExpenseApprovedEmailHtml({
                 coordinatorName: data.coordinatorName,
@@ -101,6 +104,7 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
     } else if (type === "OTP_SENT") {
         mailResult = await sendDirectEmail({
             to: data.email,
+            telemetry: { skip: true },
             subject: "EventHub Registration Verification OTP",
             html: buildOtpEmailHtml({ otp: data.otp, expiryMinutes: 5 })
         })
@@ -108,7 +112,8 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
         mailResult = await sendDirectEmail({
             to: payload.to,
             subject: payload.subject,
-            html: payload.html
+            html: payload.html,
+            telemetry: { skip: true }
         })
     } else {
         handledEmail = false

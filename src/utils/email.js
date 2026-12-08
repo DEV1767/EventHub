@@ -1,7 +1,7 @@
 import nodemailer from "nodemailer"
 import { qstashClient } from "../config/qstash.js"
 import { getRequestId, timed } from "./requestContext.js"
-import { recordEmailQueued } from "../services/emailLog.service.js"
+import { recordEmailQueued, recordEmailDelivery } from "../services/emailLog.service.js"
 
 const SMTP_PORT = Number(process.env.SMTP_PORT || 587)
 
@@ -167,13 +167,26 @@ const activeEmailProvider = getResendApiKey()
             : "SMTP fallback (blocked on Render Free)"
 console.log(`[EMAIL] Active delivery provider: ${activeEmailProvider}`)
 
-export const sendDirectEmail = async ({ to, subject, html }) => {
+export const sendDirectEmail = async ({ to, subject, html, telemetry = null }) => {
+    const recordIfEnabled = async (mailResult) => {
+        if (telemetry?.skip) return mailResult
+        await recordEmailDelivery({
+            type: telemetry?.type || "DIRECT_EMAIL",
+            to,
+            mailResult,
+            requestId: telemetry?.requestId || getRequestId() || "",
+            refType: telemetry?.refType || "",
+            refId: telemetry?.refId || ""
+        }).catch(() => {})
+        return mailResult
+    }
+
     const errors = []
     const now = Date.now()
 
     if (getResendApiKey()) {
         try {
-            return await sendViaResend({ to, subject, html })
+            return await recordIfEnabled(await sendViaResend({ to, subject, html }))
         } catch (err) {
             errors.push(`Resend: ${err?.message || "Failed"}`)
             console.warn(`[EMAIL_FALLBACK] Resend failed; trying next provider: ${err?.message}`)
@@ -188,7 +201,7 @@ export const sendDirectEmail = async ({ to, subject, html }) => {
         try {
             const res = await sendViaBrevo({ to, subject, html }, account)
             brevoCooldownUntil.delete(account.label)
-            return res
+            return await recordIfEnabled(res)
         } catch (err) {
             errors.push(err?.message || `${account.label} failed`)
             if (err?.isQuotaError) {
@@ -200,7 +213,7 @@ export const sendDirectEmail = async ({ to, subject, html }) => {
 
     if (getEmailWebhookUrl()) {
         try {
-            return await sendViaWebhook({ to, subject, html })
+            return await recordIfEnabled(await sendViaWebhook({ to, subject, html }))
         } catch (err) {
             errors.push(`Webhook: ${err?.message || "Failed"}`)
             console.warn(`[EMAIL_FALLBACK] Webhook failed: ${err?.message}`)
@@ -215,7 +228,7 @@ export const sendDirectEmail = async ({ to, subject, html }) => {
                 subject,
                 html
             })
-            return { success: true, provider: "smtp", messageId: info.messageId }
+            return await recordIfEnabled({ success: true, provider: "smtp", messageId: info.messageId })
         } catch (error) {
             const msg = error?.message || "Unknown email error"
             const hint = /timeout/i.test(msg)
@@ -227,7 +240,7 @@ export const sendDirectEmail = async ({ to, subject, html }) => {
 
     const combinedError = errors.length > 0 ? errors.join(" | ") : "No email delivery provider configured"
     console.error(`Direct email delivery failed: ${combinedError}`)
-    return { success: false, error: combinedError }
+    return await recordIfEnabled({ success: false, error: combinedError })
 }
 
 export const dispatchNotificationWithFallback = async ({ to, subject, html, qstashPayload, deduplicationId }) => {
@@ -253,7 +266,17 @@ export const dispatchNotificationWithFallback = async ({ to, subject, html, qsta
         }
     }
     if (!queued) {
-        sendDirectEmail({ to, subject, html }).catch(err => {
+        sendDirectEmail({
+            to,
+            subject,
+            html,
+            telemetry: {
+                type: qstashPayload?.type || "GENERIC",
+                requestId: getRequestId() || "",
+                refType: qstashPayload?.refType || "",
+                refId: qstashPayload?.refId || ""
+            }
+        }).catch(err => {
             console.error("Fallback email failed:", err?.message)
         })
     }

@@ -572,6 +572,12 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
             const emailRes = await sendDirectEmail({
                 to: team.leaderId.email,
                 subject: `Shortlisted for Final Round: ${event.title}`,
+                telemetry: {
+                    type: "SUBMISSION_SHORTLISTED",
+                    requestId: req.requestId || "",
+                    refType: "registration",
+                    refId: String(team._id)
+                },
                 html: buildSubmissionShortlistedEmailHtml({
                     userName: team.leaderId.name || "Team Leader",
                     eventTitle: event.title,
@@ -660,6 +666,12 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
         const emailResult = await sendDirectEmail({
             to: leaderEmail,
             subject: `Shortlisted for Final Round: ${event.title}`,
+            telemetry: {
+                type: "SUBMISSION_SHORTLISTED",
+                requestId: req.requestId || "",
+                refType: "registration",
+                refId: String(team._id)
+            },
             html: buildSubmissionShortlistedEmailHtml({
                 userName: team.leaderId?.name || "Team Leader",
                 eventTitle: event.title,

@@ -2,6 +2,7 @@ import redisClient, { ConnectRedis } from "../config/redis.js"
 import { connectLogDb } from "../config/logDb.js"
 import { getEmailLogModel } from "../models/log/emailLog.model.js"
 import { maskEmail, maskSensitiveText } from "../utils/logSanitizer.js"
+import { invalidateAdminCacheByPrefix } from "./adminCache.service.js"
 
 const getRetentionConfig = () => {
     const parsed = Number(process.env.LOG_RETENTION_DAYS)
@@ -101,7 +102,9 @@ const persistEmailLog = async ({
                 status,
                 retryCount,
                 timestamp: now
-            })
+            }),
+            invalidateAdminCacheByPrefix("admin:cache:monitor:emails"),
+            invalidateAdminCacheByPrefix("admin:cache:monitor:overview")
         ])
     } catch (err) {
         console.error("[emailLog] Failed to record email log:", err?.message)
@@ -149,8 +152,99 @@ export const recordEmailDelivery = async ({
     })
 }
 
+export const getDailyEmailSummary = async (date = new Date()) => {
+    const dayKey = getUtcDayKey(date)
+    const redisKey = `metrics:email:daily:${dayKey}`
+    const startOfDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 0, 0, 0, 0))
+    const endOfDay = new Date(startOfDay.getTime() + 86400000)
+
+    await Promise.all([
+        ConnectRedis().catch(() => {}),
+        connectLogDb().catch(() => {})
+    ])
+
+    const EmailLog = getEmailLogModel()
+    const [redisHash, mongoRows] = await Promise.all([
+        redisClient.isOpen ? redisClient.hGetAll(redisKey).catch(() => ({})) : Promise.resolve({}),
+        EmailLog.aggregate([
+            { $match: { timestamp: { $gte: startOfDay, $lt: endOfDay } } },
+            {
+                $group: {
+                    _id: { type: "$type", status: "$status" },
+                    count: { $sum: 1 },
+                    retriedSent: {
+                        $sum: {
+                            $cond: [
+                                { $and: [{ $eq: ["$status", "sent"] }, { $gt: ["$retryCount", 0] }] },
+                                1,
+                                0
+                            ]
+                        }
+                    }
+                }
+            }
+        ]).catch(() => [])
+    ])
+
+    const mongoMap = {}
+    const totals = { sent: 0, failed: 0, retried: 0, queued: 0 }
+
+    for (const row of mongoRows || []) {
+        const t = String(row?._id?.type || "GENERIC")
+        const st = String(row?._id?.status || "")
+        const c = Number(row?.count || 0)
+        const rc = Number(row?.retriedSent || 0)
+        if (st && totals[st] !== undefined) {
+            totals[st] += c
+            mongoMap[`total:${st}`] = (mongoMap[`total:${st}`] || 0) + c
+            mongoMap[`${t}:${st}`] = (mongoMap[`${t}:${st}`] || 0) + c
+        }
+        if (rc > 0) {
+            totals.retried += rc
+            mongoMap["total:retried"] = (mongoMap["total:retried"] || 0) + rc
+            mongoMap[`${t}:retried`] = (mongoMap[`${t}:retried`] || 0) + rc
+        }
+    }
+
+    const mergedHash = { ...(redisHash || {}) }
+    let needsBackfill = false
+    for (const [k, v] of Object.entries(mongoMap)) {
+        const redisVal = Number(mergedHash[k] || 0)
+        if (v > redisVal) {
+            mergedHash[k] = String(v)
+            needsBackfill = true
+        }
+    }
+
+    if (needsBackfill && redisClient.isOpen && Object.keys(mergedHash).length > 0) {
+        const { sec } = getRetentionConfig()
+        redisClient.multi().hSet(redisKey, mergedHash).expire(redisKey, sec).exec().catch(() => {})
+    }
+
+    const byType = {}
+    for (const [field, rawVal] of Object.entries(mergedHash)) {
+        const parts = field.split(":")
+        if (parts.length === 2 && parts[0] !== "total") {
+            const [t, st] = parts
+            if (!byType[t]) byType[t] = { sent: 0, failed: 0, retried: 0, queued: 0 }
+            if (byType[t][st] !== undefined) {
+                byType[t][st] = Number(rawVal) || 0
+            }
+        }
+    }
+
+    return {
+        sent: Math.max(Number(mergedHash["total:sent"] || 0), totals.sent),
+        failed: Math.max(Number(mergedHash["total:failed"] || 0), totals.failed),
+        retried: Math.max(Number(mergedHash["total:retried"] || 0), totals.retried),
+        queued: Math.max(Number(mergedHash["total:queued"] || 0), totals.queued),
+        byType
+    }
+}
+
 export default {
     resolveNotificationRecipient,
     recordEmailQueued,
-    recordEmailDelivery
+    recordEmailDelivery,
+    getDailyEmailSummary
 }

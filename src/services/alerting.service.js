@@ -6,7 +6,8 @@ import { getEmailLogModel } from "../models/log/emailLog.model.js"
 import { getAlertLogModel } from "../models/log/alertLog.model.js"
 import { getOpsSnapshot } from "./opsConfig.service.js"
 import { sendDirectEmail, transporter } from "../utils/email.js"
-import { maskEmail, maskSensitiveText } from "../utils/logSanitizer.js"
+import { maskSensitiveText } from "../utils/logSanitizer.js"
+import { getDailyEmailSummary, recordEmailDelivery } from "./emailLog.service.js"
 
 const ALERT_COOLDOWN_PREFIX = "alert:cooldown:"
 const ALERT_RETENTION_DAYS = 30
@@ -49,10 +50,10 @@ const sendAlertDirectEmail = async ({ alertKey, category, severity, title, messa
                 })
                 mailResult = { success: true, provider: "nodemailer", messageId: info.messageId }
             } catch {
-                mailResult = await sendDirectEmail({ to: recipient, subject: `[EventHub Alert] ${title}`, html })
+                mailResult = await sendDirectEmail({ to: recipient, subject: `[EventHub Alert] ${title}`, html, telemetry: { skip: true } })
             }
         } else {
-            mailResult = await sendDirectEmail({ to: recipient, subject: `[EventHub Alert] ${title}`, html })
+            mailResult = await sendDirectEmail({ to: recipient, subject: `[EventHub Alert] ${title}`, html, telemetry: { skip: true } })
         }
 
         emailSent = Boolean(mailResult?.success)
@@ -62,7 +63,6 @@ const sendAlertDirectEmail = async ({ alertKey, category, severity, title, messa
         await connectLogDb()
         const now = new Date()
         const AlertLog = getAlertLogModel()
-        const EmailLog = getEmailLogModel()
 
         await AlertLog.create({
             alertKey,
@@ -78,17 +78,10 @@ const sendAlertDirectEmail = async ({ alertKey, category, severity, title, messa
         })
 
         if (recipient) {
-            const logRetentionMs = (Number(process.env.LOG_RETENTION_DAYS) || 3) * 86400000
-            await EmailLog.create({
+            await recordEmailDelivery({
                 type: "ADMIN_ALERT",
-                maskedRecipient: maskEmail(recipient) || "unknown",
-                status: emailSent ? "sent" : "failed",
-                error: emailSent ? "" : maskSensitiveText(mailResult?.error || "Failed", 500),
-                messageId: mailResult?.messageId || "",
-                provider: mailResult?.provider || "nodemailer",
-                retryCount: 0,
-                timestamp: now,
-                expireAt: new Date(now.getTime() + logRetentionMs)
+                to: recipient,
+                mailResult: mailResult || { success: emailSent, provider: "nodemailer" }
             })
         }
     } catch (err) {
@@ -179,8 +172,8 @@ export const evaluateAlertsInFlush = async () => {
 
         // Email quota 80% & 95% and failure spike
         const todayKey = getUtcDayKey()
-        const dailyEmail = await redisClient.hGetAll(`metrics:email:daily:${todayKey}`).catch(() => ({}))
-        const sentToday = Number(dailyEmail?.["total:sent"] || 0)
+        const dailySummary = await getDailyEmailSummary().catch(() => ({ sent: 0 }))
+        const sentToday = Number(dailySummary?.sent || 0)
         const dailyLimit = Number(process.env.EMAIL_DAILY_LIMIT) || 300
         const usagePct = dailyLimit > 0 ? (sentToday / dailyLimit) * 100 : 0
 
