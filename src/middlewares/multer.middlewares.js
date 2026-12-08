@@ -107,7 +107,13 @@ const storage = multer.diskStorage({
  * Builds a hardened Multer wrapper with MIME/extension allowlists, magic-byte validation,
  * tight size caps, and automatic temp-file cleanup outside public/.
  */
-export const createUploadMiddleware = ({ allowedMimes = ALL_ALLOWED_MIMES, maxSizeBytes = 10 * 1024 * 1024 } = {}) => {
+export const MAX_IMAGE_SIZE_BYTES = 200 * 1024 // 200 KB hard cap for all image uploads
+
+export const createUploadMiddleware = ({
+    allowedMimes = ALL_ALLOWED_MIMES,
+    maxSizeBytes = 10 * 1024 * 1024,
+    maxImageSizeBytes = MAX_IMAGE_SIZE_BYTES
+} = {}) => {
     const allowedSet = new Set(allowedMimes)
     const instance = multer({
         storage,
@@ -135,6 +141,9 @@ export const createUploadMiddleware = ({ allowedMimes = ALL_ALLOWED_MIMES, maxSi
             if (err) {
                 runCleanup()
                 if (err instanceof multer.MulterError) {
+                    if (err.code === "LIMIT_FILE_SIZE" && maxSizeBytes <= MAX_IMAGE_SIZE_BYTES) {
+                        return next(new ApiError(400, "Image size must not exceed 200KB"))
+                    }
                     return next(new ApiError(400, err.message))
                 }
                 return next(err)
@@ -144,6 +153,10 @@ export const createUploadMiddleware = ({ allowedMimes = ALL_ALLOWED_MIMES, maxSi
                 if (!matchesMagicBytes(f.path, f.mimetype)) {
                     runCleanup()
                     return next(new ApiError(400, "File content does not match its declared file type"))
+                }
+                if (IMAGE_MIMES.includes(f.mimetype) && f.size > maxImageSizeBytes) {
+                    runCleanup()
+                    return next(new ApiError(400, "Image size must not exceed 200KB"))
                 }
             }
 
@@ -160,7 +173,7 @@ export const createUploadMiddleware = ({ allowedMimes = ALL_ALLOWED_MIMES, maxSi
 
 export const uploadImage = createUploadMiddleware({
     allowedMimes: IMAGE_MIMES,
-    maxSizeBytes: 5 * 1024 * 1024
+    maxSizeBytes: MAX_IMAGE_SIZE_BYTES
 })
 
 export const uploadImageOrPdf = createUploadMiddleware({
