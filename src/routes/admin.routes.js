@@ -24,7 +24,8 @@ import {
     deleteLogsByFilter,
     clearAllLogs,
     continueLogDeleteJob,
-    normalizeLogDeleteFilter
+    normalizeLogDeleteFilter,
+    refreshAdminCacheHandler
 } from "../controllers/adminMonitor.controllers.js"
 import {
     detectPatchSensitiveRequirement,
@@ -85,6 +86,7 @@ router.get("/me", adminAuth, adminSessionRateLimiter, getAdminMe)
 router.post("/stepup/request", adminAuth, adminSessionRateLimiter, requestStepUp)
 router.post("/stepup/verify", adminAuth, adminSessionRateLimiter, verifyStepUp)
 router.get("/audit", adminAuth, adminSessionRateLimiter, getAdminAuditLogs)
+router.post("/cache/refresh", adminAuth, adminSessionRateLimiter, refreshAdminCacheHandler)
 
 // Phase 3: Monitoring, Trace & Log Management
 router.get("/overview", adminAuth, adminSessionRateLimiter, getAdminOverview)

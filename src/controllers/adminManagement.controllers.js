@@ -27,6 +27,7 @@ import {
     recountEventRegistrations,
     setUserBlockInRedis
 } from "../services/adminManagement.service.js"
+import { getAdminCache, setAdminCache, invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
 
 const MODEL_MAP = {
     events: { Model: Event, singular: "event", targetType: "event" },
@@ -192,6 +193,24 @@ export const listAdminRecords = asyncHandler(async (req, res) => {
     const { q, status, includeDeleted = "false", cursor, limit = 25, eventId, needsReview } = req.query
     const limitNum = Math.max(1, Math.min(50, parseInt(limit, 10) || 25))
     const showDeleted = includeDeleted === "true"
+    const forceRefresh = req.query.refresh === "true"
+    const cacheKey = `admin:cache:mgmt:list:${typeKey}:${JSON.stringify({
+        q: String(q || "").trim(),
+        status: status || "",
+        includeDeleted,
+        onlyDeleted: req.query.onlyDeleted || "false",
+        cursor: cursor || "",
+        limit: limitNum,
+        eventId: eventId || "",
+        needsReview: needsReview || ""
+    })}`
+
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, `${typeKey} list fetched`))
+        }
+    }
 
     const filter = {}
     if (showDeleted === false) {
@@ -235,9 +254,12 @@ export const listAdminRecords = asyncHandler(async (req, res) => {
     const hasMore = docs.length > limitNum
     const items = hasMore ? docs.slice(0, limitNum) : docs
     const nextCursor = hasMore ? String(items[items.length - 1]._id) : null
+    const payload = { items, nextCursor, hasMore }
+
+    await setAdminCache(cacheKey, payload)
 
     return res.status(200).json(
-        new ApiResponse(200, { items, nextCursor, hasMore }, `${typeKey} list fetched`)
+        new ApiResponse(200, payload, `${typeKey} list fetched`)
     )
 })
 
@@ -248,6 +270,15 @@ export const getAdminRecordDetail = asyncHandler(async (req, res) => {
 
     if (!mongoose.isValidObjectId(id)) {
         throw new ApiError(400, "Invalid record ID")
+    }
+
+    const forceRefresh = req.query.refresh === "true"
+    const cacheKey = `admin:cache:mgmt:detail:${typeKey}:${id}`
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Record detail fetched"))
+        }
     }
 
     const record = await Model.findById(id).setOptions({ withDeleted: true }).lean()
@@ -297,8 +328,11 @@ export const getAdminRecordDetail = asyncHandler(async (req, res) => {
         related = { event, coordinator }
     }
 
+    const payload = { record, related, auditHistory }
+    await setAdminCache(cacheKey, payload, 30)
+
     return res.status(200).json(
-        new ApiResponse(200, { record, related, auditHistory }, "Record detail fetched")
+        new ApiResponse(200, payload, "Record detail fetched")
     )
 })
 
@@ -322,6 +356,15 @@ export const patchAdminRecord = asyncHandler(async (req, res) => {
 
     if (!mongoose.isValidObjectId(id)) {
         throw new ApiError(400, "Invalid record ID")
+    }
+
+    const forceRefresh = req.query.refresh === "true"
+    const cacheKey = `admin:cache:mgmt:detail:${typeKey}:${id}`
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Record detail fetched"))
+        }
     }
 
     const { error, value } = PATCH_SCHEMAS[typeKey].validate(req.body)
@@ -404,6 +447,7 @@ export const patchAdminRecord = asyncHandler(async (req, res) => {
         getAfter: async (doc) => doc
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { record: result, auditId }, "Record updated successfully"))
 })
 
@@ -463,6 +507,7 @@ export const softDeleteAdminRecord = asyncHandler(async (req, res) => {
         getAfter: async (doc) => doc
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { record: result, auditId }, "Record soft-deleted"))
 })
 
@@ -529,6 +574,7 @@ export const restoreAdminRecord = asyncHandler(async (req, res) => {
         getAfter: async (doc) => doc
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { record: result, auditId }, "Record restored"))
 })
 
@@ -583,6 +629,7 @@ export const purgeAdminRecord = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Record permanently purged"))
 })
 
@@ -672,6 +719,7 @@ export const executeBulkAdminAction = asyncHandler(async (req, res) => {
         }
     }
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { results }, "Bulk action completed"))
 })
 
@@ -725,6 +773,7 @@ const changeUserStatusHandler = (targetStatus) =>
             getAfter: async (u) => u
         })
 
+        await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
         return res.status(200).json(
             new ApiResponse(200, { user: result, ref, auditId }, `User status updated to ${targetStatus}`)
         )
@@ -757,6 +806,7 @@ export const forceLogoutUser = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "User refresh token cleared"))
 })
 
@@ -882,6 +932,7 @@ export const confirmStuckRegistration = asyncHandler(async (req, res) => {
         getAfter: async (doc) => doc
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { registration: result, auditId }, "Stuck registration confirmed"))
 })
 
@@ -904,6 +955,7 @@ export const recountEventTeamsHandler = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Event registration count recalculated"))
 })
 
@@ -926,6 +978,7 @@ export const recalculateEventBudgetHandler = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Event budget recalculated"))
 })
 

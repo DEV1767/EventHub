@@ -1,6 +1,6 @@
 import crypto from "crypto"
 import jwt from "jsonwebtoken"
-import redisClient, { ConnectRedis } from "../config/redis.js"
+import adminRedisClient, { ConnectAdminRedis } from "../config/adminRedis.js"
 
 const SESSION_PREFIX = "admin:sess:"
 const LOGIN_FAIL_PREFIX = "admin:lock:fail:"
@@ -25,27 +25,27 @@ const getLockKeySuffix = (email, ip) => {
 }
 
 export const isAdminLoginLocked = async (email, ip) => {
-    await ConnectRedis()
+    await ConnectAdminRedis()
     const lockKey = `${LOGIN_LOCK_PREFIX}${getLockKeySuffix(email, ip)}`
-    const locked = await redisClient.get(lockKey)
+    const locked = await adminRedisClient.get(lockKey)
     return Boolean(locked)
 }
 
 export const recordAdminFailedLogin = async (email, ip) => {
-    await ConnectRedis()
+    await ConnectAdminRedis()
     const suffix = getLockKeySuffix(email, ip)
     const failKey = `${LOGIN_FAIL_PREFIX}${suffix}`
     const lockKey = `${LOGIN_LOCK_PREFIX}${suffix}`
 
-    const attempts = await redisClient.incr(failKey)
+    const attempts = await adminRedisClient.incr(failKey)
     if (attempts === 1) {
-        await redisClient.expire(failKey, LOGIN_LOCK_SECONDS)
+        await adminRedisClient.expire(failKey, LOGIN_LOCK_SECONDS)
     }
 
     let triggeredLock = false
     if (attempts >= MAX_FAILED_LOGINS) {
-        await redisClient.set(lockKey, "1", { EX: LOGIN_LOCK_SECONDS })
-        await redisClient.del(failKey)
+        await adminRedisClient.set(lockKey, "1", { EX: LOGIN_LOCK_SECONDS })
+        await adminRedisClient.del(failKey)
         triggeredLock = true
     }
 
@@ -53,13 +53,13 @@ export const recordAdminFailedLogin = async (email, ip) => {
 }
 
 export const clearAdminLoginFailures = async (email, ip) => {
-    await ConnectRedis()
+    await ConnectAdminRedis()
     const suffix = getLockKeySuffix(email, ip)
-    await redisClient.del([`${LOGIN_FAIL_PREFIX}${suffix}`, `${LOGIN_LOCK_PREFIX}${suffix}`])
+    await adminRedisClient.del([`${LOGIN_FAIL_PREFIX}${suffix}`, `${LOGIN_LOCK_PREFIX}${suffix}`])
 }
 
 export const createAdminSession = async ({ adminId, ip, userAgent }) => {
-    await ConnectRedis()
+    await ConnectAdminRedis()
     const sessionId = crypto.randomBytes(24).toString("hex")
     const csrfToken = crypto.randomBytes(24).toString("hex")
     const now = Date.now()
@@ -74,7 +74,7 @@ export const createAdminSession = async ({ adminId, ip, userAgent }) => {
         lastSeen: now
     }
 
-    await redisClient.set(`${SESSION_PREFIX}${sessionId}`, JSON.stringify(sessionData), {
+    await adminRedisClient.set(`${SESSION_PREFIX}${sessionId}`, JSON.stringify(sessionData), {
         EX: Math.floor(IDLE_TIMEOUT_MS / 1000)
     })
 
@@ -101,9 +101,9 @@ export const verifyAdminSessionToken = (token) => {
 }
 
 export const getAndTouchAdminSession = async (sessionId) => {
-    await ConnectRedis()
+    await ConnectAdminRedis()
     const key = `${SESSION_PREFIX}${sessionId}`
-    const raw = await redisClient.get(key)
+    const raw = await adminRedisClient.get(key)
     if (!raw) return null
 
     let session
@@ -115,11 +115,11 @@ export const getAndTouchAdminSession = async (sessionId) => {
 
     const now = Date.now()
     if (!session?.createdAt || now - session.createdAt > ABSOLUTE_MAX_MS) {
-        await redisClient.del(key)
+        await adminRedisClient.del(key)
         return null
     }
     if (!session?.lastSeen || now - session.lastSeen > IDLE_TIMEOUT_MS) {
-        await redisClient.del(key)
+        await adminRedisClient.del(key)
         return null
     }
 
@@ -127,15 +127,15 @@ export const getAndTouchAdminSession = async (sessionId) => {
     const ttlSec = Math.min(Math.floor(IDLE_TIMEOUT_MS / 1000), remainingAbsSec)
 
     session.lastSeen = now
-    await redisClient.set(key, JSON.stringify(session), { EX: ttlSec })
+    await adminRedisClient.set(key, JSON.stringify(session), { EX: ttlSec })
 
     return session
 }
 
 export const deleteAdminSession = async (sessionId) => {
     if (!sessionId) return
-    await ConnectRedis()
-    await redisClient.del(`${SESSION_PREFIX}${sessionId}`)
+    await ConnectAdminRedis()
+    await adminRedisClient.del(`${SESSION_PREFIX}${sessionId}`)
 }
 
 export const verifyCsrfToken = (sessionCsrf, headerCsrf) => {

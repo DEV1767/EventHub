@@ -6,6 +6,7 @@ import Expense from "../models/expense.models.js"
 import User from "../models/user.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import redisClient, { ConnectRedis } from "../config/redis.js"
+import adminRedisClient, { ConnectAdminRedis } from "../config/adminRedis.js"
 
 export const BLOCK_USER_PREFIX = "block:user:"
 
@@ -107,9 +108,9 @@ export const setUserBlockInRedis = async ({ userId, status, until = null, ref = 
 
 export const clearUserCache = async (userId) => {
     try {
-        await ConnectRedis()
-        if (redisClient.isOpen) {
-            await redisClient.del(`admin:usercache:${userId}`)
+        await ConnectAdminRedis()
+        if (adminRedisClient.isOpen) {
+            await adminRedisClient.del(`admin:usercache:${userId}`)
         }
     } catch {
         // ignore

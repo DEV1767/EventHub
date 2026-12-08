@@ -1,5 +1,5 @@
 import crypto from "crypto"
-import redisClient, { ConnectRedis } from "../config/redis.js"
+import adminRedisClient, { ConnectAdminRedis } from "../config/adminRedis.js"
 import { connectLogDb } from "../config/logDb.js"
 import { getEmailLogModel } from "../models/log/emailLog.model.js"
 import { getActionDefinition } from "../admin/actions.js"
@@ -102,21 +102,21 @@ const sendAdminDirectMail = async ({ to, subject, html, logType }) => {
 }
 
 const getDelAtomically = async (key) => {
-    if (typeof redisClient.getDel === "function") {
+    if (typeof adminRedisClient.getDel === "function") {
         try {
-            return await redisClient.getDel(key)
+            return await adminRedisClient.getDel(key)
         } catch {
             // Fall back to Lua if Redis server version lacks GETDEL
         }
     }
-    return await redisClient.eval(
+    return await adminRedisClient.eval(
         "local v = redis.call('get', KEYS[1]); if v then redis.call('del', KEYS[1]); end; return v",
         { keys: [key], arguments: [] }
     )
 }
 
 export const requestStepUpOtp = async ({ admin, action, target, req }) => {
-    await ConnectRedis()
+    await ConnectAdminRedis()
     const actionDef = getActionDefinition(action)
     if (!actionDef || !actionDef.requiresOtp) {
         const err = new Error("Action does not exist or does not support step-up OTP")
@@ -126,7 +126,7 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
 
     const adminIdStr = String(admin._id)
 
-    const isLocked = await redisClient.get(`${LOCKED_PREFIX}${adminIdStr}`)
+    const isLocked = await adminRedisClient.get(`${LOCKED_PREFIX}${adminIdStr}`)
     if (isLocked) {
         const err = new Error("Step-up verification is temporarily locked due to repeated failed attempts")
         err.statusCode = 429
@@ -134,7 +134,7 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
     }
 
     const cooldownKey = `${COOLDOWN_PREFIX}${adminIdStr}`
-    const cooldownHit = await redisClient.set(cooldownKey, "1", { NX: true, EX: RESEND_COOLDOWN_SECONDS })
+    const cooldownHit = await adminRedisClient.set(cooldownKey, "1", { NX: true, EX: RESEND_COOLDOWN_SECONDS })
     if (cooldownHit !== "OK") {
         const err = new Error(`Please wait ${RESEND_COOLDOWN_SECONDS} seconds before requesting another OTP`)
         err.statusCode = 429
@@ -142,9 +142,9 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
     }
 
     const reqCountKey = `${REQ_COUNT_PREFIX}${adminIdStr}`
-    const reqCount = await redisClient.incr(reqCountKey)
+    const reqCount = await adminRedisClient.incr(reqCountKey)
     if (reqCount === 1) {
-        await redisClient.expire(reqCountKey, REQ_WINDOW_SECONDS)
+        await adminRedisClient.expire(reqCountKey, REQ_WINDOW_SECONDS)
     }
     if (reqCount > MAX_OTP_REQUESTS_PER_15M) {
         const err = new Error("Step-up OTP request limit exceeded. Try again in 15 minutes.")
@@ -173,7 +173,7 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
         attempts: 0
     }
 
-    await redisClient.set(`${OTP_KEY_PREFIX}${stepUpId}`, JSON.stringify(record), {
+    await adminRedisClient.set(`${OTP_KEY_PREFIX}${stepUpId}`, JSON.stringify(record), {
         EX: OTP_TTL_SECONDS
     })
 
@@ -207,7 +207,7 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
     })
 
     if (!mailRes?.success) {
-        await redisClient.del(`${OTP_KEY_PREFIX}${stepUpId}`)
+        await adminRedisClient.del(`${OTP_KEY_PREFIX}${stepUpId}`)
         const err = new Error("Failed to send step-up OTP email")
         err.statusCode = 502
         throw err
@@ -233,10 +233,10 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
 }
 
 export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
-    await ConnectRedis()
+    await ConnectAdminRedis()
     const adminIdStr = String(admin._id)
 
-    const isLocked = await redisClient.get(`${LOCKED_PREFIX}${adminIdStr}`)
+    const isLocked = await adminRedisClient.get(`${LOCKED_PREFIX}${adminIdStr}`)
     if (isLocked) {
         const err = new Error("Step-up verification is locked for 15 minutes due to repeated failures")
         err.statusCode = 429
@@ -244,7 +244,7 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
     }
 
     const otpKey = `${OTP_KEY_PREFIX}${stepUpId}`
-    const raw = await redisClient.get(otpKey)
+    const raw = await adminRedisClient.get(otpKey)
     if (!raw) {
         await recordAuthOrSystemAudit({
             req,
@@ -275,17 +275,17 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
     if (!isMatch) {
         const nextAttempts = (Number(record.attempts) || 0) + 1
         if (nextAttempts >= MAX_OTP_ATTEMPTS) {
-            await redisClient.del(otpKey)
+            await adminRedisClient.del(otpKey)
 
             const destroyedKey = `${DESTROYED_PREFIX}${adminIdStr}`
-            const destroyedCount = await redisClient.incr(destroyedKey)
+            const destroyedCount = await adminRedisClient.incr(destroyedKey)
             if (destroyedCount === 1) {
-                await redisClient.expire(destroyedKey, DESTROYED_WINDOW_SECONDS)
+                await adminRedisClient.expire(destroyedKey, DESTROYED_WINDOW_SECONDS)
             }
 
             if (destroyedCount >= MAX_DESTROYED_OTPS) {
-                await redisClient.set(`${LOCKED_PREFIX}${adminIdStr}`, "1", { EX: STEPUP_LOCK_SECONDS })
-                await redisClient.del(destroyedKey)
+                await adminRedisClient.set(`${LOCKED_PREFIX}${adminIdStr}`, "1", { EX: STEPUP_LOCK_SECONDS })
+                await adminRedisClient.del(destroyedKey)
 
                 const alertEmail = (process.env.ADMIN_ALERT_EMAIL || process.env.ADMIN_OTP_EMAIL || "").trim()
                 if (alertEmail) {
@@ -314,9 +314,9 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
             throw err
         }
 
-        const remainingTtl = await redisClient.ttl(otpKey)
+        const remainingTtl = await adminRedisClient.ttl(otpKey)
         record.attempts = nextAttempts
-        await redisClient.set(otpKey, JSON.stringify(record), {
+        await adminRedisClient.set(otpKey, JSON.stringify(record), {
             EX: remainingTtl > 0 ? remainingTtl : OTP_TTL_SECONDS
         })
 
@@ -337,12 +337,12 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
     }
 
     // Success: destroy OTP and issue single-use 32-byte stepUpToken
-    await redisClient.del(otpKey)
+    await adminRedisClient.del(otpKey)
 
     const stepUpToken = crypto.randomBytes(32).toString("hex")
     const tokenHash = hashStepUpToken(stepUpToken)
 
-    await redisClient.set(
+    await adminRedisClient.set(
         `${TOKEN_KEY_PREFIX}${tokenHash}`,
         JSON.stringify({
             adminId: adminIdStr,
@@ -373,7 +373,7 @@ export const consumeStepUpToken = async ({ token, adminId, action, target }) => 
         return { ok: false, reason: "Missing step-up token" }
     }
 
-    await ConnectRedis()
+    await ConnectAdminRedis()
     const tokenHash = hashStepUpToken(token)
     const raw = await getDelAtomically(`${TOKEN_KEY_PREFIX}${tokenHash}`)
     if (!raw) {

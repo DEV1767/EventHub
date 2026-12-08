@@ -17,6 +17,12 @@ import asyncHandler from "../utils/asyncHandler.js"
 import { debouncedFlushBeforeRead, flushLogBuffer } from "../services/logFlush.service.js"
 import { LOG_BUFFER_KEY } from "../services/logBuffer.service.js"
 import { batchLookupUsers } from "../services/adminUserLookup.service.js"
+import {
+    getAdminCache,
+    invalidateAdminCacheByPrefix,
+    invalidateAllAdminCaches,
+    setAdminCache
+} from "../services/adminCache.service.js"
 import { computePercentiles, createEmptyBuckets, mergeBuckets } from "../utils/histogram.js"
 import { hashTarget, withAudit } from "../services/audit.service.js"
 import { recordEmailQueued } from "../services/emailLog.service.js"
@@ -114,15 +120,22 @@ const buildMongoFilterFromNormalized = (norm) => {
 
 export const getAdminOverview = asyncHandler(async (req, res) => {
     const range = parseRange(req.query.range, "1h")
-    const cacheKey = `admin:cache:overview:${range.key}`
+    const forceRefresh = req.query.refresh === "true"
+    const cacheKey = `admin:cache:monitor:overview:${range.key}`
 
-    await ConnectRedis()
-    const cached = await redisClient.get(cacheKey).catch(() => null)
-    if (cached) {
-        return res.status(200).json(new ApiResponse(200, JSON.parse(cached), "Admin overview fetched from cache"))
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Admin overview fetched from cache"))
+        }
     }
 
-    await debouncedFlushBeforeRead()
+    await ConnectRedis()
+    if (forceRefresh) {
+        await flushLogBuffer({ maxBatches: 10, batchSize: 500 })
+    } else {
+        await debouncedFlushBeforeRead()
+    }
     await connectLogDb()
     const Metrics1Min = getMetrics1MinModel()
 
@@ -229,7 +242,7 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
         }
     }
 
-    await redisClient.set(cacheKey, JSON.stringify(payload), { EX: 10 }).catch(() => {})
+    await setAdminCache(cacheKey, payload)
 
     return res.status(200).json(new ApiResponse(200, payload, "Admin overview fetched successfully"))
 })
@@ -237,15 +250,21 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
 export const getAdminEndpoints = asyncHandler(async (req, res) => {
     const range = parseRange(req.query.range, "1h")
     const sortBy = String(req.query.sort || "errorRate")
-    const cacheKey = `admin:cache:endpoints:${range.key}:${sortBy}`
+    const forceRefresh = req.query.refresh === "true"
+    const cacheKey = `admin:cache:monitor:endpoints:${range.key}:${sortBy}`
 
-    await ConnectRedis()
-    const cached = await redisClient.get(cacheKey).catch(() => null)
-    if (cached) {
-        return res.status(200).json(new ApiResponse(200, JSON.parse(cached), "Endpoints fetched from cache"))
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Endpoints fetched from cache"))
+        }
     }
 
-    await debouncedFlushBeforeRead()
+    if (forceRefresh) {
+        await flushLogBuffer({ maxBatches: 10, batchSize: 500 })
+    } else {
+        await debouncedFlushBeforeRead()
+    }
     await connectLogDb()
     const Metrics1Min = getMetrics1MinModel()
     const ErrorGroup = getErrorGroupModel()
@@ -344,18 +363,32 @@ export const getAdminEndpoints = asyncHandler(async (req, res) => {
         endpoints
     }
 
-    await redisClient.set(cacheKey, JSON.stringify(payload), { EX: 10 }).catch(() => {})
+    await setAdminCache(cacheKey, payload)
 
     return res.status(200).json(new ApiResponse(200, payload, "Admin endpoints fetched successfully"))
 })
 
 export const getAdminErrorGroups = asyncHandler(async (req, res) => {
-    await debouncedFlushBeforeRead()
+    const { range = "24h", category = "", resolved = "all", refresh } = req.query
+    const parsedRange = parseRange(range, "24h")
+    const forceRefresh = refresh === "true"
+    const cacheKey = `admin:cache:monitor:errgroups:${parsedRange.key}:${category}:${resolved}`
+
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Error groups fetched from cache"))
+        }
+    }
+
+    if (forceRefresh) {
+        await flushLogBuffer({ maxBatches: 10, batchSize: 500 })
+    } else {
+        await debouncedFlushBeforeRead()
+    }
     await connectLogDb()
     const ErrorGroup = getErrorGroupModel()
 
-    const { range = "24h", category, resolved } = req.query
-    const parsedRange = parseRange(range, "24h")
     const filter = { lastSeen: { $gte: parsedRange.since } }
 
     if (category) filter.category = String(category).trim()
@@ -367,24 +400,19 @@ export const getAdminErrorGroups = asyncHandler(async (req, res) => {
         .limit(100)
         .lean()
 
+    const payload = {
+        range: parsedRange.key,
+        dataAsOf: new Date().toISOString(),
+        groups
+    }
+    await setAdminCache(cacheKey, payload)
+
     return res.status(200).json(
-        new ApiResponse(
-            200,
-            {
-                range: parsedRange.key,
-                dataAsOf: new Date().toISOString(),
-                groups
-            },
-            "Error groups fetched successfully"
-        )
+        new ApiResponse(200, payload, "Error groups fetched successfully")
     )
 })
 
 export const getAdminLogs = asyncHandler(async (req, res) => {
-    await debouncedFlushBeforeRead()
-    await connectLogDb()
-    const RequestLog = getRequestLogModel()
-
     const {
         requestId,
         route,
@@ -397,8 +425,26 @@ export const getAdminLogs = asyncHandler(async (req, res) => {
         to,
         cursor,
         limit = 25,
-        scope = "app"
+        scope = "app",
+        refresh
     } = req.query
+
+    const forceRefresh = refresh === "true"
+    const cacheKey = `admin:cache:monitor:logs:${JSON.stringify({ requestId, route, status, category, userId, eventId, ip, from, to, cursor, limit, scope })}`
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Logs fetched from cache"))
+        }
+    }
+
+    if (forceRefresh) {
+        await flushLogBuffer({ maxBatches: 10, batchSize: 500 })
+    } else {
+        await debouncedFlushBeforeRead()
+    }
+    await connectLogDb()
+    const RequestLog = getRequestLogModel()
 
     const limitNum = Math.max(1, Math.min(50, parseInt(limit, 10) || 25))
     const filter = {}
@@ -470,17 +516,16 @@ export const getAdminLogs = asyncHandler(async (req, res) => {
                     : null
     }))
 
+    const payload = {
+        dataAsOf: new Date().toISOString(),
+        items: enriched,
+        nextCursor,
+        hasMore
+    }
+    await setAdminCache(cacheKey, payload)
+
     return res.status(200).json(
-        new ApiResponse(
-            200,
-            {
-                dataAsOf: new Date().toISOString(),
-                items: enriched,
-                nextCursor,
-                hasMore
-            },
-            "Logs fetched successfully"
-        )
+        new ApiResponse(200, payload, "Logs fetched successfully")
     )
 })
 
@@ -551,12 +596,22 @@ export const getAdminLogDetail = asyncHandler(async (req, res) => {
 })
 
 export const getAdminEmails = asyncHandler(async (req, res) => {
+    const { range = "24h", status = "", type = "", limit = 50, refresh } = req.query
+    const parsedRange = parseRange(range, "24h")
+    const forceRefresh = refresh === "true"
+    const cacheKey = `admin:cache:monitor:emails:${parsedRange.key}:${status}:${type}:${limit}`
+
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Email stats and logs fetched from cache"))
+        }
+    }
+
     await connectLogDb()
     await ConnectRedis()
     const EmailLog = getEmailLogModel()
 
-    const { range = "24h", status, type, limit = 50 } = req.query
-    const parsedRange = parseRange(range, "24h")
     const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 50))
 
     const filter = { timestamp: { $gte: parsedRange.since } }
@@ -570,24 +625,22 @@ export const getAdminEmails = asyncHandler(async (req, res) => {
     ])
 
     const dailyLimit = Number(process.env.EMAIL_DAILY_LIMIT) || 300
+    const payload = {
+        dataAsOf: new Date().toISOString(),
+        range: parsedRange.key,
+        today: {
+            sent: Number(dailyHash?.["total:sent"] || 0),
+            failed: Number(dailyHash?.["total:failed"] || 0),
+            retried: Number(dailyHash?.["total:retried"] || 0),
+            queued: Number(dailyHash?.["total:queued"] || 0),
+            dailyLimit
+        },
+        items
+    }
+    await setAdminCache(cacheKey, payload)
 
     return res.status(200).json(
-        new ApiResponse(
-            200,
-            {
-                dataAsOf: new Date().toISOString(),
-                range: parsedRange.key,
-                today: {
-                    sent: Number(dailyHash?.["total:sent"] || 0),
-                    failed: Number(dailyHash?.["total:failed"] || 0),
-                    retried: Number(dailyHash?.["total:retried"] || 0),
-                    queued: Number(dailyHash?.["total:queued"] || 0),
-                    dailyLimit
-                },
-                items
-            },
-            "Email stats and logs fetched successfully"
-        )
+        new ApiResponse(200, payload, "Email stats and logs fetched successfully")
     )
 })
 
@@ -699,6 +752,7 @@ export const resendAdminEmail = asyncHandler(async (req, res) => {
         getAfter: async (resData) => resData
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:monitor:")
     return res.status(200).json(new ApiResponse(200, result, "Notification email re-queued successfully"))
 })
 
@@ -724,6 +778,7 @@ export const deleteSingleLog = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:monitor:")
     return res.status(200).json(new ApiResponse(200, result, "Request log deleted"))
 })
 
@@ -753,6 +808,7 @@ export const pinLog = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:monitor:")
     return res.status(200).json(new ApiResponse(200, result, "Request log pinned permanently"))
 })
 
@@ -784,6 +840,7 @@ export const unpinLog = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:monitor:")
     return res.status(200).json(new ApiResponse(200, result, "Request log unpinned"))
 })
 
@@ -813,6 +870,7 @@ const toggleErrorGroupResolve = async (req, res, resolved) => {
         getAfter: async (doc) => ({ fingerprint: doc.fingerprint, resolved: doc.resolved })
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:monitor:")
     return res.status(200).json(
         new ApiResponse(200, result, `Error group ${resolved ? "resolved" : "reopened"}`)
     )
@@ -903,6 +961,7 @@ export const deleteLogsByFilter = asyncHandler(async (req, res) => {
                 }
             }
         )
+        await invalidateAdminCacheByPrefix("admin:cache:monitor:")
         return res.status(200).json(
             new ApiResponse(
                 200,
@@ -926,6 +985,7 @@ export const deleteLogsByFilter = asyncHandler(async (req, res) => {
         { EX: LOG_JOB_TTL_SEC }
     )
 
+    await invalidateAdminCacheByPrefix("admin:cache:monitor:")
     return res.status(200).json(
         new ApiResponse(
             200,
@@ -976,6 +1036,7 @@ export const clearAllLogs = asyncHandler(async (req, res) => {
                 }
             }
         )
+        await invalidateAdminCacheByPrefix("admin:cache:monitor:")
         return res.status(200).json(
             new ApiResponse(
                 200,
@@ -999,6 +1060,7 @@ export const clearAllLogs = asyncHandler(async (req, res) => {
         { EX: LOG_JOB_TTL_SEC }
     )
 
+    await invalidateAdminCacheByPrefix("admin:cache:monitor:")
     return res.status(200).json(
         new ApiResponse(
             200,
@@ -1054,6 +1116,7 @@ export const continueLogDeleteJob = asyncHandler(async (req, res) => {
                 }
             )
         }
+        await invalidateAdminCacheByPrefix("admin:cache:monitor:")
         return res.status(200).json(
             new ApiResponse(
                 200,
@@ -1066,11 +1129,30 @@ export const continueLogDeleteJob = asyncHandler(async (req, res) => {
     job.deleted = totalDeleted
     await redisClient.set(key, JSON.stringify(job), { EX: LOG_JOB_TTL_SEC })
 
+    await invalidateAdminCacheByPrefix("admin:cache:monitor:")
     return res.status(200).json(
         new ApiResponse(
             200,
             { deleted: totalDeleted, remaining: slice.remaining, jobId, done: false },
             "Log delete job slice completed; continue again"
+        )
+    )
+})
+
+export const refreshAdminCacheHandler = asyncHandler(async (req, res) => {
+    const [flushResult, clearedKeys] = await Promise.all([
+        flushLogBuffer({ maxBatches: 10, batchSize: 500 }),
+        invalidateAllAdminCaches()
+    ])
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                flushed: flushResult?.flushed || 0,
+                clearedKeys,
+                refreshedAt: new Date().toISOString()
+            },
+            "Admin cache cleared and logs flushed"
         )
     )
 })
@@ -1091,5 +1173,6 @@ export default {
     unresolveErrorGroup,
     deleteLogsByFilter,
     clearAllLogs,
-    continueLogDeleteJob
+    continueLogDeleteJob,
+    refreshAdminCacheHandler
 }

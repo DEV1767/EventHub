@@ -1,6 +1,6 @@
 import mongoose from "mongoose"
 import User from "../models/user.models.js"
-import redisClient, { ConnectRedis } from "../config/redis.js"
+import adminRedisClient, { ConnectAdminRedis } from "../config/adminRedis.js"
 
 const USER_CACHE_PREFIX = "admin:usercache:"
 const USER_CACHE_TTL_SEC = 60
@@ -19,10 +19,10 @@ export const batchLookupUsers = async (rawUserIds = []) => {
 
     const missingIds = []
     try {
-        await ConnectRedis()
-        if (redisClient.isOpen) {
+        await ConnectAdminRedis()
+        if (adminRedisClient.isOpen) {
             const keys = validIds.map((id) => `${USER_CACHE_PREFIX}${id}`)
-            const cachedValues = await redisClient.mGet(keys)
+            const cachedValues = await adminRedisClient.mGet(keys)
             validIds.forEach((id, idx) => {
                 const raw = cachedValues?.[idx]
                 if (raw) {
@@ -49,7 +49,7 @@ export const batchLookupUsers = async (rawUserIds = []) => {
             .lean()
 
         const foundById = new Map(users.map((u) => [String(u._id), u]))
-        const multi = redisClient.isOpen ? redisClient.multi() : null
+        const multi = adminRedisClient.isOpen ? adminRedisClient.multi() : null
 
         for (const id of missingIds) {
             const userDoc = foundById.get(id)

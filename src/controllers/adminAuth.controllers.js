@@ -16,6 +16,7 @@ import { requestStepUpOtp, verifyStepUpOtp } from "../services/stepUp.service.js
 import { recordAuthOrSystemAudit, withAudit } from "../services/audit.service.js"
 import { connectLogDb } from "../config/logDb.js"
 import { getAdminAuditModel } from "../models/log/adminAudit.model.js"
+import { getAdminCache, setAdminCache } from "../services/adminCache.service.js"
 
 const adminCookieOptions = () => {
     const isProd = process.env.NODE_ENV === "production" || process.env.ADMIN_COOKIE_SECURE === "true"
@@ -218,9 +219,6 @@ export const verifyStepUp = asyncHandler(async (req, res) => {
 })
 
 export const getAdminAuditLogs = asyncHandler(async (req, res) => {
-    await connectLogDb()
-    const AdminAudit = getAdminAuditModel()
-
     const {
         page = 1,
         limit = 25,
@@ -231,8 +229,21 @@ export const getAdminAuditLogs = asyncHandler(async (req, res) => {
         targetId,
         status,
         from,
-        to
+        to,
+        refresh
     } = req.query
+
+    const forceRefresh = refresh === "true"
+    const cacheKey = `admin:cache:audit:${JSON.stringify({ page, limit, adminId, adminEmail, action, targetType, targetId, status, from, to })}`
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Admin audit logs fetched from cache"))
+        }
+    }
+
+    await connectLogDb()
+    const AdminAudit = getAdminAuditModel()
 
     const pageNum = Math.max(1, parseInt(page, 10) || 1)
     const limitNum = Math.max(1, Math.min(50, parseInt(limit, 10) || 25))
@@ -275,20 +286,20 @@ export const getAdminAuditLogs = asyncHandler(async (req, res) => {
         }
     })
 
+    const payload = {
+        dataAsOf: new Date().toISOString(),
+        items: enriched,
+        pagination: {
+            page: pageNum,
+            limit: limitNum,
+            totalItems: total,
+            totalPages: Math.ceil(total / limitNum)
+        }
+    }
+    await setAdminCache(cacheKey, payload, 20)
+
     return res.status(200).json(
-        new ApiResponse(
-            200,
-            {
-                items: enriched,
-                pagination: {
-                    page: pageNum,
-                    limit: limitNum,
-                    totalItems: total,
-                    totalPages: Math.ceil(total / limitNum)
-                }
-            },
-            "Admin audit logs fetched successfully"
-        )
+        new ApiResponse(200, payload, "Admin audit logs fetched successfully")
     )
 })
 

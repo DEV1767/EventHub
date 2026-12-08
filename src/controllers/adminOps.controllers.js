@@ -22,6 +22,7 @@ import {
     invalidateOpsSnapshot
 } from "../services/opsConfig.service.js"
 import { clearUserCache, generateStatusRef, setUserBlockInRedis } from "../services/adminManagement.service.js"
+import { getAdminCache, setAdminCache, invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
 
 const getUtcDayKey = (d = new Date()) =>
     `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`
@@ -50,6 +51,15 @@ export const getPublicSystemStatus = asyncHandler(async (req, res) => {
 })
 
 export const getLiveOpsDashboard = asyncHandler(async (req, res) => {
+    const forceRefresh = req.query.refresh === "true"
+    const cacheKey = "admin:cache:ops:live"
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "Live ops data fetched"))
+        }
+    }
+
     await ConnectRedis()
     await connectLogDb()
 
@@ -106,40 +116,40 @@ export const getLiveOpsDashboard = asyncHandler(async (req, res) => {
         }
     }
 
-    return res.status(200).json(
-        new ApiResponse(
-            200,
-            {
-                dataAsOf: now.toISOString(),
-                registrationsThisHour: Number(regThisHour || 0),
-                activeUsers5m: Number(activeUsers5m || 0),
-                endpointHealth: {
-                    register: {
-                        count: regTotal,
-                        errorRate: regTotal > 0 ? Number(((regErr / regTotal) * 100).toFixed(2)) : 0,
-                        ...computePercentiles(regBuckets)
-                    },
-                    payment: {
-                        count: payTotal,
-                        errorRate: payTotal > 0 ? Number(((payErr / payTotal) * 100).toFixed(2)) : 0,
-                        ...computePercentiles(payBuckets)
-                    }
-                },
-                rateLimitHits: {
-                    topUsers: topRateLimitUsers,
-                    topIps: topRateLimitIps
-                },
-                needsReview: needsReviewUsers,
-                switches: snapshot.switches,
-                bans: Array.from(snapshot.bans.entries()).map(([ip, info]) => ({ ip, ...info })),
-                whitelist: {
-                    ips: Array.from(snapshot.whitelistIps),
-                    users: Array.from(snapshot.whitelistUsers)
-                },
-                recentAlerts
+    const payload = {
+        dataAsOf: now.toISOString(),
+        registrationsThisHour: Number(regThisHour || 0),
+        activeUsers5m: Number(activeUsers5m || 0),
+        endpointHealth: {
+            register: {
+                count: regTotal,
+                errorRate: regTotal > 0 ? Number(((regErr / regTotal) * 100).toFixed(2)) : 0,
+                ...computePercentiles(regBuckets)
             },
-            "Live ops data fetched"
-        )
+            payment: {
+                count: payTotal,
+                errorRate: payTotal > 0 ? Number(((payErr / payTotal) * 100).toFixed(2)) : 0,
+                ...computePercentiles(payBuckets)
+            }
+        },
+        rateLimitHits: {
+            topUsers: topRateLimitUsers,
+            topIps: topRateLimitIps
+        },
+        needsReview: needsReviewUsers,
+        switches: snapshot.switches,
+        bans: Array.from(snapshot.bans.entries()).map(([ip, info]) => ({ ip, ...info })),
+        whitelist: {
+            ips: Array.from(snapshot.whitelistIps),
+            users: Array.from(snapshot.whitelistUsers)
+        },
+        recentAlerts
+    }
+
+    await setAdminCache(cacheKey, payload, 15)
+
+    return res.status(200).json(
+        new ApiResponse(200, payload, "Live ops data fetched")
     )
 })
 
@@ -181,6 +191,7 @@ export const updateRateLimitConfig = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
     return res.status(200).json(new ApiResponse(200, { limiter, config: result, auditId }, "Rate limit config updated"))
 })
 
@@ -207,6 +218,7 @@ export const addWhitelistEntry = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Added to whitelist"))
 })
 
@@ -233,6 +245,7 @@ export const removeWhitelistEntry = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Removed from whitelist"))
 })
 
@@ -265,6 +278,7 @@ export const banIpAddress = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "IP banned"))
 })
 
@@ -290,6 +304,7 @@ export const unblockIpAddress = asyncHandler(async (req, res) => {
         getAfter: async (r) => r
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "IP unblocked"))
 })
 
@@ -360,6 +375,7 @@ export const resolveNeedsReviewUser = asyncHandler(async (req, res) => {
         getAfter: async (u) => u
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
     return res.status(200).json(new ApiResponse(200, { user: result, auditId }, "Review resolved"))
 })
 
@@ -403,6 +419,7 @@ export const toggleSwitchesHandler = asyncHandler(async (req, res) => {
         getAfter: async (s) => s
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
     return res.status(200).json(new ApiResponse(200, { switches: result, auditId }, "System switches updated"))
 })
 
@@ -451,6 +468,7 @@ export const updateAlertThresholds = asyncHandler(async (req, res) => {
         getAfter: async (a) => a
     })
 
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
     return res.status(200).json(new ApiResponse(200, { thresholds: result, auditId }, "Alert thresholds updated"))
 })
 

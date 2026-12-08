@@ -1,5 +1,5 @@
 import cors from "cors"
-import redisClient, { ConnectRedis } from "../config/redis.js"
+import adminRedisClient, { ConnectAdminRedis } from "../config/adminRedis.js"
 import Admin from "../models/admin.model.js"
 import { ApiError } from "../utils/apiHandler.js"
 import { extractClientIp } from "../utils/logSanitizer.js"
@@ -71,14 +71,14 @@ export const adminIpAllowlist = (req, res, next) => {
 const createRedisFixedWindowLimiter = ({ prefix, maxRequests, windowSeconds, getKey, message }) => {
     return async (req, res, next) => {
         try {
-            await ConnectRedis()
+            await ConnectAdminRedis()
             const identifier = getKey(req)
             const bucket = Math.floor(Date.now() / (windowSeconds * 1000))
             const key = `${prefix}:${identifier}:${bucket}`
 
-            const count = await redisClient.incr(key)
+            const count = await adminRedisClient.incr(key)
             if (count === 1) {
-                await redisClient.expire(key, windowSeconds + 5)
+                await adminRedisClient.expire(key, windowSeconds + 5)
             }
 
             res.setHeader("RateLimit-Limit", String(maxRequests))
