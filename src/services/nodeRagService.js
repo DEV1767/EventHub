@@ -1,4 +1,5 @@
 import { createLangSmithTrace } from "../utils/langsmith.js"
+import { timed } from "../utils/requestContext.js"
 import { recordGroqRateLimitHeaders } from "./aiTelemetry.service.js"
 
 const INJECTION_PATTERNS = [
@@ -213,12 +214,15 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
     const targetEvent = event || eventsList[0] || { _id: "all", title: "Campus Events" }
     const isMultiEvent = !event && eventsList.length > 0
     const eventIdStr = String(targetEvent._id || "all")
-    const modelName = process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b"
+    const primaryModel = (process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b").trim()
+    const fallbackModel = (process.env.GROQ_FALLBACK_MODEL || "openai/gpt-oss-120b").trim()
+    const secondaryFallback = (process.env.GROQ_FALLBACK_MODEL_2 || "qwen/qwen3.8-27b").trim()
+    const candidateModels = Array.from(new Set([primaryModel, fallbackModel, secondaryFallback].filter(Boolean)))
     const trace = createLangSmithTrace({
         name: "eventhub_node_rag",
         runType: "chain",
         inputs: { eventId: eventIdStr, eventTitle: targetEvent.title || "", query: guard.query },
-        tags: ["rag", "node-rag", modelName],
+        tags: ["rag", "node-rag", primaryModel],
         metadata: { eventId: eventIdStr, eventTitle: targetEvent.title || "", isMultiEvent }
     })
 
@@ -307,45 +311,74 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
             { role: "system", content: systemPrompt },
             { role: "user", content: `<context>\n${safeContext}\n</context>\n\n<user_query>\n${safeQuery}\n</user_query>` }
         ]
-        const llmSpan = trace.startChild({
-            name: modelName,
-            runType: "llm",
-            inputs: { messages: llmMessages },
-            metadata: { ls_provider: "groq", ls_model_name: modelName }
-        })
 
-        const response = await timed("gemini", () => fetch("https://api.groq.com/openai/v1/chat/completions", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${groqKey}`
-            },
-            body: JSON.stringify({
-                model: modelName,
-                temperature: 0.1,
-                max_tokens: 1024,
-                reasoning_effort: "low",
-                messages: llmMessages
-            }),
-            signal: AbortSignal.timeout(12000)
-        }))
+        let rawAnswer = ""
+        let usage = {}
+        let activeModel = primaryModel
+        let lastModelError = null
 
-        if (!response.ok) {
-            const errBody = await response.text()
-            llmSpan.finish({ error: `Groq API error (${response.status}): ${errBody}` })
-            throw new Error(`Groq API error (${response.status}): ${errBody}`)
+        for (const candidateModel of candidateModels) {
+            activeModel = candidateModel
+            const llmSpan = trace.startChild({
+                name: candidateModel,
+                runType: "llm",
+                inputs: { messages: llmMessages },
+                metadata: { ls_provider: "groq", ls_model_name: candidateModel, isFallback: candidateModel !== primaryModel }
+            })
+
+            try {
+                const payloadBody = {
+                    model: candidateModel,
+                    temperature: 0.1,
+                    max_tokens: 1024,
+                    messages: llmMessages
+                }
+                if (/gpt-oss|qwen|deepseek/i.test(candidateModel)) {
+                    payloadBody.reasoning_effort = "low"
+                }
+
+                const response = await timed("gemini", () => fetch("https://api.groq.com/openai/v1/chat/completions", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Authorization: `Bearer ${groqKey}`
+                    },
+                    body: JSON.stringify(payloadBody),
+                    signal: AbortSignal.timeout(12000)
+                }))
+
+                if (!response.ok) {
+                    const errBody = await response.text()
+                    throw new Error(`Groq API error (${response.status}): ${errBody}`)
+                }
+
+                recordGroqRateLimitHeaders(response.headers, candidateModel).catch(() => {})
+                const completion = await response.json()
+                const answerText = completion?.choices?.[0]?.message?.content?.trim() || ""
+                const tokenUsage = completion?.usage || {}
+                llmSpan.finish({
+                    outputs: { answer: answerText },
+                    extra: completion?.usage ? { metadata: { token_usage: completion.usage } } : null
+                })
+
+                if (!answerText) {
+                    throw new Error(`Empty response from Groq model '${candidateModel}'`)
+                }
+
+                rawAnswer = answerText
+                usage = tokenUsage
+                break
+            } catch (candidateErr) {
+                lastModelError = candidateErr
+                llmSpan.finish({ error: candidateErr?.message || "Groq call failed" })
+                console.warn(`[RAG_LLM] Model '${candidateModel}' failed: ${candidateErr?.message}`)
+            }
         }
 
-        recordGroqRateLimitHeaders(response.headers, modelName).catch(() => {})
-        const completion = await response.json()
-        const rawAnswer = completion?.choices?.[0]?.message?.content?.trim()
-        const usage = completion?.usage || {}
-        llmSpan.finish({
-            outputs: { answer: rawAnswer || "" },
-            extra: completion?.usage ? { metadata: { token_usage: completion.usage } } : null
-        })
-
         if (!rawAnswer) {
+            if (lastModelError) {
+                throw lastModelError
+            }
             trace.finish({ outputs: { answer: "" } })
             return null
         }
@@ -365,7 +398,8 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
                 status: "success",
                 source: "node-rag",
                 provider: "groq",
-                model: modelName,
+                model: activeModel,
+                fallbackUsed: activeModel !== primaryModel,
                 promptTokens: Number(usage.prompt_tokens || 0),
                 completionTokens: Number(usage.completion_tokens || 0),
                 totalTokens: Number(usage.total_tokens || 0),

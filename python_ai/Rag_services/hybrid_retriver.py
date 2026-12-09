@@ -78,11 +78,24 @@ class AdvanceEventRAG:
             base_retriever=self.ensemble_retriever
         )
 
+        primary_model = os.getenv("GROQ_RAG_MODEL", "openai/gpt-oss-20b")
+        fallback_model = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-120b")
+
         self.llm = ChatGroq(
-            model="openai/gpt-oss-20b",
+            model=primary_model,
             temperature=0.1,
             max_tokens=512,
             model_kwargs={"extra_body": {"reasoning_effort": "low"}}
+        )
+        self.fallback_llm = (
+            ChatGroq(
+                model=fallback_model,
+                temperature=0.1,
+                max_tokens=512,
+                model_kwargs={"extra_body": {"reasoning_effort": "low"}}
+            )
+            if fallback_model and fallback_model != primary_model
+            else None
         )
 
     @classmethod
@@ -171,13 +184,17 @@ class AdvanceEventRAG:
 
         system_msg = EVENT_RAG_PROMPT_TEMPLATE.format(event_title=event_title)
         human_msg = f"<context>\n{safe_context}\n</context>\n\n<user_query>\n{safe_query}\n</user_query>"
-        raw_msg = self.llm.invoke(
-            [
-                SystemMessage(content=system_msg),
-                HumanMessage(content=human_msg)
-            ],
-            config=trace_config
-        )
+        messages = [
+            SystemMessage(content=system_msg),
+            HumanMessage(content=human_msg)
+        ]
+        try:
+            raw_msg = self.llm.invoke(messages, config=trace_config)
+        except Exception as primary_err:
+            if not self.fallback_llm:
+                raise primary_err
+            ai_logger.info("RAG_FALLBACK_LLM", f"Primary LLM failed ({primary_err}); retrying with fallback LLM")
+            raw_msg = self.fallback_llm.invoke(messages, config=trace_config)
         raw_answer = raw_msg.content if hasattr(raw_msg, "content") else str(raw_msg)
 
         return GuardrailEngine.mask_pii_output(raw_answer)
