@@ -29,7 +29,7 @@ export const getAiLimitsConfig = () => {
     }
     return {
         model: (process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b").trim(),
-        dailyTokenLimit: parseLimit(process.env.LLM_DAILY_TOKEN_LIMIT, 500000),
+        dailyTokenLimit: parseLimit(process.env.LLM_DAILY_TOKEN_LIMIT, 200000),
         dailyCallLimit: parseLimit(process.env.LLM_DAILY_CALL_LIMIT, 1000),
         tpmLimit: parseLimit(process.env.LLM_TPM_LIMIT, 8000),
         rpmLimit: parseLimit(process.env.LLM_RPM_LIMIT, 30)
