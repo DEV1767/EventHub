@@ -26,7 +26,9 @@ export const DEFAULT_SWITCHES = {
     razorpayEnabled: true,
     aiEnabled: true,
     uploadsEnabled: true,
-    pausedEventIds: []
+    pausedEventIds: [],
+    loggingMode: "errors_only",
+    loggingUntil: null
 }
 
 export const DEFAULT_ALERT_CONFIG = {
@@ -119,13 +121,20 @@ export const getOpsSnapshot = async (forceRefresh = false) => {
             }
         }
 
+        const rawUntil = rawSwitches.loggingUntil ? Number(rawSwitches.loggingUntil) : null
+        const validUntil = Number.isFinite(rawUntil) && rawUntil > 0 ? rawUntil : null
+        const activeFullLogging =
+            rawSwitches.loggingMode === "full" && (!validUntil || validUntil > now)
+
         const switches = {
             maintenance: rawSwitches.maintenance === "true",
             maintenanceMessage: rawSwitches.maintenanceMessage || "",
             razorpayEnabled: rawSwitches.razorpayEnabled !== "false",
             aiEnabled: rawSwitches.aiEnabled !== "false",
             uploadsEnabled: rawSwitches.uploadsEnabled !== "false",
-            pausedEventIds
+            pausedEventIds,
+            loggingMode: activeFullLogging ? "full" : "errors_only",
+            loggingUntil: activeFullLogging ? validUntil : null
         }
 
         const bans = new Map()
@@ -163,6 +172,17 @@ export const getOpsSnapshot = async (forceRefresh = false) => {
     }
 }
 
+export const getEffectiveLoggingState = () => {
+    const switches = cachedSnapshot?.switches || DEFAULT_SWITCHES
+    const now = Date.now()
+    const until = switches.loggingUntil ? Number(switches.loggingUntil) : null
+    const isFull = switches.loggingMode === "full" && (!until || until > now)
+    return {
+        mode: isFull ? "full" : "errors_only",
+        loggingUntil: isFull ? until : null
+    }
+}
+
 export default {
     CONFIG_RATELIMITS_KEY,
     CONFIG_SWITCHES_KEY,
@@ -175,5 +195,6 @@ export default {
     DEFAULT_ALERT_CONFIG,
     getReliableClientIp,
     invalidateOpsSnapshot,
-    getOpsSnapshot
+    getOpsSnapshot,
+    getEffectiveLoggingState
 }

@@ -8,6 +8,7 @@ import {
     maskSensitiveText
 } from "../utils/logSanitizer.js"
 import { createInitialTimings } from "../utils/requestContext.js"
+import { getEffectiveLoggingState } from "../services/opsConfig.service.js"
 
 export const requestLogger = (req, res, next) => {
     const method = (req.method || "").toUpperCase()
@@ -27,6 +28,11 @@ export const requestLogger = (req, res, next) => {
 
             const status = res.statusCode || 200
             const isError = status >= 400
+            const { mode: loggingMode } = getEffectiveLoggingState()
+            if (loggingMode !== "full" && !isError) {
+                return
+            }
+
             const durationMs = Math.max(0, Number((performance.now() - startTime).toFixed(2)))
             const requestId = req.requestId || res.locals.requestId || crypto.randomUUID()
             const timings = req._timings || createInitialTimings()

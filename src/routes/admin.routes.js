@@ -23,9 +23,11 @@ import {
     unresolveErrorGroup,
     deleteLogsByFilter,
     clearAllLogs,
+    purgeLogsDatabase,
     continueLogDeleteJob,
     normalizeLogDeleteFilter,
     getAdminAiLogs,
+    testAdminRagHealth,
     refreshAdminCacheHandler
 } from "../controllers/adminMonitor.controllers.js"
 import {
@@ -98,6 +100,7 @@ router.post("/error-groups/:id/unresolve", adminAuth, adminSessionRateLimiter, u
 
 router.get("/emails", adminAuth, adminSessionRateLimiter, getAdminEmails)
 router.get("/ai-logs", adminAuth, adminSessionRateLimiter, getAdminAiLogs)
+router.post("/ai-logs/test-rag", adminAuth, adminSessionRateLimiter, testAdminRagHealth)
 router.post("/emails/:emailLogId/resend", adminAuth, adminSessionRateLimiter, resendAdminEmail)
 
 router.get("/logs", adminAuth, adminSessionRateLimiter, getAdminLogs)
@@ -126,6 +129,7 @@ router.post(
     })),
     clearAllLogs
 )
+router.post("/logs/purge-db", adminAuth, adminSessionRateLimiter, purgeLogsDatabase)
 router.post("/logs/jobs/:jobId/continue", adminAuth, adminSessionRateLimiter, continueLogDeleteJob)
 
 // Phase 5: Live Ops, Rate Limits, Bans, Whitelist, Switches & Alerts

@@ -6,7 +6,15 @@ import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
-import { generateNodeRagAnswer, guardRagInput, resolveConversationalSmallTalk } from "../services/nodeRagService.js"
+import {
+    checkRagInfrastructureHealth,
+    generateNodeRagAnswer,
+    getCachedRagAnswer,
+    guardRagInput,
+    invalidateEventRagCache,
+    resolveConversationalSmallTalk,
+    setCachedRagAnswer
+} from "../services/nodeRagService.js"
 import { createLangSmithTrace } from "../utils/langsmith.js"
 import { extractPdfTextChunks } from "../utils/pdfTextExtractor.js"
 import { checkAndConsumeLlmRpmSlot, estimateTokenCount, recordAiQuery } from "../services/aiTelemetry.service.js"
@@ -324,6 +332,36 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         )
     }
 
+    const cacheScopeId = eventId && eventId !== "all" ? String(eventId) : "all"
+    const cachedRag = await getCachedRagAnswer({ eventId: cacheScopeId, query: cleanQuery })
+    if (cachedRag?.answer) {
+        logRag({
+            eventObj: cachedRag.event ? { _id: cachedRag.event.id, title: cachedRag.event.title } : null,
+            answer: cachedRag.answer,
+            telemetry: {
+                llmCalled: false,
+                status: "success",
+                source: "redis-cache",
+                provider: "cache",
+                model: cachedRag.model || "",
+                promptTokens: 0,
+                completionTokens: 0,
+                totalTokens: 0
+            }
+        })
+        return res.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    ...cachedRag,
+                    cached: true,
+                    source: cachedRag.source ? `${cachedRag.source} (Cached)` : "EventHub AI Cache"
+                },
+                "Response served from cache"
+            )
+        )
+    }
+
     const rpmCheck = await checkAndConsumeLlmRpmSlot()
     res.setHeader("X-AI-RPM-Used", String(rpmCheck.used))
     res.setHeader("X-AI-RPM-Limit", String(rpmCheck.limit))
@@ -383,6 +421,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             if (nodeRagResult) {
                 const { _telemetry, ...clientPayload } = nodeRagResult
                 clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
+                setCachedRagAnswer({
+                    eventId: "all",
+                    query: cleanQuery,
+                    payload: { ...clientPayload, model: _telemetry?.model || "" },
+                    ttlSec: 600
+                }).catch(() => {})
                 logRag({
                     eventObj: activeEvents.length === 1 ? primaryEvent : null,
                     answer: clientPayload.answer || "",
@@ -435,6 +479,13 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             const pyUsage = result?.usage || {}
             const pTok = Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)
             const cTok = Number(pyUsage.completion_tokens || 0) || estimateTokenCount(result?.answer || "")
+            const activePyModel = result?.model || process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b"
+            setCachedRagAnswer({
+                eventId: String(event._id || eventId),
+                query: cleanQuery,
+                payload: { ...result, model: activePyModel },
+                ttlSec: 1800
+            }).catch(() => {})
             logRag({
                 eventObj: event,
                 answer: result?.answer || "",
@@ -442,7 +493,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                     llmCalled: true,
                     source: "python-rag",
                     provider: "python-ai",
-                    model: result?.model || process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b",
+                    model: activePyModel,
                     promptTokens: pTok,
                     completionTokens: cTok,
                     totalTokens: Number(pyUsage.total_tokens || 0) || pTok + cTok,
@@ -468,6 +519,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         if (nodeRagResult) {
             const { _telemetry, ...clientPayload } = nodeRagResult
             clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
+            setCachedRagAnswer({
+                eventId: String(event._id || eventId),
+                query: cleanQuery,
+                payload: { ...clientPayload, model: _telemetry?.model || "" },
+                ttlSec: 1800
+            }).catch(() => {})
             logRag({
                 eventObj: event,
                 answer: clientPayload.answer || "",
@@ -678,6 +735,7 @@ export const handleUploadEventPdf = asyncHandler(async (req, res) => {
         }
 
         logger.ai("PDF_UPLOAD_COMPLETE", `Upload & indexing workflow complete for '${originalname}' (${docRecord.chunksIndexed} chunks)`)
+        invalidateEventRagCache(targetEventId).catch(() => {})
 
         const { chunks: _chunks, ...publicDocMeta } = docRecord
         return res.status(201).json(
@@ -747,6 +805,8 @@ export const handleSyncEventNotice = asyncHandler(async (req, res) => {
     } catch (dbErr) {
         console.warn("Notice insert warning:", dbErr.message)
     }
+
+    invalidateEventRagCache(event._id || eventId).catch(() => {})
 
     return res.status(201).json(
         new ApiResponse(

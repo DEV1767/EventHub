@@ -1,6 +1,140 @@
+import crypto from "crypto"
+import redisClient, { ConnectRedis } from "../config/redis.js"
 import { createLangSmithTrace } from "../utils/langsmith.js"
 import { timed } from "../utils/requestContext.js"
 import { recordGroqRateLimitHeaders } from "./aiTelemetry.service.js"
+
+const RAG_CACHE_PREFIX = "ai:rag:ans:"
+const RAG_VERSION_PREFIX = "ai:rag:ver:"
+
+export const normalizeRagCacheQuery = (rawQuery) => {
+    const cleaned = String(rawQuery || "")
+        .toLowerCase()
+        .replace(/[^\w\s]/g, " ")
+        .replace(/\b(please|kindly|can you|could you|tell me|what is|what are|whats|give me|explain|about|the|and|for)\b/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+    return cleaned || String(rawQuery || "").trim().toLowerCase()
+}
+
+const getRagCacheKey = async (eventId, query) => {
+    const scopeId = String(eventId || "all")
+    let ver = "0"
+    try {
+        if (redisClient.isOpen) {
+            ver = (await redisClient.get(`${RAG_VERSION_PREFIX}${scopeId}`)) || "0"
+        }
+    } catch {
+        ver = "0"
+    }
+    const normalized = normalizeRagCacheQuery(query)
+    const hash = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 24)
+    return `${RAG_CACHE_PREFIX}${scopeId}:v${ver}:${hash}`
+}
+
+export const getCachedRagAnswer = async ({ eventId = "all", query }) => {
+    try {
+        await ConnectRedis().catch(() => {})
+        if (!redisClient.isOpen) return null
+        const key = await getRagCacheKey(eventId, query)
+        const raw = await redisClient.get(key)
+        if (!raw) return null
+        return JSON.parse(raw)
+    } catch {
+        return null
+    }
+}
+
+export const setCachedRagAnswer = async ({ eventId = "all", query, payload, ttlSec }) => {
+    try {
+        if (!payload?.answer || payload.source === "EventHub Security Guardrail") return
+        await ConnectRedis().catch(() => {})
+        if (!redisClient.isOpen) return
+        const scopeId = String(eventId || "all")
+        const ttl = Number(ttlSec) || (scopeId === "all" ? 600 : 1800)
+        const key = await getRagCacheKey(scopeId, query)
+        await redisClient.set(key, JSON.stringify(payload), { EX: ttl })
+    } catch {
+        // Cache write is best-effort
+    }
+}
+
+export const invalidateEventRagCache = async (eventId) => {
+    try {
+        await ConnectRedis().catch(() => {})
+        if (!redisClient.isOpen) return
+        const multi = redisClient.multi()
+        if (eventId && String(eventId) !== "all") {
+            multi.incr(`${RAG_VERSION_PREFIX}${String(eventId)}`)
+        }
+        multi.incr(`${RAG_VERSION_PREFIX}all`)
+        await multi.exec()
+    } catch {
+        // Cache invalidation is best-effort
+    }
+}
+
+export const checkRagInfrastructureHealth = async () => {
+    const status = {
+        redisConnected: false,
+        cachedAnswerCount: 0,
+        groqConfigured: Boolean((process.env.GROQ_API_KEY || "").trim()),
+        primaryModel: (process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b").trim(),
+        fallbackModels: [
+            (process.env.GROQ_FALLBACK_MODEL || "openai/gpt-oss-120b").trim(),
+            (process.env.GROQ_FALLBACK_MODEL_2 || "qwen/qwen3.8-27b").trim()
+        ].filter(Boolean),
+        qdrantOk: false,
+        qdrantPoints: 0,
+        pythonAiConfigured: Boolean((process.env.PYTHON_AI_URL || "").trim()),
+        pythonAiOk: false
+    }
+
+    try {
+        await ConnectRedis().catch(() => {})
+        status.redisConnected = Boolean(redisClient.isOpen)
+        if (redisClient.isOpen) {
+            let count = 0
+            for await (const _k of redisClient.scanIterator({ MATCH: `${RAG_CACHE_PREFIX}*`, COUNT: 100 })) {
+                count += 1
+                if (count >= 500) break
+            }
+            status.cachedAnswerCount = count
+        }
+    } catch {
+        // ignore
+    }
+
+    const qdrantUrl = (process.env.QDRANT_URL || "").trim().replace(/\/$/, "")
+    const qdrantKey = (process.env.QDRANT_API_KEY || "").trim()
+    if (qdrantUrl && qdrantKey) {
+        try {
+            const res = await fetch(`${qdrantUrl}/collections/eventhub_knowledge`, {
+                headers: { "api-key": qdrantKey },
+                signal: AbortSignal.timeout(4000)
+            })
+            if (res.ok) {
+                const body = await res.json()
+                status.qdrantOk = true
+                status.qdrantPoints = Number(body?.result?.points_count || 0)
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    const pyUrl = (process.env.PYTHON_AI_URL || "").trim().replace(/\/$/, "")
+    if (pyUrl) {
+        try {
+            const pyRes = await fetch(`${pyUrl}/health`, { signal: AbortSignal.timeout(3000) })
+            status.pythonAiOk = pyRes.ok
+        } catch {
+            status.pythonAiOk = false
+        }
+    }
+
+    return status
+}
 
 const INJECTION_PATTERNS = [
     /ignore\s+(all\s+)?(prior|previous|above|earlier|system)\s+instructions/i,

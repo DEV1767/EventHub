@@ -12,6 +12,7 @@ import { generateInvitationCode, hashToken } from "../utils/Invitationutils.js"
 import { createEventSchema } from "../validators/joi.validators.js"
 import { uploadPdfToVectorStore, syncEventToVectorStore } from "../utils/aiClient.js"
 import { findEventSafely } from "./ai.controllers.js"
+import { invalidateEventRagCache } from "../services/nodeRagService.js"
 import { assertEventAccess, isSameCollege } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
@@ -368,6 +369,7 @@ export const createEvent = asyncHandler(async (req, res) => {
 
     await deleteCache(`events:${req.user.collegename}`)
     await deleteCachePattern("events:*")
+    invalidateEventRagCache(event._id).catch(() => {})
     syncEventToVectorStore(event).catch(err => console.error("AI Sync Error on createEvent:", err.message))
 
     return res.status(201).json(
@@ -745,6 +747,7 @@ export const updateEvent = asyncHandler(async (req, res) => {
     await deleteCache(`event:${event._id}`)
     await deleteCache(`events:${event.collegename}`)
     await deleteCachePattern("events:*")
+    invalidateEventRagCache(event._id).catch(() => {})
     syncEventToVectorStore(event).catch(err => console.error("AI Sync Error on updateEvent:", err.message))
 
     return res.status(200).json(
@@ -1398,6 +1401,7 @@ export const syncEventToAi = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Only event coordinators or faculty can sync AI data")
     }
 
+    await invalidateEventRagCache(event._id).catch(() => {})
     const result = await syncEventToVectorStore(event)
     return res.status(200).json(
         new ApiResponse(200, result, "Event metadata and rules successfully synced into Qdrant Cloud")

@@ -28,6 +28,13 @@ import { computePercentiles, createEmptyBuckets, mergeBuckets } from "../utils/h
 import { hashTarget, withAudit } from "../services/audit.service.js"
 import { getDailyEmailSummary, recordEmailQueued } from "../services/emailLog.service.js"
 import { getDailyAiSummary } from "../services/aiTelemetry.service.js"
+import { getEffectiveLoggingState, getOpsSnapshot } from "../services/opsConfig.service.js"
+import {
+    checkRagInfrastructureHealth,
+    generateNodeRagAnswer,
+    getCachedRagAnswer,
+    setCachedRagAnswer
+} from "../services/nodeRagService.js"
 import {
     buildExpenseApprovedEmailHtml,
     buildTeamRegistrationSuccessEmailHtml
@@ -139,6 +146,7 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
         await debouncedFlushBeforeRead()
     }
     await connectLogDb()
+    await getOpsSnapshot().catch(() => null)
     const Metrics1Min = getMetrics1MinModel()
 
     const now = new Date()
@@ -231,7 +239,8 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
             listLength: Number(bufferLength) || 0,
             lastFlushAt: lastFlushAt || null,
             sheddingActive: Boolean(sheddingFlag)
-        }
+        },
+        loggingStatus: getEffectiveLoggingState()
     }
 
     await setAdminCache(cacheKey, payload)
@@ -258,6 +267,7 @@ export const getAdminEndpoints = asyncHandler(async (req, res) => {
         await debouncedFlushBeforeRead()
     }
     await connectLogDb()
+    await getOpsSnapshot().catch(() => null)
     const Metrics1Min = getMetrics1MinModel()
     const ErrorGroup = getErrorGroupModel()
 
@@ -508,8 +518,11 @@ export const getAdminLogs = asyncHandler(async (req, res) => {
                     : null
     }))
 
+    await getOpsSnapshot().catch(() => null)
+
     const payload = {
         dataAsOf: new Date().toISOString(),
+        loggingStatus: getEffectiveLoggingState(),
         items: enriched,
         nextCursor,
         hasMore
@@ -1188,6 +1201,8 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
                     ragQueries: { $sum: { $cond: [{ $eq: ["$kind", "rag"] }, 1, 0] } },
                     agentQueries: { $sum: { $cond: [{ $eq: ["$kind", "agent"] }, 1, 0] } },
                     llmCalls: { $sum: { $cond: ["$llmCalled", 1, 0] } },
+                    cacheHits: { $sum: { $cond: [{ $eq: ["$source", "redis-cache"] }, 1, 0] } },
+                    smallTalkHits: { $sum: { $cond: [{ $eq: ["$source", "smalltalk"] }, 1, 0] } },
                     blockedQueries: { $sum: { $cond: [{ $eq: ["$status", "blocked"] }, 1, 0] } },
                     fallbackQueries: { $sum: { $cond: [{ $eq: ["$status", "fallback"] }, 1, 0] } },
                     promptTokens: { $sum: "$promptTokens" },
@@ -1228,6 +1243,8 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
                 ragQueries: Number(agg.ragQueries || 0),
                 agentQueries: Number(agg.agentQueries || 0),
                 llmCalls: Number(agg.llmCalls || 0),
+                cacheHits: Number(agg.cacheHits || 0),
+                smallTalkHits: Number(agg.smallTalkHits || 0),
                 blockedQueries: Number(agg.blockedQueries || 0),
                 fallbackQueries: Number(agg.fallbackQueries || 0),
                 promptTokens: Number(agg.promptTokens || 0),
@@ -1245,6 +1262,152 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
 
     return res.status(200).json(
         new ApiResponse(200, payload, "AI & RAG query logs fetched successfully")
+    )
+})
+
+export const purgeLogsDatabase = asyncHandler(async (req, res) => {
+    const confirm = String(req.body?.confirm || "").trim()
+    if (confirm !== "DELETE LOGS") {
+        throw new ApiError(400, "Confirmation phrase 'DELETE LOGS' is required")
+    }
+
+    const includePinned = Boolean(req.body?.includePinned)
+    const clearMetricsAndGroups = req.body?.clearMetricsAndGroups !== false
+
+    await Promise.all([connectLogDb(), ConnectRedis().catch(() => {})])
+    const RequestLog = getRequestLogModel()
+    const ErrorGroup = getErrorGroupModel()
+    const Metrics1Min = getMetrics1MinModel()
+    const AdminAudit = getAdminAuditModel()
+
+    const mongoFilter = includePinned ? {} : { expireAt: { $exists: true } }
+    const [reqDel, errDel, metDel] = await Promise.all([
+        RequestLog.deleteMany(mongoFilter),
+        clearMetricsAndGroups ? ErrorGroup.deleteMany({}) : Promise.resolve({ deletedCount: 0 }),
+        clearMetricsAndGroups ? Metrics1Min.deleteMany({}) : Promise.resolve({ deletedCount: 0 })
+    ])
+
+    let clearedRedisBuffer = 0
+    if (redisClient.isOpen) {
+        clearedRedisBuffer = Number(await redisClient.lLen(LOG_BUFFER_KEY).catch(() => 0))
+        await Promise.all([
+            redisClient.del(LOG_BUFFER_KEY).catch(() => {}),
+            redisClient.del("log:buffer:shedding").catch(() => {}),
+            redisClient.del("log:flush:lastAt").catch(() => {})
+        ])
+    }
+
+    await AdminAudit.create({
+        actorType: "admin",
+        adminId: req.admin._id,
+        adminEmail: req.admin.email,
+        action: "logs.purgeDb",
+        target: { type: "logsDatabase", id: "all", includePinned, clearMetricsAndGroups },
+        before: null,
+        after: {
+            deletedRequestLogs: reqDel.deletedCount || 0,
+            deletedErrorGroups: errDel.deletedCount || 0,
+            deletedMetrics: metDel.deletedCount || 0,
+            clearedRedisBuffer
+        },
+        reason: String(req.body?.reason || "Manual database log purge from Admin UI"),
+        status: "done",
+        ip: req.ip || "",
+        userAgent: String(req.headers["user-agent"] || "").slice(0, 300),
+        requestId: req.requestId || "",
+        stepUp: false,
+        createdAt: new Date(),
+        completedAt: new Date()
+    }).catch(() => {})
+
+    await invalidateAllAdminCaches()
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                deletedRequestLogs: reqDel.deletedCount || 0,
+                deletedErrorGroups: errDel.deletedCount || 0,
+                deletedMetrics: metDel.deletedCount || 0,
+                clearedRedisBuffer
+            },
+            "Logs deleted from database successfully"
+        )
+    )
+})
+
+export const testAdminRagHealth = asyncHandler(async (req, res) => {
+    const t0 = Date.now()
+    const runSampleQuery = req.body?.runSampleQuery !== false
+    const customQuery = String(req.body?.query || "What is the schedule and registration fee?").trim()
+    const eventId = req.body?.eventId ? String(req.body.eventId).trim() : ""
+
+    const health = await checkRagInfrastructureHealth()
+    let sample = null
+
+    if (runSampleQuery) {
+        let targetEvent = null
+        if (eventId && mongoose.isValidObjectId(eventId)) {
+            targetEvent = await Event.findOne({ _id: eventId, status: { $ne: "Deleted" } }).lean()
+        }
+        if (!targetEvent) {
+            targetEvent = await Event.findOne({ status: { $ne: "Deleted" } }).sort({ startDate: -1 }).lean()
+        }
+
+        if (targetEvent) {
+            const scopeId = String(targetEvent._id)
+            const cached = await getCachedRagAnswer({ eventId: scopeId, query: customQuery })
+            if (cached?.answer) {
+                sample = {
+                    eventId: scopeId,
+                    eventTitle: targetEvent.title,
+                    query: customQuery,
+                    answer: cached.answer,
+                    source: cached.source || "EventHub AI Cache",
+                    model: cached.model || "",
+                    cached: true,
+                    totalTokens: 0,
+                    latencyMs: Date.now() - t0
+                }
+            } else {
+                const ragRes = await generateNodeRagAnswer({
+                    event: targetEvent,
+                    query: customQuery,
+                    db: mongoose.connection?.db
+                }).catch((err) => ({ error: err?.message || "RAG test failed" }))
+
+                if (ragRes?.answer) {
+                    setCachedRagAnswer({
+                        eventId: scopeId,
+                        query: customQuery,
+                        payload: {
+                            answer: ragRes.answer,
+                            source: ragRes.source,
+                            event: ragRes.event,
+                            model: ragRes._telemetry?.model || ""
+                        },
+                        ttlSec: 1800
+                    }).catch(() => {})
+                }
+
+                sample = {
+                    eventId: scopeId,
+                    eventTitle: targetEvent.title,
+                    query: customQuery,
+                    answer: ragRes?.answer || "",
+                    error: ragRes?.error || "",
+                    source: ragRes?.source || ragRes?._telemetry?.source || "",
+                    model: ragRes?._telemetry?.model || "",
+                    cached: false,
+                    totalTokens: Number(ragRes?._telemetry?.totalTokens || 0),
+                    latencyMs: Date.now() - t0
+                }
+            }
+        }
+    }
+
+    return res.status(200).json(
+        new ApiResponse(200, { health, sample, checkedAt: new Date().toISOString() }, "RAG health & diagnostic check completed")
     )
 })
 
@@ -1282,7 +1445,9 @@ export default {
     unresolveErrorGroup,
     deleteLogsByFilter,
     clearAllLogs,
+    purgeLogsDatabase,
     continueLogDeleteJob,
     getAdminAiLogs,
+    testAdminRagHealth,
     refreshAdminCacheHandler
 }

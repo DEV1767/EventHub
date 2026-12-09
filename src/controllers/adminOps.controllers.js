@@ -387,6 +387,8 @@ export const toggleSwitchesHandler = asyncHandler(async (req, res) => {
         aiEnabled,
         uploadsEnabled,
         pausedEventIds,
+        loggingMode,
+        loggingDurationMinutes,
         reason = ""
     } = req.body || {}
 
@@ -409,6 +411,17 @@ export const toggleSwitchesHandler = asyncHandler(async (req, res) => {
             if (Array.isArray(pausedEventIds)) {
                 updates.pausedEventIds = JSON.stringify(pausedEventIds.map(String))
             }
+            if (loggingMode === "full" || loggingMode === "errors_only") {
+                updates.loggingMode = loggingMode
+                if (loggingMode === "errors_only") {
+                    updates.loggingUntil = ""
+                } else {
+                    const mins = Number(loggingDurationMinutes)
+                    updates.loggingUntil = Number.isFinite(mins) && mins > 0
+                        ? String(Date.now() + mins * 60 * 1000)
+                        : ""
+                }
+            }
 
             if (Object.keys(updates).length > 0) {
                 await redisClient.hSet(CONFIG_SWITCHES_KEY, updates)
@@ -419,7 +432,10 @@ export const toggleSwitchesHandler = asyncHandler(async (req, res) => {
         getAfter: async (s) => s
     })
 
-    await invalidateAdminCacheByPrefix("admin:cache:ops:")
+    await Promise.all([
+        invalidateAdminCacheByPrefix("admin:cache:ops:"),
+        invalidateAdminCacheByPrefix("admin:cache:monitor:")
+    ])
     return res.status(200).json(new ApiResponse(200, { switches: result, auditId }, "System switches updated"))
 })
 
