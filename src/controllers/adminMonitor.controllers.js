@@ -7,6 +7,7 @@ import { getErrorGroupModel } from "../models/log/errorGroup.model.js"
 import { getMetrics1MinModel } from "../models/log/metrics1Min.model.js"
 import { getEmailLogModel } from "../models/log/emailLog.model.js"
 import { getAdminAuditModel } from "../models/log/adminAudit.model.js"
+import { getAiQueryLogModel } from "../models/log/aiQueryLog.model.js"
 import Team from "../models/team.models.js"
 import Expense from "../models/expense.models.js"
 import Event from "../models/event.models.js"
@@ -26,6 +27,7 @@ import {
 import { computePercentiles, createEmptyBuckets, mergeBuckets } from "../utils/histogram.js"
 import { hashTarget, withAudit } from "../services/audit.service.js"
 import { getDailyEmailSummary, recordEmailQueued } from "../services/emailLog.service.js"
+import { getDailyAiSummary } from "../services/aiTelemetry.service.js"
 import {
     buildExpenseApprovedEmailHtml,
     buildTeamRegistrationSuccessEmailHtml
@@ -1128,6 +1130,123 @@ export const continueLogDeleteJob = asyncHandler(async (req, res) => {
     )
 })
 
+export const getAdminAiLogs = asyncHandler(async (req, res) => {
+    const {
+        range = "24h",
+        kind = "all",
+        llmOnly = "false",
+        status = "",
+        q = "",
+        cursor,
+        limit = 25,
+        refresh
+    } = req.query
+
+    const parsedRange = parseRange(range, "24h")
+    const forceRefresh = refresh === "true"
+    const cleanQ = String(q || "").trim()
+    const cacheKey = `admin:cache:monitor:ai:${JSON.stringify({ range: parsedRange.key, kind, llmOnly, status, q: cleanQ, cursor: cursor || "", limit })}`
+
+    if (!forceRefresh) {
+        const cached = await getAdminCache(cacheKey)
+        if (cached) {
+            return res.status(200).json(new ApiResponse(200, cached, "AI & RAG query logs fetched from cache"))
+        }
+    }
+
+    await connectLogDb()
+    const AiQueryLog = getAiQueryLogModel()
+    const limitNum = Math.max(1, Math.min(50, parseInt(limit, 10) || 25))
+
+    const rangeMatch = { timestamp: { $gte: parsedRange.since } }
+    const filter = { ...rangeMatch }
+    if (kind === "rag" || kind === "agent") filter.kind = kind
+    if (llmOnly === "true") filter.llmCalled = true
+    if (status) filter.status = String(status).trim()
+    if (cleanQ) {
+        const escaped = cleanQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        const regex = new RegExp(escaped, "i")
+        filter.$or = [
+            { query: regex },
+            { answer: regex },
+            { eventTitle: regex },
+            { toolUsed: regex }
+        ]
+    }
+    if (cursor && mongoose.isValidObjectId(cursor)) {
+        filter._id = { $lt: new mongoose.Types.ObjectId(cursor) }
+    }
+
+    const [docs, rangeAgg, dailySummary] = await Promise.all([
+        AiQueryLog.find(filter).sort({ _id: -1 }).limit(limitNum + 1).lean(),
+        AiQueryLog.aggregate([
+            { $match: rangeMatch },
+            {
+                $group: {
+                    _id: null,
+                    totalQueries: { $sum: 1 },
+                    ragQueries: { $sum: { $cond: [{ $eq: ["$kind", "rag"] }, 1, 0] } },
+                    agentQueries: { $sum: { $cond: [{ $eq: ["$kind", "agent"] }, 1, 0] } },
+                    llmCalls: { $sum: { $cond: ["$llmCalled", 1, 0] } },
+                    blockedQueries: { $sum: { $cond: [{ $eq: ["$status", "blocked"] }, 1, 0] } },
+                    fallbackQueries: { $sum: { $cond: [{ $eq: ["$status", "fallback"] }, 1, 0] } },
+                    promptTokens: { $sum: "$promptTokens" },
+                    completionTokens: { $sum: "$completionTokens" },
+                    totalTokens: { $sum: "$totalTokens" },
+                    avgLatencyMs: { $avg: "$latencyMs" }
+                }
+            }
+        ]),
+        getDailyAiSummary().catch(() => ({ today: {}, limits: {} }))
+    ])
+
+    const hasMore = docs.length > limitNum
+    const items = hasMore ? docs.slice(0, limitNum) : docs
+    const nextCursor = hasMore ? String(items[items.length - 1]._id) : null
+
+    const userIds = items.map((item) => item.userId).filter((uid) => mongoose.isValidObjectId(uid))
+    const userMap = await batchLookupUsers(userIds)
+
+    const enriched = items.map((item) => ({
+        ...item,
+        user:
+            item.userId && mongoose.isValidObjectId(item.userId)
+                ? userMap.get(String(item.userId)) || { name: `User (${item.userId})`, role: item.userRole || "user" }
+                : null
+    }))
+
+    const agg = rangeAgg?.[0] || {}
+    const payload = {
+        dataAsOf: new Date().toISOString(),
+        range: parsedRange.key,
+        summary: {
+            today: dailySummary.today || {},
+            limits: dailySummary.limits || {},
+            rangeTotals: {
+                totalQueries: Number(agg.totalQueries || 0),
+                ragQueries: Number(agg.ragQueries || 0),
+                agentQueries: Number(agg.agentQueries || 0),
+                llmCalls: Number(agg.llmCalls || 0),
+                blockedQueries: Number(agg.blockedQueries || 0),
+                fallbackQueries: Number(agg.fallbackQueries || 0),
+                promptTokens: Number(agg.promptTokens || 0),
+                completionTokens: Number(agg.completionTokens || 0),
+                totalTokens: Number(agg.totalTokens || 0),
+                avgLatencyMs: Math.round(Number(agg.avgLatencyMs || 0))
+            }
+        },
+        items: enriched,
+        nextCursor,
+        hasMore
+    }
+
+    await setAdminCache(cacheKey, payload, 20)
+
+    return res.status(200).json(
+        new ApiResponse(200, payload, "AI & RAG query logs fetched successfully")
+    )
+})
+
 export const refreshAdminCacheHandler = asyncHandler(async (req, res) => {
     const [flushResult, clearedKeys] = await Promise.all([
         flushLogBuffer({ maxBatches: 10, batchSize: 500 }),
@@ -1163,5 +1282,6 @@ export default {
     deleteLogsByFilter,
     clearAllLogs,
     continueLogDeleteJob,
+    getAdminAiLogs,
     refreshAdminCacheHandler
 }

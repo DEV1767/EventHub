@@ -25,6 +25,7 @@ import {
     clearAllLogs,
     continueLogDeleteJob,
     normalizeLogDeleteFilter,
+    getAdminAiLogs,
     refreshAdminCacheHandler
 } from "../controllers/adminMonitor.controllers.js"
 import {
@@ -96,6 +97,7 @@ router.post("/error-groups/:id/resolve", adminAuth, adminSessionRateLimiter, res
 router.post("/error-groups/:id/unresolve", adminAuth, adminSessionRateLimiter, unresolveErrorGroup)
 
 router.get("/emails", adminAuth, adminSessionRateLimiter, getAdminEmails)
+router.get("/ai-logs", adminAuth, adminSessionRateLimiter, getAdminAiLogs)
 router.post("/emails/:emailLogId/resend", adminAuth, adminSessionRateLimiter, resendAdminEmail)
 
 router.get("/logs", adminAuth, adminSessionRateLimiter, getAdminLogs)

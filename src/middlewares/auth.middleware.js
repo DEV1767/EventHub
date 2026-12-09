@@ -138,6 +138,11 @@ export const blockRestrictedIfLoggedIn = async (req, res, next) => {
         const decoded = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET)
         if (!decoded?._id) return next()
 
+        req.optionalUser = {
+            _id: String(decoded._id),
+            role: decoded.role || "student"
+        }
+
         await ConnectRedis()
         if (redisClient.isOpen) {
             const raw = await redisClient.get(`${BLOCK_USER_PREFIX}${decoded._id}`)

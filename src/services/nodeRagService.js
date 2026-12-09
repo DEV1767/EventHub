@@ -1,4 +1,5 @@
 import { createLangSmithTrace } from "../utils/langsmith.js"
+import { recordGroqRateLimitHeaders } from "./aiTelemetry.service.js"
 
 const INJECTION_PATTERNS = [
     /ignore\s+(all\s+)?(prior|previous|above|earlier|system)\s+instructions/i,
@@ -191,7 +192,17 @@ const fetchQdrantChunks = async (eventId, query) => {
 export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db }) => {
     const guard = guardRagInput(query)
     if (!guard.safe) {
-        return { answer: guard.message, source: "EventHub Security Guardrail" }
+        return {
+            answer: guard.message,
+            source: "EventHub Security Guardrail",
+            _telemetry: {
+                llmCalled: false,
+                status: "blocked",
+                source: "guardrail",
+                provider: "guardrail",
+                model: ""
+            }
+        }
     }
 
     const groqKey = (process.env.GROQ_API_KEY || "").trim()
@@ -325,8 +336,10 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
             throw new Error(`Groq API error (${response.status}): ${errBody}`)
         }
 
+        recordGroqRateLimitHeaders(response.headers, modelName).catch(() => {})
         const completion = await response.json()
         const rawAnswer = completion?.choices?.[0]?.message?.content?.trim()
+        const usage = completion?.usage || {}
         llmSpan.finish({
             outputs: { answer: rawAnswer || "" },
             extra: completion?.usage ? { metadata: { token_usage: completion.usage } } : null
@@ -346,6 +359,17 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
                 venue: targetEvent.venue,
                 startDate: targetEvent.startDate,
                 endDate: targetEvent.endDate
+            },
+            _telemetry: {
+                llmCalled: true,
+                status: "success",
+                source: "node-rag",
+                provider: "groq",
+                model: modelName,
+                promptTokens: Number(usage.prompt_tokens || 0),
+                completionTokens: Number(usage.completion_tokens || 0),
+                totalTokens: Number(usage.total_tokens || 0),
+                estimatedTokens: !usage.total_tokens
             }
         }
         trace.finish({ outputs: { answer: result.answer, source: result.source } })

@@ -49,6 +49,14 @@ const INDEX_SPECS = {
         { key: { "target.type": 1, "target.id": 1 }, options: { name: "idx_target" } },
         { key: { requestId: 1 }, options: { name: "idx_requestId" } }
         // Intentionally NO TTL index on admin_audit (append-only permanent audit log)
+    ],
+    ai_query_logs: [
+        { key: { timestamp: -1 }, options: { name: "idx_timestamp_desc" } },
+        { key: { kind: 1, timestamp: -1 }, options: { name: "idx_kind_timestamp" } },
+        { key: { llmCalled: 1, timestamp: -1 }, options: { name: "idx_llm_timestamp" } },
+        { key: { eventId: 1, timestamp: -1 }, options: { name: "idx_eventId_timestamp" } },
+        { key: { userId: 1, timestamp: -1 }, options: { name: "idx_userId_timestamp" } },
+        { key: { expireAt: 1 }, options: { expireAfterSeconds: 0, name: "ttl_expireAt" } }
     ]
 }
 

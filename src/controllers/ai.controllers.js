@@ -9,6 +9,7 @@ import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
 import { generateNodeRagAnswer } from "../services/nodeRagService.js"
 import { createLangSmithTrace } from "../utils/langsmith.js"
 import { extractPdfTextChunks } from "../utils/pdfTextExtractor.js"
+import { estimateTokenCount, recordAiQuery } from "../services/aiTelemetry.service.js"
 import logger from "../utils/logger.js"
 
 // Safe event resolver: Handles ObjectIds, event slugs/titles, or defaults gracefully without throwing CastError
@@ -182,9 +183,38 @@ export const buildEventKnowledgeAnswer = (event, query) => {
 }
 
 export const handleRagChat = asyncHandler(async (req, res) => {
+    const t0 = Date.now()
     const { eventId, query } = req.body
     if (!query) {
         throw new ApiError(400, "Query is required")
+    }
+
+    const cleanQuery = String(query).trim()
+    const actorUserId = req.optionalUser?._id || req.user?._id || ""
+    const actorRole = req.optionalUser?.role || req.user?.role || "anonymous"
+    const requestId = req.requestId || ""
+
+    const logRag = ({ eventObj = null, answer = "", telemetry = {}, status = "success", source = "node-rag" }) => {
+        recordAiQuery({
+            kind: "rag",
+            source: telemetry.source || source,
+            eventId: String(eventObj?._id || eventId || ""),
+            eventTitle: eventObj?.title || (eventId === "all" ? "All Active Events" : ""),
+            userId: actorUserId,
+            userRole: actorRole,
+            query: cleanQuery,
+            answer,
+            llmCalled: Boolean(telemetry.llmCalled),
+            provider: telemetry.provider || (telemetry.llmCalled ? "groq" : "deterministic"),
+            model: telemetry.model || "",
+            promptTokens: telemetry.promptTokens || 0,
+            completionTokens: telemetry.completionTokens || 0,
+            totalTokens: telemetry.totalTokens || 0,
+            estimatedTokens: Boolean(telemetry.estimatedTokens),
+            latencyMs: Date.now() - t0,
+            status: telemetry.status || status,
+            requestId
+        }).catch(() => {})
     }
 
     if (!eventId || eventId === "all") {
@@ -205,19 +235,26 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             const nodeRagResult = await generateNodeRagAnswer({
                 event: activeEvents.length === 1 ? primaryEvent : null,
                 eventsList: activeEvents,
-                query: query.trim(),
+                query: cleanQuery,
                 db: mongoose.connection?.db
             })
             if (nodeRagResult) {
+                const { _telemetry, ...clientPayload } = nodeRagResult
+                logRag({
+                    eventObj: activeEvents.length === 1 ? primaryEvent : null,
+                    answer: clientPayload.answer || "",
+                    telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" }
+                })
                 return res.status(200).json(
-                    new ApiResponse(200, nodeRagResult, "Response generated successfully")
+                    new ApiResponse(200, clientPayload, "Response generated successfully")
                 )
             }
         } catch (nodeErr) {
             logger.warn("RAG_NODE_FALLBACK", `Node Groq RAG error (${nodeErr.message}); returning deterministic answer`)
         }
 
-        const answer = buildEventKnowledgeAnswer(primaryEvent, query.trim())
+        const answer = buildEventKnowledgeAnswer(primaryEvent, cleanQuery)
+        logRag({ eventObj: primaryEvent, answer, status: "fallback", source: "fallback-kb" })
         return res.status(200).json(
             new ApiResponse(200, {
                 answer,
@@ -243,12 +280,29 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         throw new ApiError(403, "AI Assistant is currently disabled by coordinators for this event")
     }
 
-    logger.ai("RAG_QUERY_INCOMING", `Event: '${event.title}' [${eventId}] | Query: "${query}"`)
+    logger.ai("RAG_QUERY_INCOMING", `Event: '${event.title}' [${eventId}] | Query: "${cleanQuery}"`)
 
     if (process.env.PYTHON_AI_URL) {
         try {
-            const result = await askRag(eventId, query.trim())
-            logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${query}"`)
+            const result = await askRag(eventId, cleanQuery)
+            const pyUsage = result?.usage || {}
+            const pTok = Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)
+            const cTok = Number(pyUsage.completion_tokens || 0) || estimateTokenCount(result?.answer || "")
+            logRag({
+                eventObj: event,
+                answer: result?.answer || "",
+                telemetry: {
+                    llmCalled: true,
+                    source: "python-rag",
+                    provider: "python-ai",
+                    model: result?.model || process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b",
+                    promptTokens: pTok,
+                    completionTokens: cTok,
+                    totalTokens: Number(pyUsage.total_tokens || 0) || pTok + cTok,
+                    estimatedTokens: !pyUsage.total_tokens
+                }
+            })
+            logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${cleanQuery}"`)
             return res.status(200).json(
                 new ApiResponse(200, result, "Response generated successfully")
             )
@@ -260,20 +314,27 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     try {
         const nodeRagResult = await generateNodeRagAnswer({
             event,
-            query: query.trim(),
+            query: cleanQuery,
             db: mongoose.connection?.db
         })
         if (nodeRagResult) {
-            logger.ai("RAG_NODE_ANSWERED", `Answer generated via Node RAG engine for query: "${query}"`)
+            const { _telemetry, ...clientPayload } = nodeRagResult
+            logRag({
+                eventObj: event,
+                answer: clientPayload.answer || "",
+                telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" }
+            })
+            logger.ai("RAG_NODE_ANSWERED", `Answer generated via Node RAG engine for query: "${cleanQuery}"`)
             return res.status(200).json(
-                new ApiResponse(200, nodeRagResult, "Response generated successfully")
+                new ApiResponse(200, clientPayload, "Response generated successfully")
             )
         }
     } catch (nodeErr) {
         logger.warn("RAG_NODE_FALLBACK", `Node Groq RAG error (${nodeErr.message}); returning deterministic answer`)
     }
 
-    const answer = buildEventKnowledgeAnswer(event, query.trim())
+    const answer = buildEventKnowledgeAnswer(event, cleanQuery)
+    logRag({ eventObj: event, answer, status: "fallback", source: "fallback-kb" })
     return res.status(200).json(
         new ApiResponse(200, {
             answer,
@@ -290,11 +351,13 @@ export const handleRagChat = asyncHandler(async (req, res) => {
 })
 
 export const handleAgentQuery = asyncHandler(async (req, res) => {
+    const t0 = Date.now()
     const { eventId, query, threadId } = req.body
     if (!query) {
         throw new ApiError(400, "Query is required")
     }
 
+    const cleanQuery = String(query).trim()
     const event = await findEventSafely(eventId)
 
     if (!event) {
@@ -308,13 +371,15 @@ export const handleAgentQuery = asyncHandler(async (req, res) => {
     }
 
     let result = null
+    let usedPythonAgent = false
 
     // Attempt python AI microservice first if active
     try {
         const sessionThread = threadId || `user_${req.user._id}_event_${realEventId}`
-        const pyRes = await askOperationsAgent(realEventId, query.trim(), sessionThread)
+        const pyRes = await askOperationsAgent(realEventId, cleanQuery, sessionThread)
         if (pyRes && (pyRes.answer || pyRes.result)) {
             result = pyRes
+            usedPythonAgent = true
         }
     } catch (pyErr) {
         // Python microservice offline or errored; execute deterministic zero-shot Mongoose engine
@@ -325,24 +390,67 @@ export const handleAgentQuery = asyncHandler(async (req, res) => {
         const agentTrace = createLangSmithTrace({
             name: "eventhub_node_ops_agent",
             runType: "chain",
-            inputs: { eventId: realEventId, query: query.trim(), userRole: req.user.role },
+            inputs: { eventId: realEventId, query: cleanQuery, userRole: req.user.role },
             tags: ["agent", "node-ops-agent"],
             metadata: { eventId: realEventId, eventTitle: event.title || "" }
         })
         try {
-            result = await executeOperationsAgentQuery(realEventId, query.trim())
+            result = await executeOperationsAgentQuery(realEventId, cleanQuery)
             const toolSpan = agentTrace.startChild({
                 name: result?.toolUsed || "operations_tool",
                 runType: "tool",
-                inputs: { eventId: realEventId, query: query.trim() }
+                inputs: { eventId: realEventId, query: cleanQuery }
             })
             toolSpan.finish({ outputs: { answer: result?.answer || "" } })
             agentTrace.finish({ outputs: { answer: result?.answer || "", toolUsed: result?.toolUsed || "" } })
         } catch (agentErr) {
             agentTrace.finish({ error: agentErr?.message || "Agent execution error" })
+            recordAiQuery({
+                kind: "agent",
+                source: "node-ops-agent",
+                eventId: realEventId,
+                eventTitle: event.title || "",
+                userId: String(req.user?._id || ""),
+                userRole: req.user?.role || "coordinator",
+                query: cleanQuery,
+                answer: "",
+                llmCalled: false,
+                provider: "deterministic",
+                latencyMs: Date.now() - t0,
+                status: "error",
+                errorMessage: agentErr?.message || "Agent execution error",
+                requestId: req.requestId || ""
+            }).catch(() => {})
             throw agentErr
         }
     }
+
+    const answerText = String(result?.answer || result?.result || "")
+    const pyUsage = result?.usage || {}
+    const pTok = usedPythonAgent ? (Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)) : 0
+    const cTok = usedPythonAgent ? (Number(pyUsage.completion_tokens || 0) || estimateTokenCount(answerText)) : 0
+
+    recordAiQuery({
+        kind: "agent",
+        source: usedPythonAgent ? "python-agent" : "node-ops-agent",
+        eventId: realEventId,
+        eventTitle: event.title || "",
+        userId: String(req.user?._id || ""),
+        userRole: req.user?.role || "coordinator",
+        query: cleanQuery,
+        answer: answerText,
+        toolUsed: result?.toolUsed || (usedPythonAgent ? "langgraph_agent" : ""),
+        llmCalled: usedPythonAgent,
+        provider: usedPythonAgent ? "python-ai" : "deterministic",
+        model: usedPythonAgent ? (result?.model || process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b") : "",
+        promptTokens: pTok,
+        completionTokens: cTok,
+        totalTokens: usedPythonAgent ? (Number(pyUsage.total_tokens || 0) || pTok + cTok) : 0,
+        estimatedTokens: usedPythonAgent && !pyUsage.total_tokens,
+        latencyMs: Date.now() - t0,
+        status: "success",
+        requestId: req.requestId || ""
+    }).catch(() => {})
 
     return res.status(200).json(
         new ApiResponse(200, result, "Operations Agent response generated")
