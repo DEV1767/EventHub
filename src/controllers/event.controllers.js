@@ -20,9 +20,28 @@ import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 // Ensure Mongoose accepts all domain event categories in memory without modifying model files
 Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
 
+const computeEffectiveEventStatus = (eventDoc, nowMs = Date.now()) => {
+    const rawStatus = eventDoc?.status
+    if (["Cancelled", "Deleted", "Draft"].includes(rawStatus)) {
+        return rawStatus
+    }
+    const startMs = eventDoc?.startDate ? new Date(eventDoc.startDate).getTime() : null
+    const endMs = eventDoc?.endDate ? new Date(eventDoc.endDate).getTime() : null
+
+    if (rawStatus === "Completed" || (endMs && Number.isFinite(endMs) && nowMs > endMs)) {
+        return "Completed"
+    }
+    if (startMs && Number.isFinite(startMs) && nowMs >= startMs) {
+        return "Ongoing"
+    }
+    return "Upcoming"
+}
+
 const enrichEventRegistrationState = (eventDoc) => {
     const obj = typeof eventDoc?.toObject === "function" ? eventDoc.toObject() : { ...(eventDoc || {}) }
     const nowMs = Date.now()
+    obj.status = computeEffectiveEventStatus(obj, nowMs)
+
     const endMs = obj.registrationEndDate ? new Date(obj.registrationEndDate).getTime() : null
     const startMs = obj.registrationStartDate ? new Date(obj.registrationStartDate).getTime() : null
     const isPastDeadline = Boolean(endMs && Number.isFinite(endMs) && nowMs > endMs)
@@ -363,7 +382,7 @@ export const createEvent = asyncHandler(async (req, res) => {
         createdBy: req.user._id,
         contactEmail: req.user.email,
         contactPhone: req.user.phonenumber,
-        status: "Upcoming",
+        status: computeEffectiveEventStatus({ startDate, endDate }),
         isPublished: true
     })
 
@@ -401,21 +420,48 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     }
 
     const filter = { status: { $ne: "Deleted" } }
+    const andClauses = []
     if (collegename && collegename.toLowerCase() !== "all" && collegename.toLowerCase() !== "campus portal") {
         filter.collegename = { $regex: new RegExp(`^${escapeRegex(collegename)}$`, "i") }
     }
     if (status && status !== "All") {
-        filter.status = status
+        const now = new Date()
+        if (status === "Upcoming") {
+            andClauses.push({
+                status: { $nin: ["Cancelled", "Deleted", "Draft", "Completed"] },
+                startDate: { $gt: now }
+            })
+        } else if (status === "Ongoing") {
+            andClauses.push({
+                status: { $nin: ["Cancelled", "Deleted", "Draft", "Completed"] },
+                startDate: { $lte: now },
+                endDate: { $gte: now }
+            })
+        } else if (status === "Completed") {
+            andClauses.push({
+                $or: [
+                    { status: "Completed" },
+                    { status: { $nin: ["Cancelled", "Deleted", "Draft"] }, endDate: { $lt: now } }
+                ]
+            })
+        } else {
+            filter.status = status
+        }
     }
     if (category && category !== "All") {
         filter.category = category
     }
     if (search) {
         const safeSearch = escapeRegex(search)
-        filter.$or = [
-            { title: { $regex: safeSearch, $options: "i" } },
-            { description: { $regex: safeSearch, $options: "i" } }
-        ]
+        andClauses.push({
+            $or: [
+                { title: { $regex: safeSearch, $options: "i" } },
+                { description: { $regex: safeSearch, $options: "i" } }
+            ]
+        })
+    }
+    if (andClauses.length > 0) {
+        filter.$and = andClauses
     }
 
     const skip = (page - 1) * limit
@@ -743,6 +789,14 @@ export const updateEvent = asyncHandler(async (req, res) => {
         event.collectWinnerBankDetails = false
     }
 
+    if (!["Cancelled", "Deleted", "Draft"].includes(event.status)) {
+        event.status = computeEffectiveEventStatus({
+            status: "Upcoming",
+            startDate: event.startDate,
+            endDate: event.endDate
+        })
+    }
+
     await event.save()
     await deleteCache(`event:${event._id}`)
     await deleteCache(`events:${event.collegename}`)
@@ -768,6 +822,14 @@ export const toggleRulesVisibility = asyncHandler(async (req, res) => {
     }
 
     event.rulesVisible = !event.rulesVisible
+    if (!["Cancelled", "Deleted", "Draft"].includes(event.status)) {
+        event.status = computeEffectiveEventStatus({
+            status: "Upcoming",
+            startDate: event.startDate,
+            endDate: event.endDate
+        })
+    }
+
     await event.save()
 
     await deleteCache(`event:${event._id}`)
@@ -837,7 +899,15 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
 
     if (!event.coordinators.some(c => c.toString() === student._id.toString())) {
         event.coordinators.push(student._id)
-        await event.save()
+        if (!["Cancelled", "Deleted", "Draft"].includes(event.status)) {
+        event.status = computeEffectiveEventStatus({
+            status: "Upcoming",
+            startDate: event.startDate,
+            endDate: event.endDate
+        })
+    }
+
+    await event.save()
     }
 
     await deleteCache(`event:${event._id}`)
@@ -911,7 +981,15 @@ export const removeCoordinator = asyncHandler(async (req, res) => {
         event.coordinators = event.coordinators.filter(
             c => c && c.toString() !== coordinatorId.toString()
         )
-        await event.save()
+        if (!["Cancelled", "Deleted", "Draft"].includes(event.status)) {
+        event.status = computeEffectiveEventStatus({
+            status: "Upcoming",
+            startDate: event.startDate,
+            endDate: event.endDate
+        })
+    }
+
+    await event.save()
     }
 
     await deleteCache(`event:${event._id}`)
@@ -1022,6 +1100,14 @@ export const assignMentor = asyncHandler(async (req, res) => {
     })
 
     event.markModified("mentors")
+    if (!["Cancelled", "Deleted", "Draft"].includes(event.status)) {
+        event.status = computeEffectiveEventStatus({
+            status: "Upcoming",
+            startDate: event.startDate,
+            endDate: event.endDate
+        })
+    }
+
     await event.save()
 
     await deleteCache(`event:${event._id}`)
@@ -1057,6 +1143,14 @@ export const removeMentor = asyncHandler(async (req, res) => {
     )
 
     event.markModified("mentors")
+    if (!["Cancelled", "Deleted", "Draft"].includes(event.status)) {
+        event.status = computeEffectiveEventStatus({
+            status: "Upcoming",
+            startDate: event.startDate,
+            endDate: event.endDate
+        })
+    }
+
     await event.save()
 
     await deleteCache(`event:${event._id}`)
