@@ -10,8 +10,9 @@ import {
 import { createInitialTimings } from "../utils/requestContext.js"
 
 export const requestLogger = (req, res, next) => {
+    const method = (req.method || "").toUpperCase()
     const rawPath = (req.originalUrl || req.url || req.path || "/").split("?")[0]
-    if (rawPath === "/favicon.ico") {
+    if (method === "OPTIONS" || method === "HEAD" || rawPath === "/favicon.ico") {
         return next()
     }
 

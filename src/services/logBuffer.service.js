@@ -4,6 +4,9 @@ export const LOG_BUFFER_KEY = "log:buffer"
 
 const DEFAULT_BUFFER_MAX = 5000
 const SHEDDING_PROBE_COOLDOWN_MS = 15000
+const HIGH_WATER_RATIO = 0.8
+const HIGH_WATER_COOLDOWN_MS = 30000
+let highWaterFlushUntil = 0
 
 let sheddingSuccessUntil = 0
 
@@ -21,7 +24,9 @@ export const getSuccessSampleRate = () => {
 }
 
 export const getIgnoredRoutes = () => {
-    const raw = process.env.LOG_IGNORE_ROUTES ?? "/favicon.ico,/robots.txt"
+    const raw =
+        process.env.LOG_IGNORE_ROUTES ??
+        "/,/favicon.ico,/robots.txt,/api/v1/webhooks/log-flush,/api/v1/public/status"
     return raw
         .split(",")
         .map((item) => item.trim())
@@ -78,6 +83,14 @@ export const pushRequestLogToBuffer = (entry) => {
                         }
                     } else {
                         sheddingSuccessUntil = 0
+                    }
+
+                    const highWaterMark = Math.max(100, Math.floor(bufferMax * HIGH_WATER_RATIO))
+                    if (newLen >= highWaterMark && highWaterFlushUntil < Date.now()) {
+                        highWaterFlushUntil = Date.now() + HIGH_WATER_COOLDOWN_MS
+                        import("./logFlush.service.js")
+                            .then(({ flushLogBuffer }) => flushLogBuffer({ maxBatches: 4 }))
+                            .catch(() => {})
                     }
                 }
             })
