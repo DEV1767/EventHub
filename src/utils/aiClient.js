@@ -13,6 +13,9 @@ const normalizeAiBaseUrl = (rawUrl) => {
 }
 
 const AI_BASE_URL = normalizeAiBaseUrl(process.env.PYTHON_AI_URL)
+const PYTHON_RAG_TIMEOUT_MS = 5000
+const PYTHON_RAG_COOLDOWN_MS = 2 * 60 * 1000
+let pythonRagCooldownUntil = 0
 
 const getInternalHeaders = (extra = {}) => {
     const internalKey = process.env.INTERNAL_API_KEY
@@ -69,22 +72,32 @@ export const syncEventToVectorStore = async (event) => {
 }
 
 export const askRag = async (eventId, query) => {
-    const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/rag/chat`, {
-        method: "POST",
-        headers: getInternalHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({
-            event_id: String(eventId),
-            query: query
-        }),
-        signal: AbortSignal.timeout(25000)
-    }))
-
-    if (!response.ok) {
-        const errText = await response.text()
-        throw new Error(`RAG Error: ${errText}`)
+    if (Date.now() < pythonRagCooldownUntil) {
+        throw new Error("Python RAG cooling down after recent failure; using fast Node RAG")
     }
 
-    return await response.json()
+    try {
+        const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/rag/chat`, {
+            method: "POST",
+            headers: getInternalHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+                event_id: String(eventId),
+                query: query
+            }),
+            signal: AbortSignal.timeout(PYTHON_RAG_TIMEOUT_MS)
+        }))
+
+        if (!response.ok) {
+            const errText = await response.text()
+            throw new Error(`RAG Error (${response.status}): ${errText}`)
+        }
+
+        pythonRagCooldownUntil = 0
+        return await response.json()
+    } catch (err) {
+        pythonRagCooldownUntil = Date.now() + PYTHON_RAG_COOLDOWN_MS
+        throw err
+    }
 }
 
 export const syncTextNoticeToVectorStore = async (eventId, text, title = "", docType = "notice") => {

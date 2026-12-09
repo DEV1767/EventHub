@@ -166,7 +166,7 @@ class AdvanceEventRAG:
         scope_label = f" for {event_title}" if event_title else ""
         if re.fullmatch(r"(h+i+|h+e+y+|h+e+l+o+|h+l+o+|hola|namaste|sup|yo|good\s*(morning|afternoon|evening|night)|gm|ge|gn)(\s+(there|assistant|bot|ai|bro|sir|mam|maam|team))?", normalized):
             return f"Hi! I'm your EventHub Assistant{scope_label}. Ask me anything about the schedule, venue, gate entry, rules, registration fee, prizes, or deadlines!"
-        if re.fullmatch(r"(thanks?|thank\s+(you|u)|thx|tysm|ty|ok|okay|okk+|got\s+it|cool|nice|great|awesome)", normalized):
+        if re.fullmatch(r"(?:(?:ok|okay|okk+|yes|yeah|yep|sure|alright|got\s+it|cool|nice|great|awesome)\s+)?(?:thanks?|thank\s+(?:you|u)|thx|tysm|ty)|(?:ok|okay|okk+|got\s+it|cool|nice|great|awesome|alright)", normalized):
             return f"You're welcome! Let me know if you need any more details{scope_label}."
         if re.fullmatch(r"(bye|good\s*bye|see\s+(you|u)|cya)", normalized):
             return f"Goodbye! Feel free to open this chat anytime if you have more questions{scope_label}."

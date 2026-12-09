@@ -154,12 +154,16 @@ const INJECTION_PATTERNS = [
 ]
 
 const OFF_TOPIC_PATTERNS = [
-    /write\s+(a\s+)?python\s+script/i,
+    /write\s+(a\s+)?(python|js|javascript|java|c\+\+|html|css|sql)\s+(script|code|program)/i,
+    /write\s+(a\s+)?(poem|story|song|essay|letter)\b/i,
     /solve\s+my\s+homework/i,
-    /write\s+an\s+essay\s+on/i,
-    /who\s+is\s+the\s+prime\s+minister/i,
+    /who\s+is\s+the\s+(prime\s+minister|president|ceo|founder)\b/i,
+    /capital\s+of\s+[a-z\s]+$/i,
+    /weather\s+(in|today|forecast)/i,
     /tell\s+me\s+a\s+joke/i,
-    /recipe\s+for/i
+    /recipe\s+for/i,
+    /\b\d+\s*[+*\/×÷^]\s*\d+\b/,
+    /^(?:can\s+you\s+|please\s+)?(?:tell\s+me\s+|what\s+is\s+|calculate\s+|solve\s+)?\d+\s*[-+*\/×÷^]\s*\d+\s*=?\s*\??$/i
 ]
 
 const PHONE_REGEX = /(\+91[-\s]?)?[6-9]\d{9}\b/g
@@ -189,7 +193,7 @@ export const resolveConversationalSmallTalk = (rawQuery, eventTitle = "") => {
         return `I'm your EventHub Assistant${scopeLabel}. You can ask me about schedules, venue & entry gates, registration fees, team rules, prizes, or live event announcements.`
     }
 
-    if (/^(thanks?|thank\s+(you|u)|thx|tysm|ty|ok|okay|okk+|got\s+it|cool|nice|great|awesome)$/i.test(normalized)) {
+    if (/^(?:(?:ok|okay|okk+|yes|yeah|yep|sure|alright|got\s+it|cool|nice|great|awesome)\s+)?(?:thanks?|thank\s+(?:you|u)|thx|tysm|ty)$|^(?:ok|okay|okk+|got\s+it|cool|nice|great|awesome|alright)$/i.test(normalized)) {
         return `You're welcome! Let me know if you need any more details${scopeLabel ? ` about **${eventTitle}**` : ""}.`
     }
 
@@ -329,7 +333,7 @@ const fetchQdrantChunks = async (eventId, query) => {
                 with_payload: true,
                 with_vector: false
             }),
-            signal: AbortSignal.timeout(5000)
+            signal: AbortSignal.timeout(2500)
         })
         if (!response.ok) return []
 
@@ -431,25 +435,31 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
 
         let notices = []
         let mongoDocChunks = []
+        let qdrantChunks = []
         try {
+            const qdrantPromise = isMultiEvent ? Promise.resolve([]) : fetchQdrantChunks(eventIdStr, guard.query)
             if (db) {
                 const targetIds = isMultiEvent
                     ? eventsList.map(ev => String(ev._id)).filter(Boolean)
                     : [eventIdStr]
 
-                const [noticeRows, docRows] = await Promise.all([
+                const [noticeRows, docRows, fetchedQdrant] = await Promise.all([
                     db.collection("event_notices")
                         .find({ eventId: { $in: targetIds } })
                         .sort({ createdAt: -1 })
                         .limit(15)
-                        .toArray(),
+                        .toArray()
+                        .catch(() => []),
                     db.collection("event_documents")
                         .find({ eventId: { $in: targetIds } })
                         .sort({ createdAt: -1 })
                         .limit(10)
                         .toArray()
+                        .catch(() => []),
+                    qdrantPromise
                 ])
                 notices = noticeRows
+                qdrantChunks = fetchedQdrant
                 const terms = guard.query.toLowerCase().split(/\s+/).filter(w => w.length > 2)
                 const allPdfChunks = docRows.flatMap(doc =>
                     Array.isArray(doc.chunks)
@@ -465,13 +475,15 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db 
                     .sort((a, b) => b.score - a.score)
                     .slice(0, 6)
                     .map(item => item.text)
+            } else {
+                qdrantChunks = await qdrantPromise
             }
         } catch {
             notices = []
             mongoDocChunks = []
+            qdrantChunks = []
         }
 
-        const qdrantChunks = isMultiEvent ? [] : await fetchQdrantChunks(eventIdStr, guard.query)
         const combinedChunks = [...qdrantChunks, ...mongoDocChunks].slice(0, 8)
         const rawContext = buildStructuredEventContext(
             targetEvent,
