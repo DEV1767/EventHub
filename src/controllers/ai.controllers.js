@@ -6,7 +6,7 @@ import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
-import { generateNodeRagAnswer, guardRagInput } from "../services/nodeRagService.js"
+import { generateNodeRagAnswer, guardRagInput, resolveConversationalSmallTalk } from "../services/nodeRagService.js"
 import { createLangSmithTrace } from "../utils/langsmith.js"
 import { extractPdfTextChunks } from "../utils/pdfTextExtractor.js"
 import { checkAndConsumeLlmRpmSlot, estimateTokenCount, recordAiQuery } from "../services/aiTelemetry.service.js"
@@ -270,6 +270,58 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             errorMessage: telemetry.errorMessage || "",
             requestId
         }).catch(() => {})
+    }
+
+    if (resolveConversationalSmallTalk(cleanQuery)) {
+        const scopedEventForSmallTalk =
+            eventId && eventId !== "all" ? await findEventSafely(eventId) : null
+        if (eventId && eventId !== "all" && !scopedEventForSmallTalk) {
+            throw new ApiError(404, "Event not found")
+        }
+        if (scopedEventForSmallTalk && scopedEventForSmallTalk.isAiChatEnabled === false) {
+            logger.warn("RAG_BLOCKED", `Chat attempt rejected: AI Assistant is disabled for event '${scopedEventForSmallTalk.title}' [${eventId}]`)
+            throw new ApiError(403, "AI Assistant is currently disabled by coordinators for this event")
+        }
+
+        const smallTalkAnswer = resolveConversationalSmallTalk(
+            cleanQuery,
+            scopedEventForSmallTalk?.title || ""
+        )
+        logRag({
+            eventObj: scopedEventForSmallTalk,
+            answer: smallTalkAnswer,
+            telemetry: {
+                llmCalled: false,
+                status: "success",
+                source: "smalltalk",
+                provider: "deterministic",
+                model: "",
+                promptTokens: 0,
+                completionTokens: 0,
+                totalTokens: 0
+            }
+        })
+        return res.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    answer: smallTalkAnswer,
+                    source: "EventHub Assistant",
+                    ...(scopedEventForSmallTalk
+                        ? {
+                            event: {
+                                id: scopedEventForSmallTalk._id,
+                                title: scopedEventForSmallTalk.title,
+                                venue: scopedEventForSmallTalk.venue,
+                                startDate: scopedEventForSmallTalk.startDate,
+                                endDate: scopedEventForSmallTalk.endDate
+                            }
+                        }
+                        : {})
+                },
+                "Response generated successfully"
+            )
+        )
     }
 
     const rpmCheck = await checkAndConsumeLlmRpmSlot()
