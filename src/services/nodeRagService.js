@@ -47,7 +47,13 @@ export const getCachedRagAnswer = async ({ eventId = "all", query }) => {
 
 export const setCachedRagAnswer = async ({ eventId = "all", query, payload, ttlSec }) => {
     try {
-        if (!payload?.answer || payload.source === "EventHub Security Guardrail") return
+        if (
+            !payload?.answer ||
+            payload.source === "EventHub Security Guardrail" ||
+            /i do not have information regarding that|no official details could be retrieved/i.test(payload.answer)
+        ) {
+            return
+        }
         await ConnectRedis().catch(() => {})
         if (!redisClient.isOpen) return
         const scopeId = String(eventId || "all")
@@ -95,8 +101,8 @@ export const checkRagInfrastructureHealth = async () => {
         status.redisConnected = Boolean(redisClient.isOpen)
         if (redisClient.isOpen) {
             let count = 0
-            for await (const _k of redisClient.scanIterator({ MATCH: `${RAG_CACHE_PREFIX}*`, COUNT: 100 })) {
-                count += 1
+            for await (const batch of redisClient.scanIterator({ MATCH: `${RAG_CACHE_PREFIX}*`, COUNT: 100 })) {
+                count += Array.isArray(batch) ? batch.length : 1
                 if (count >= 500) break
             }
             status.cachedAnswerCount = count

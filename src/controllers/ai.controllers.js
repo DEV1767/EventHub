@@ -48,8 +48,8 @@ const formatUtcTimestampToIst = (datePart, timePart, offsetPart) => {
 export const normalizeAiResponseDates = (text) => {
     if (!text || typeof text !== "string") return text
     return text.replace(
-        /(?<!\d)(\d{4}-\d{2}-\d{2})[T\s]?(\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/g,
-        (_match, d, t, off) => formatUtcTimestampToIst(d, t, off)
+        /(?<!\d)(\d{4})[-\u2010-\u2014](\d{2})[-\u2010-\u2014](\d{2})[T\s\u00A0\u202F]?(\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/g,
+        (_match, y, m, d, t, off) => formatUtcTimestampToIst(`${y}-${m}-${d}`, t, off)
     )
 }
 
@@ -335,9 +335,10 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     const cacheScopeId = eventId && eventId !== "all" ? String(eventId) : "all"
     const cachedRag = await getCachedRagAnswer({ eventId: cacheScopeId, query: cleanQuery })
     if (cachedRag?.answer) {
+        const normalizedCachedAnswer = normalizeAiResponseDates(cachedRag.answer)
         logRag({
             eventObj: cachedRag.event ? { _id: cachedRag.event.id, title: cachedRag.event.title } : null,
-            answer: cachedRag.answer,
+            answer: normalizedCachedAnswer,
             telemetry: {
                 llmCalled: false,
                 status: "success",
@@ -354,6 +355,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                 200,
                 {
                     ...cachedRag,
+                    answer: normalizedCachedAnswer,
                     cached: true,
                     source: cachedRag.source ? `${cachedRag.source} (Cached)` : "EventHub AI Cache"
                 },
