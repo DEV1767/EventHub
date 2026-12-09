@@ -203,7 +203,7 @@ export const resolveConversationalSmallTalk = (rawQuery, eventTitle = "") => {
         return `You're welcome! Let me know if you need any more details${scopeLabel ? ` about **${eventTitle}**` : ""}.`
     }
 
-    if (/^(bye|good\s*bye|see\s+(you|u)|cya)$/i.test(normalized)) {
+    if (/^(?:(?:ok|okay|okk+|alright|sure|cool|nice|great|thanks?|thank\s+(?:you|u)|thx)\s+)*(?:bye+|good\s*bye|see\s+(?:you|u)(?:\s+soon|\s+later)?|cya|take\s+care)$/i.test(normalized)) {
         return `Goodbye! Feel free to open this chat anytime if you have more questions${scopeLabel ? ` about **${eventTitle}**` : ""}.`
     }
 
