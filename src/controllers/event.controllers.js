@@ -19,6 +19,36 @@ import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 // Ensure Mongoose accepts all domain event categories in memory without modifying model files
 Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
 
+const enrichEventRegistrationState = (eventDoc) => {
+    const obj = typeof eventDoc?.toObject === "function" ? eventDoc.toObject() : { ...(eventDoc || {}) }
+    const nowMs = Date.now()
+    const endMs = obj.registrationEndDate ? new Date(obj.registrationEndDate).getTime() : null
+    const startMs = obj.registrationStartDate ? new Date(obj.registrationStartDate).getTime() : null
+    const isPastDeadline = Boolean(endMs && Number.isFinite(endMs) && nowMs > endMs)
+    const isBeforeStart = Boolean(startMs && Number.isFinite(startMs) && nowMs < startMs)
+    const isFull = Number(obj.maxParticipants) > 0 && Number(obj.registeredCount || 0) >= Number(obj.maxParticipants)
+    const isEventInactive = ["Completed", "Cancelled", "Deleted"].includes(obj.status)
+    const isClosed =
+        obj.registrationStatus === "Closed" ||
+        isPastDeadline ||
+        isFull ||
+        isEventInactive
+
+    let effectiveStatus = obj.registrationStatus || "Open"
+    if (isClosed) {
+        effectiveStatus = "Closed"
+    } else if (isBeforeStart) {
+        effectiveStatus = "Upcoming"
+    } else {
+        effectiveStatus = "Open"
+    }
+
+    obj.registrationStatus = effectiveStatus
+    obj.isRegistrationOpen = !isClosed && !isBeforeStart
+    obj.isRegistrationClosed = isClosed
+    return obj
+}
+
 const normalizePrizes = (rawPrizes) => {
     let parsed = rawPrizes
     if (typeof parsed === "string") {
@@ -357,8 +387,14 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     const cacheKey = `events:${collegename || "all"}:${status || "all"}:${category || "all"}:${search || "all"}:${page}:${limit}`
     const cachedData = await getCache(cacheKey)
     if (cachedData) {
+        const refreshed = {
+            ...cachedData,
+            events: Array.isArray(cachedData.events)
+                ? cachedData.events.map(enrichEventRegistrationState)
+                : []
+        }
         return res.status(200).json(
-            new ApiResponse(200, cachedData, "Events fetched from cache")
+            new ApiResponse(200, refreshed, "Events fetched from cache")
         )
     }
 
@@ -392,7 +428,7 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     ])
 
     const responseData = {
-        events,
+        events: events.map(enrichEventRegistrationState),
         totalEvents,
         page,
         totalPages: Math.ceil(totalEvents / limit)
@@ -412,7 +448,7 @@ export const getEventById = asyncHandler(async (req, res) => {
     const cachedEvent = await getCache(cacheKey)
     if (cachedEvent) {
         return res.status(200).json(
-            new ApiResponse(200, cachedEvent, "Event details fetched from cache")
+            new ApiResponse(200, enrichEventRegistrationState(cachedEvent), "Event details fetched from cache")
         )
     }
 
@@ -425,10 +461,11 @@ export const getEventById = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    await setCache(cacheKey, event, 300)
+    const enrichedEvent = enrichEventRegistrationState(event)
+    await setCache(cacheKey, enrichedEvent, 300)
 
     return res.status(200).json(
-        new ApiResponse(200, event, "Event details fetched successfully")
+        new ApiResponse(200, enrichedEvent, "Event details fetched successfully")
     )
 })
 

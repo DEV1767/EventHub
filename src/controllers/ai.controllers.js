@@ -12,6 +12,39 @@ import { extractPdfTextChunks } from "../utils/pdfTextExtractor.js"
 import { estimateTokenCount, recordAiQuery } from "../services/aiTelemetry.service.js"
 import logger from "../utils/logger.js"
 
+const formatUtcTimestampToIst = (datePart, timePart, offsetPart) => {
+    try {
+        let iso = `${datePart}T${timePart}`
+        if (offsetPart) {
+            iso += offsetPart
+        } else {
+            iso += "Z"
+        }
+        const dt = new Date(iso)
+        if (Number.isNaN(dt.getTime())) return `${datePart} ${timePart}`
+        return dt.toLocaleString("en-IN", {
+            timeZone: "Asia/Kolkata",
+            weekday: "short",
+            day: "numeric",
+            month: "short",
+            year: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true
+        }) + " IST"
+    } catch {
+        return `${datePart} ${timePart}`
+    }
+}
+
+export const normalizeAiResponseDates = (text) => {
+    if (!text || typeof text !== "string") return text
+    return text.replace(
+        /(?<!\d)(\d{4}-\d{2}-\d{2})[T\s]?(\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/g,
+        (_match, d, t, off) => formatUtcTimestampToIst(d, t, off)
+    )
+}
+
 // Safe event resolver: Handles ObjectIds, event slugs/titles, or defaults gracefully without throwing CastError
 export const findEventSafely = async (eventId) => {
     if (!eventId || typeof eventId !== "string" || !mongoose.isValidObjectId(eventId)) {
@@ -240,6 +273,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             })
             if (nodeRagResult) {
                 const { _telemetry, ...clientPayload } = nodeRagResult
+                clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
                 logRag({
                     eventObj: activeEvents.length === 1 ? primaryEvent : null,
                     answer: clientPayload.answer || "",
@@ -285,6 +319,9 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     if (process.env.PYTHON_AI_URL) {
         try {
             const result = await askRag(eventId, cleanQuery)
+            if (result?.answer) {
+                result.answer = normalizeAiResponseDates(result.answer)
+            }
             const pyUsage = result?.usage || {}
             const pTok = Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)
             const cTok = Number(pyUsage.completion_tokens || 0) || estimateTokenCount(result?.answer || "")
@@ -319,6 +356,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         })
         if (nodeRagResult) {
             const { _telemetry, ...clientPayload } = nodeRagResult
+            clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
             logRag({
                 eventObj: event,
                 answer: clientPayload.answer || "",
@@ -425,6 +463,12 @@ export const handleAgentQuery = asyncHandler(async (req, res) => {
         }
     }
 
+    if (result?.answer) {
+        result.answer = normalizeAiResponseDates(result.answer)
+    }
+    if (result?.result) {
+        result.result = normalizeAiResponseDates(result.result)
+    }
     const answerText = String(result?.answer || result?.result || "")
     const pyUsage = result?.usage || {}
     const pTok = usedPythonAgent ? (Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)) : 0

@@ -1,5 +1,6 @@
 import os
 import sys
+from datetime import datetime, timezone, timedelta
 from typing import List, Any, Dict
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -28,7 +29,25 @@ except ImportError:
 
 
 class EventDocumentLoader:
-    
+    IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
+
+    @classmethod
+    def _format_ist(cls, value: Any, fallback: str = "TBD") -> str:
+        if not value:
+            return fallback
+        try:
+            if isinstance(value, datetime):
+                dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            else:
+                raw = str(value).strip().replace("Z", "+00:00")
+                dt = datetime.fromisoformat(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            ist_dt = dt.astimezone(cls.IST_OFFSET)
+            return ist_dt.strftime("%a, %d %b %Y, %I:%M %p IST")
+        except Exception:
+            return str(value)
+
     def __init__(self, chunk_size: int = 600, chunk_overlap: int = 80):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
@@ -63,7 +82,7 @@ class EventDocumentLoader:
             f"Venue: {event.get('venue', 'TBD')}\n"
             f"Participation: {event.get('participationType', 'Individual')} ({team_info})\n"
             f"Registration Fee: Rs. {event.get('registrationFee', 0)}\n"
-            f"Timeline: {event.get('startDate', 'TBD')} to {event.get('endDate', 'TBD')}"
+            f"Timeline: {self._format_ist(event.get('startDate'), 'TBD')} to {self._format_ist(event.get('endDate'), 'TBD')}"
         )
         raw_docs.append(Document(page_content=event_content, metadata={**base_metadata, "doc_type": "overview"}))
 
@@ -71,7 +90,7 @@ class EventDocumentLoader:
             f"Event: {title}\n"
             f"Eligibility: {event.get('eligibility', 'Open to all students')}\n"
             f"Registration Instructions: {event.get('registrationInstructions', 'N/A')}\n"
-            f"Registration Window: {event.get('registrationStartDate', 'N/A')} to {event.get('registrationEndDate', 'N/A')}"
+            f"Registration Window: {self._format_ist(event.get('registrationStartDate'), 'N/A')} to {self._format_ist(event.get('registrationEndDate'), 'N/A')}"
         )
         raw_docs.append(Document(page_content=eligibility_info, metadata={**base_metadata, "doc_type": "eligibility"}))
 
