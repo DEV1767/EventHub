@@ -1221,6 +1221,7 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
         range: parsedRange.key,
         summary: {
             today: dailySummary.today || {},
+            rpm: dailySummary.rpm || {},
             limits: dailySummary.limits || {},
             rangeTotals: {
                 totalQueries: Number(agg.totalQueries || 0),

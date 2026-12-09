@@ -22,6 +22,115 @@ const getUtcDayKey = (date = new Date()) => {
     return `${y}-${m}-${d}`
 }
 
+const getUtcMinuteKey = (date = new Date()) => {
+    const d = getUtcDayKey(date).replace(/-/g, "")
+    const h = String(date.getUTCHours()).padStart(2, "0")
+    const min = String(date.getUTCMinutes()).padStart(2, "0")
+    return `${d}${h}${min}`
+}
+
+export const checkAndConsumeLlmRpmSlot = async () => {
+    const { rpmLimit } = getAiLimitsConfig()
+    const now = new Date()
+    const retryAfterSec = Math.max(1, 60 - now.getUTCSeconds())
+
+    try {
+        await ConnectRedis().catch(() => {})
+        if (!redisClient.isOpen) {
+            return { allowed: true, used: 0, limit: rpmLimit, nearLimit: false, retryAfterSec }
+        }
+
+        const minuteKey = getUtcMinuteKey(now)
+        const guardKey = `metrics:ai:rpm:guard:${minuteKey}`
+        const count = await redisClient.incr(guardKey)
+        if (count === 1) {
+            await redisClient.expire(guardKey, 70)
+        }
+
+        const allowed = count <= rpmLimit
+        const used = Math.min(count, rpmLimit)
+        const nearLimit = allowed && count >= Math.ceil(rpmLimit * 0.8)
+        return { allowed, used, limit: rpmLimit, nearLimit, retryAfterSec }
+    } catch {
+        return { allowed: true, used: 0, limit: rpmLimit, nearLimit: false, retryAfterSec }
+    }
+}
+
+export const getAiRpmStats = async (minutes = 15) => {
+    const { rpmLimit } = getAiLimitsConfig()
+    const now = new Date()
+    const currentStartMs = Math.floor(now.getTime() / 60000) * 60000
+    const windowCount = Math.max(1, Math.min(60, Number(minutes) || 15))
+    const buckets = []
+
+    for (let i = windowCount - 1; i >= 0; i--) {
+        const d = new Date(currentStartMs - i * 60000)
+        buckets.push({
+            minuteKey: getUtcMinuteKey(d),
+            isoMinute: d.toISOString(),
+            label: `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`
+        })
+    }
+
+    await Promise.all([
+        ConnectRedis().catch(() => {}),
+        connectLogDb().catch(() => {})
+    ])
+
+    const AiQueryLog = getAiQueryLogModel()
+    const sinceDate = new Date(currentStartMs - (windowCount - 1) * 60000)
+
+    const [llmVals, allVals, mongoRows] = await Promise.all([
+        redisClient.isOpen ? redisClient.mGet(buckets.map((b) => `metrics:ai:rpm:llm:${b.minuteKey}`)).catch(() => []) : Promise.resolve([]),
+        redisClient.isOpen ? redisClient.mGet(buckets.map((b) => `metrics:ai:rpm:all:${b.minuteKey}`)).catch(() => []) : Promise.resolve([]),
+        AiQueryLog.aggregate([
+            { $match: { timestamp: { $gte: sinceDate } } },
+            {
+                $group: {
+                    _id: {
+                        $dateToString: { format: "%Y%m%d%H%M", date: "$timestamp", timezone: "UTC" }
+                    },
+                    totalQueries: { $sum: 1 },
+                    llmCalls: { $sum: { $cond: ["$llmCalled", 1, 0] } }
+                }
+            }
+        ]).catch(() => [])
+    ])
+
+    const mongoMap = new Map()
+    for (const row of mongoRows || []) {
+        mongoMap.set(String(row._id), {
+            llmCalls: Number(row.llmCalls || 0),
+            totalQueries: Number(row.totalQueries || 0)
+        })
+    }
+
+    const series = buckets.map((b, idx) => {
+        const mongoEntry = mongoMap.get(b.minuteKey) || { llmCalls: 0, totalQueries: 0 }
+        const llmCalls = Math.max(Number(llmVals?.[idx] || 0), mongoEntry.llmCalls)
+        const totalQueries = Math.max(Number(allVals?.[idx] || 0), mongoEntry.totalQueries)
+        return {
+            minute: b.isoMinute,
+            label: b.label,
+            llmCalls,
+            totalQueries
+        }
+    })
+
+    const current = series[series.length - 1] || { llmCalls: 0, totalQueries: 0 }
+    const peakRpm15m = series.reduce((mx, s) => Math.max(mx, s.llmCalls), 0)
+    const totalLast15m = series.reduce((sum, s) => sum + s.llmCalls, 0)
+
+    return {
+        currentMinuteRpm: current.llmCalls,
+        currentMinuteQueries: current.totalQueries,
+        rpmLimit,
+        peakRpm15m,
+        totalLast15m,
+        series
+    }
+}
+
 export const getAiLimitsConfig = () => {
     const parseLimit = (val, fallback) => {
         const n = Number(val)
@@ -142,6 +251,9 @@ export const recordAiQuery = async ({
         ]
 
         if (redisClient.isOpen) {
+            const minuteKey = getUtcMinuteKey(now)
+            const rpmAllKey = `metrics:ai:rpm:all:${minuteKey}`
+            const rpmLlmKey = `metrics:ai:rpm:llm:${minuteKey}`
             const multi = redisClient.multi()
             multi.hIncrBy(redisKey, "totalQueries", 1)
             multi.hIncrBy(redisKey, kind === "agent" ? "agentQueries" : "ragQueries", 1)
@@ -153,6 +265,12 @@ export const recordAiQuery = async ({
             if (cTok > 0) multi.hIncrBy(redisKey, "completionTokens", cTok)
             if (tTok > 0) multi.hIncrBy(redisKey, "totalTokens", tTok)
             multi.expire(redisKey, sec)
+            multi.incr(rpmAllKey)
+            multi.expire(rpmAllKey, 3600)
+            if (llmCalled) {
+                multi.incr(rpmLlmKey)
+                multi.expire(rpmLlmKey, 3600)
+            }
             tasks.push(multi.exec())
         }
 
@@ -233,9 +351,21 @@ export const getDailyAiSummary = async (date = new Date()) => {
         }
     }
 
-    const baseLimits = getAiLimitsConfig()
+    const [baseLimits, rpmStats] = await Promise.all([
+        Promise.resolve(getAiLimitsConfig()),
+        getAiRpmStats(15).catch(() => ({
+            currentMinuteRpm: 0,
+            currentMinuteQueries: 0,
+            rpmLimit: 30,
+            peakRpm15m: 0,
+            totalLast15m: 0,
+            series: []
+        }))
+    ])
+
     return {
         today,
+        rpm: rpmStats,
         limits: {
             ...baseLimits,
             groqLimitTokens: groqSnapshot?.limitTokens ?? null,
@@ -253,6 +383,8 @@ export default {
     getAiLimitsConfig,
     estimateTokenCount,
     recordGroqRateLimitHeaders,
+    checkAndConsumeLlmRpmSlot,
+    getAiRpmStats,
     recordAiQuery,
     getDailyAiSummary
 }

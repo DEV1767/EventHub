@@ -6,10 +6,10 @@ import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
-import { generateNodeRagAnswer } from "../services/nodeRagService.js"
+import { generateNodeRagAnswer, guardRagInput } from "../services/nodeRagService.js"
 import { createLangSmithTrace } from "../utils/langsmith.js"
 import { extractPdfTextChunks } from "../utils/pdfTextExtractor.js"
-import { estimateTokenCount, recordAiQuery } from "../services/aiTelemetry.service.js"
+import { checkAndConsumeLlmRpmSlot, estimateTokenCount, recordAiQuery } from "../services/aiTelemetry.service.js"
 import logger from "../utils/logger.js"
 
 const formatUtcTimestampToIst = (datePart, timePart, offsetPart) => {
@@ -227,6 +227,27 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     const actorRole = req.optionalUser?.role || req.user?.role || "anonymous"
     const requestId = req.requestId || ""
 
+    const guard = guardRagInput(cleanQuery)
+    if (!guard.safe) {
+        recordAiQuery({
+            kind: "rag",
+            source: "guardrail",
+            eventId: String(eventId || ""),
+            userId: actorUserId,
+            userRole: actorRole,
+            query: cleanQuery,
+            answer: guard.message,
+            llmCalled: false,
+            provider: "guardrail",
+            latencyMs: Date.now() - t0,
+            status: "blocked",
+            requestId
+        }).catch(() => {})
+        return res.status(200).json(
+            new ApiResponse(200, { answer: guard.message, source: "EventHub Security Guardrail" }, "Query blocked by safety guardrail")
+        )
+    }
+
     const logRag = ({ eventObj = null, answer = "", telemetry = {}, status = "success", source = "node-rag" }) => {
         recordAiQuery({
             kind: "rag",
@@ -246,9 +267,45 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             estimatedTokens: Boolean(telemetry.estimatedTokens),
             latencyMs: Date.now() - t0,
             status: telemetry.status || status,
+            errorMessage: telemetry.errorMessage || "",
             requestId
         }).catch(() => {})
     }
+
+    const rpmCheck = await checkAndConsumeLlmRpmSlot()
+    res.setHeader("X-AI-RPM-Used", String(rpmCheck.used))
+    res.setHeader("X-AI-RPM-Limit", String(rpmCheck.limit))
+
+    if (!rpmCheck.allowed) {
+        const limitMsg = `AI assistant is experiencing high traffic (${rpmCheck.limit} requests/min limit reached). Please wait ${rpmCheck.retryAfterSec}s and try again.`
+        logRag({
+            answer: limitMsg,
+            status: "blocked",
+            source: "rpm-guard",
+            telemetry: { llmCalled: false, provider: "rpm-guard", errorMessage: `RPM limit reached (${rpmCheck.used}/${rpmCheck.limit})` }
+        })
+        res.setHeader("Retry-After", String(rpmCheck.retryAfterSec))
+        res.locals.errorMessage = limitMsg
+        return res.status(429).json({
+            success: false,
+            statusCode: 429,
+            code: "AI_RPM_LIMIT",
+            requestId: requestId || res.locals.requestId || null,
+            retryAfterSec: rpmCheck.retryAfterSec,
+            rpmUsed: rpmCheck.used,
+            rpmLimit: rpmCheck.limit,
+            message: limitMsg
+        })
+    }
+
+    const trafficNotice = rpmCheck.nearLimit
+        ? {
+            level: "high",
+            rpmUsed: rpmCheck.used,
+            rpmLimit: rpmCheck.limit,
+            message: `High chatbot traffic (${rpmCheck.used}/${rpmCheck.limit} req/min). Requests may temporarily pause above ${rpmCheck.limit}/min.`
+        }
+        : null
 
     if (!eventId || eventId === "all") {
         const activeEvents = await Event.find({
@@ -279,6 +336,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                     answer: clientPayload.answer || "",
                     telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" }
                 })
+                if (trafficNotice) clientPayload.trafficNotice = trafficNotice
                 return res.status(200).json(
                     new ApiResponse(200, clientPayload, "Response generated successfully")
                 )
@@ -340,6 +398,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                 }
             })
             logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${cleanQuery}"`)
+            if (trafficNotice) result.trafficNotice = trafficNotice
             return res.status(200).json(
                 new ApiResponse(200, result, "Response generated successfully")
             )
@@ -363,6 +422,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                 telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" }
             })
             logger.ai("RAG_NODE_ANSWERED", `Answer generated via Node RAG engine for query: "${cleanQuery}"`)
+            if (trafficNotice) clientPayload.trafficNotice = trafficNotice
             return res.status(200).json(
                 new ApiResponse(200, clientPayload, "Response generated successfully")
             )
