@@ -17,7 +17,9 @@ import { buildOtpEmailHtml, buildPasswordResetEmailHtml } from "../utils/emailTe
 import { qstashClient } from "../config/qstash.js"
 import { recordEmailQueued } from "../services/emailLog.service.js"
 import { generateRegistrationQR } from "../utils/qr.js"
-import { setCache } from "../utils/redis.helpers.js"
+import { deleteCache, deleteCachePattern, setCache } from "../utils/redis.helpers.js"
+import { deletFromCloudinary } from "../utils/cloudinary.js"
+import { invalidateEventRagCache } from "../services/nodeRagService.js"
 import crypto from "crypto"
 import {
     clearUserCache,
@@ -478,6 +480,7 @@ export const softDeleteAdminRecord = asyncHandler(async (req, res) => {
             doc.deletedAt = new Date()
             doc.deletedBy = req.admin._id
             doc.deleteReason = reason
+            doc.purgeAt = typeKey === "events" ? new Date(Date.now() + 3 * 24 * 60 * 60 * 1000) : null
 
             if (typeKey === "users") {
                 const ref = doc.statusRef || generateStatusRef("DEL")
@@ -493,7 +496,26 @@ export const softDeleteAdminRecord = asyncHandler(async (req, res) => {
 
             await doc.save({ validateBeforeSave: false })
 
-            if (typeKey === "users") {
+            if (typeKey === "events") {
+                const cascadePatch = {
+                    $set: {
+                        isDeleted: true,
+                        deletedAt: doc.deletedAt,
+                        deletedBy: req.admin._id,
+                        deleteReason: "Parent event deleted",
+                        purgeAt: doc.purgeAt
+                    }
+                }
+                await Promise.all([
+                    Team.updateMany({ eventId: id, isDeleted: { $ne: true } }, cascadePatch).setOptions({ withDeleted: true }),
+                    Expense.updateMany({ eventId: id, isDeleted: { $ne: true } }, cascadePatch).setOptions({ withDeleted: true }),
+                    Coordinator.updateMany({ eventId: id, isDeleted: { $ne: true } }, cascadePatch).setOptions({ withDeleted: true }),
+                    deleteCache(`event:${id}`),
+                    deleteCache(`events:${doc.collegename}`),
+                    deleteCachePattern("events:*")
+                ])
+                invalidateEventRagCache(id).catch(() => {})
+            } else if (typeKey === "users") {
                 await setUserBlockInRedis({ userId: id, status: "suspended", ref: doc.statusRef })
                 await clearUserCache(id)
             } else if (typeKey === "registrations") {
@@ -549,6 +571,7 @@ export const restoreAdminRecord = asyncHandler(async (req, res) => {
             doc.deletedAt = null
             doc.deletedBy = null
             doc.deleteReason = ""
+            doc.purgeAt = null
 
             if (typeKey === "users") {
                 doc.status = "active"
@@ -560,7 +583,27 @@ export const restoreAdminRecord = asyncHandler(async (req, res) => {
 
             await doc.save({ validateBeforeSave: false })
 
-            if (typeKey === "users") {
+            if (typeKey === "events") {
+                const restorePatch = {
+                    $set: {
+                        isDeleted: false,
+                        deletedAt: null,
+                        deletedBy: null,
+                        deleteReason: "",
+                        purgeAt: null
+                    }
+                }
+                await Promise.all([
+                    Team.updateMany({ eventId: id, deleteReason: "Parent event deleted" }, restorePatch).setOptions({ withDeleted: true }),
+                    Expense.updateMany({ eventId: id, deleteReason: "Parent event deleted" }, restorePatch).setOptions({ withDeleted: true }),
+                    Coordinator.updateMany({ eventId: id, deleteReason: "Parent event deleted" }, restorePatch).setOptions({ withDeleted: true }),
+                    deleteCache(`event:${id}`),
+                    deleteCache(`events:${doc.collegename}`),
+                    deleteCachePattern("events:*")
+                ])
+                await recountEventRegistrations(id).catch(() => {})
+                invalidateEventRagCache(id).catch(() => {})
+            } else if (typeKey === "users") {
                 await setUserBlockInRedis({ userId: id, status: "active" })
                 await clearUserCache(id)
             } else if (typeKey === "registrations") {
@@ -616,7 +659,20 @@ export const purgeAdminRecord = asyncHandler(async (req, res) => {
             }
 
             await Model.deleteOne({ _id: id })
-            if (typeKey === "users") {
+            if (typeKey === "events") {
+                if (doc.banner?.public_id) {
+                    await deletFromCloudinary(doc.banner.public_id).catch(() => {})
+                }
+                await Promise.all([
+                    Team.deleteMany({ eventId: id }).setOptions({ withDeleted: true }),
+                    Expense.deleteMany({ eventId: id }).setOptions({ withDeleted: true }),
+                    Coordinator.deleteMany({ eventId: id }).setOptions({ withDeleted: true }),
+                    deleteCache(`event:${id}`),
+                    deleteCache(`events:${doc.collegename}`),
+                    deleteCachePattern("events:*")
+                ])
+                invalidateEventRagCache(id).catch(() => {})
+            } else if (typeKey === "users") {
                 await setUserBlockInRedis({ userId: id, status: "active" })
                 await clearUserCache(id)
             } else if (typeKey === "registrations") {

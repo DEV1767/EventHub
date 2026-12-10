@@ -14,6 +14,7 @@ import { createEventSchema } from "../validators/joi.validators.js"
 import { uploadPdfToVectorStore, syncEventToVectorStore } from "../utils/aiClient.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { invalidateEventRagCache } from "../services/nodeRagService.js"
+import { invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
 import { assertEventAccess, isSameCollege } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
@@ -1316,24 +1317,52 @@ export const deleteEvent = asyncHandler(async (req, res) => {
         throw new ApiError(403, "You do not have permission to delete this event")
     }
 
-    if (event.banner?.public_id) {
-        await deletFromCloudinary(event.banner.public_id).catch(() => {})
+    const now = new Date()
+    const purgeAt = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000)
+    const reason = String(req.body?.reason || "Deleted by faculty").trim()
+
+    event.isDeleted = true
+    event.deletedAt = now
+    event.deletedBy = req.user._id
+    event.deleteReason = reason
+    event.purgeAt = purgeAt
+    await event.save({ validateBeforeSave: false })
+
+    const cascadePatch = {
+        $set: {
+            isDeleted: true,
+            deletedAt: now,
+            deletedBy: req.user._id,
+            deleteReason: "Parent event deleted",
+            purgeAt
+        }
     }
 
     await Promise.all([
-        Event.findByIdAndDelete(id),
-        Coordinator.deleteMany({ eventId: id }),
-        Team.deleteMany({ eventId: id }),
-        Expense.deleteMany({ eventId: id })
+        Team.updateMany({ eventId: id, isDeleted: { $ne: true } }, cascadePatch).setOptions({ withDeleted: true }),
+        Expense.updateMany({ eventId: id, isDeleted: { $ne: true } }, cascadePatch).setOptions({ withDeleted: true }),
+        Coordinator.updateMany({ eventId: id, isDeleted: { $ne: true } }, cascadePatch).setOptions({ withDeleted: true })
     ])
 
-    await deleteCache(`event:${id}`)
-    await deleteCache(`events:${event.collegename}`)
-    await deleteCachePattern("events:*")
+    await Promise.all([
+        deleteCache(`event:${id}`),
+        deleteCache(`events:${event.collegename}`),
+        deleteCachePattern("events:*"),
+        invalidateAdminCacheByPrefix("admin:cache:mgmt:")
+    ])
     invalidateEventRagCache(id).catch(() => {})
 
     return res.status(200).json(
-        new ApiResponse(200, {}, "Event deleted successfully")
+        new ApiResponse(
+            200,
+            {
+                id: String(event._id),
+                deletedAt: now.toISOString(),
+                purgeAt: purgeAt.toISOString(),
+                retentionDays: 3
+            },
+            "Event & team registrations moved to Trash (recoverable by Admin for 3 days)"
+        )
     )
 })
 

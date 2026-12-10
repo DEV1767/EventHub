@@ -1,5 +1,6 @@
 
 import mongoose from "mongoose"
+import softDeletePlugin from "../utils/softDeletePlugin.js"
 
 const CoordinatorSchema = new mongoose.Schema({
     userId: {
@@ -54,6 +55,8 @@ const CoordinatorSchema = new mongoose.Schema({
 
 }, { timestamps: true })
 
+
+CoordinatorSchema.plugin(softDeletePlugin)
 
 CoordinatorSchema.index(
     { userId: 1, eventId: 1 },

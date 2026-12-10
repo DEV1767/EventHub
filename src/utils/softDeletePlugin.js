@@ -32,8 +32,20 @@ export const softDeletePlugin = (schema) => {
             type: String,
             trim: true,
             default: ""
+        },
+        purgeAt: {
+            type: Date,
+            default: null
         }
     })
+
+    schema.index(
+        { purgeAt: 1 },
+        {
+            expireAfterSeconds: 0,
+            partialFilterExpression: { purgeAt: { $type: "date" } }
+        }
+    )
 
     for (const method of QUERY_HOOK_METHODS) {
         schema.pre(method, function () {
