@@ -8,6 +8,7 @@ import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVec
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
 import {
     appendRagThreadTurn,
+    buildRagFollowUpSuggestions,
     checkRagInfrastructureHealth,
     generateNodeRagAnswer,
     getCachedRagAnswer,
@@ -268,7 +269,19 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             requestId
         }).catch(() => {})
         return res.status(200).json(
-            new ApiResponse(200, { answer: guard.message, source: "EventHub Security Guardrail" }, "Query blocked by safety guardrail")
+            new ApiResponse(
+                200,
+                {
+                    answer: guard.message,
+                    source: "EventHub Security Guardrail",
+                    followUpSuggestions: buildRagFollowUpSuggestions({
+                        query: cleanQuery,
+                        answer: guard.message,
+                        source: "guardrail"
+                    })
+                },
+                "Query blocked by safety guardrail"
+            )
         )
     }
 
@@ -332,6 +345,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                 {
                     answer: smallTalkAnswer,
                     source: "EventHub Assistant",
+                    followUpSuggestions: buildRagFollowUpSuggestions({
+                        query: cleanQuery,
+                        answer: smallTalkAnswer,
+                        event: scopedEventForSmallTalk,
+                        source: "smalltalk"
+                    }),
                     ...(scopedEventForSmallTalk
                         ? {
                             event: {
@@ -350,7 +369,8 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     }
 
     const threadHistory = threadId ? await getRagThreadHistory({ threadId, eventId: cacheScopeId }) : []
-    const useFollowUpContext = threadHistory.length > 0 && isFollowUpQuery(cleanQuery)
+    const useFollowUpContext =
+        threadHistory.length > 0 && isFollowUpQuery(cleanQuery, { isGlobalScope: cacheScopeId === "all" })
     const activeHistory = useFollowUpContext ? threadHistory : []
 
     const cachedRag = useFollowUpContext ? null : await getCachedRagAnswer({ eventId: cacheScopeId, query: cleanQuery })
@@ -378,6 +398,14 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                     ...cachedRag,
                     answer: normalizedCachedAnswer,
                     cached: true,
+                    followUpSuggestions:
+                        cachedRag.followUpSuggestions ||
+                        buildRagFollowUpSuggestions({
+                            query: cleanQuery,
+                            answer: normalizedCachedAnswer,
+                            event: cachedRag.event || null,
+                            source: "redis-cache"
+                        }),
                     source: cachedRag.source ? `${cachedRag.source} (Cached)` : "EventHub AI Cache"
                 },
                 "Response served from cache"
@@ -460,6 +488,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                     telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" }
                 })
                 if (trafficNotice) clientPayload.trafficNotice = trafficNotice
+                clientPayload.followUpSuggestions = buildRagFollowUpSuggestions({
+                    query: cleanQuery,
+                    answer: clientPayload.answer,
+                    event: activeEvents.length === 1 ? primaryEvent : null,
+                    source: "node-rag"
+                })
                 return res.status(200).json(
                     new ApiResponse(200, clientPayload, "Response generated successfully")
                 )
@@ -474,6 +508,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             new ApiResponse(200, {
                 answer,
                 source: "Campus Event Knowledge Base",
+                followUpSuggestions: buildRagFollowUpSuggestions({
+                    query: cleanQuery,
+                    answer,
+                    event: primaryEvent,
+                    source: "fallback-kb"
+                }),
                 event: {
                     id: primaryEvent._id,
                     title: primaryEvent.title,
@@ -532,6 +572,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             })
             logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${cleanQuery}"`)
             if (trafficNotice) result.trafficNotice = trafficNotice
+            result.followUpSuggestions = buildRagFollowUpSuggestions({
+                query: cleanQuery,
+                answer: result?.answer || "",
+                event,
+                source: "python-rag"
+            })
             return res.status(200).json(
                 new ApiResponse(200, result, "Response generated successfully")
             )
@@ -566,6 +612,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             })
             logger.ai("RAG_NODE_ANSWERED", `Answer generated via Node RAG engine for query: "${cleanQuery}"`)
             if (trafficNotice) clientPayload.trafficNotice = trafficNotice
+            clientPayload.followUpSuggestions = buildRagFollowUpSuggestions({
+                query: cleanQuery,
+                answer: clientPayload.answer,
+                event,
+                source: "node-rag"
+            })
             return res.status(200).json(
                 new ApiResponse(200, clientPayload, "Response generated successfully")
             )
@@ -580,6 +632,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         new ApiResponse(200, {
             answer,
             source: "Campus Event Knowledge Base",
+            followUpSuggestions: buildRagFollowUpSuggestions({
+                query: cleanQuery,
+                answer,
+                event,
+                source: "fallback-kb"
+            }),
             event: {
                 id: event._id,
                 title: event.title,

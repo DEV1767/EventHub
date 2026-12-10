@@ -17,14 +17,92 @@ export const sanitizeRagThreadId = (rawId) => {
     return /^[a-zA-Z0-9_-]{6,64}$/.test(clean) ? clean : ""
 }
 
-export const isFollowUpQuery = (rawQuery) => {
+export const isFollowUpQuery = (rawQuery, { isGlobalScope = false } = {}) => {
     const q = String(rawQuery || "").trim()
     if (!q) return false
-    return (
+    if (
         /\b(it|its|that|those|same|there|they|them|their|above|previous)\b/i.test(q) ||
         /^(?:and|also|plus|what about|how about|more\s+(?:details|info)|tell\s+me\s+(?:more|about\s+(?:it|that))|ya\s+tell|yes\s+tell|explain\s+more|elaborate)\b/i.test(q) ||
         /^(?:ya|yes|yeah|ok|okay)\s+(?:tell\s+me|what|when|where|how|why)\b/i.test(q)
-    )
+    ) {
+        return true
+    }
+    if (isGlobalScope) {
+        const wordCount = q.split(/\s+/).filter(Boolean).length
+        if (wordCount <= 3 && !/\b(events?|all|list|upcoming|ongoing|campus)\b/i.test(q)) {
+            return true
+        }
+    }
+    return false
+}
+
+export const buildRagFollowUpSuggestions = ({ query = "", answer = "", event = null, source = "" } = {}) => {
+    const qLower = String(query || "").toLowerCase()
+    const srcLower = String(source || "").toLowerCase()
+
+    if (!event) {
+        if (srcLower.includes("guardrail") || srcLower.includes("smalltalk")) {
+            return [
+                "Which events are upcoming or ongoing?",
+                "How do I register for an event?",
+                "How do gate passes work?"
+            ]
+        }
+        const generalPool = [
+            { key: "upcoming", match: /upcoming|ongoing|events|list/, text: "Which events are upcoming or ongoing?" },
+            { key: "register", match: /register|registration|sign\s*up/, text: "How do I register for an event?" },
+            { key: "pass", match: /pass|qr|gate|check-in/, text: "How do gate passes work?" },
+            { key: "fee", match: /fee|free|prize|payment/, text: "Which events have prize pools?" }
+        ]
+        return generalPool
+            .filter((item) => !item.match.test(qLower))
+            .slice(0, 3)
+            .map((item) => item.text)
+    }
+
+    if (srcLower.includes("smalltalk") && /^(hi|doing great|goodbye|you're welcome)/i.test(String(answer || "").trim())) {
+        return [
+            "Give me a quick overview of this event",
+            "What is the schedule and timing?",
+            "Where is the venue and entry gate?"
+        ]
+    }
+
+    if (srcLower.includes("guardrail")) {
+        return [
+            "What is the schedule and timing?",
+            "Where is the venue and entry gate?",
+            "What are the rules and eligibility?"
+        ]
+    }
+
+    const hasPrizes =
+        Number(event?.prizes?.totalPool || 0) > 0 ||
+        Number(event?.prizes?.first || 0) > 0 ||
+        (Array.isArray(event?.prizes?.tiers) && event.prizes.tiers.some((t) => Number(t?.amount || 0) > 0))
+
+    const pool = [
+        { key: "schedule", match: /schedule|timing|date|time|when|deadline/, text: "What is the schedule and timing?" },
+        { key: "venue", match: /venue|location|where|gate|hall|room/, text: "Where is the venue and entry gate?" },
+        { key: "rules", match: /rule|eligib|guideline|team|member|requirement/, text: "What are the rules and eligibility?" },
+        {
+            key: "fee",
+            match: /fee|cost|price|free|prize|reward|cash/,
+            text: hasPrizes ? "What is the registration fee and prize pool?" : "What is the registration fee?"
+        },
+        ...(event?.isMealDistributionEnabled || event?.foodPassEnabled
+            ? [{ key: "food", match: /food|meal|breakfast|lunch|dinner/, text: "What are the food pass timings?" }]
+            : []),
+        ...(event?.submissionSettings?.isRequired
+            ? [{ key: "ppt", match: /ppt|presentation|submission|drive|slide/, text: "What are the PPT and submission guidelines?" }]
+            : []),
+        { key: "overview", match: /overview|tell me|about|detail/, text: "Give me a quick overview of this event" }
+    ]
+
+    return pool
+        .filter((item) => !item.match.test(qLower))
+        .slice(0, 3)
+        .map((item) => item.text)
 }
 
 export const getRagThreadHistory = async ({ threadId, eventId = "all" }) => {
