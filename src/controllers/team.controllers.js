@@ -362,8 +362,22 @@ export const getMyRegistrations = asyncHandler(async (req, res) => {
         .populate("eventId", "title venue startDate endDate banner registrationFee status")
         .sort({ createdAt: -1 })
 
+    const orphanedIds = []
+    const activeRegistrations = []
+    for (const reg of registrations) {
+        if (!reg.eventId) {
+            orphanedIds.push(reg._id)
+        } else if (reg.eventId.status !== "Deleted") {
+            activeRegistrations.push(reg)
+        }
+    }
+
+    if (orphanedIds.length > 0) {
+        Team.deleteMany({ _id: { $in: orphanedIds } }).catch(() => {})
+    }
+
     return res.status(200).json(
-        new ApiResponse(200, registrations, "Registrations fetched successfully")
+        new ApiResponse(200, activeRegistrations, "Registrations fetched successfully")
     )
 })
 
