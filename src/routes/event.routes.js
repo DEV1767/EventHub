@@ -5,6 +5,7 @@ import {
     getEventById,
     updateEvent,
     deleteEvent,
+    exportEventData,
     toggleRulesVisibility,
     inviteCoordinator,
     getEventCoordinators,
@@ -38,6 +39,9 @@ router.route("/:id")
     .get(getEventById)
     .put(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, eventUploadFields, updateEvent)
     .delete(verifyJWT, deleteEvent)
+
+router.route("/:id/export")
+    .get(verifyJWT, exportEventData)
 
 router.route("/:id/load-event-data")
     .post(verifyJWT, authorizeRoles("faculty", "principal", "admin", "student"), analyticsRateLimiter, loadEventDataToRedis)

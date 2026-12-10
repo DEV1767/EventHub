@@ -3,6 +3,7 @@ import Event from "../models/event.models.js"
 import User from "../models/user.models.js"
 import Team from "../models/team.models.js"
 import Coordinator from "../models/coordinator.models.js"
+import Expense from "../models/expense.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary, deletFromCloudinary } from "../utils/cloudinary.js"
@@ -1164,6 +1165,139 @@ export const removeMentor = asyncHandler(async (req, res) => {
     )
 })
 
+export const exportEventData = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    const event = await Event.findById(id)
+        .populate("createdBy", "name email department")
+        .populate("coordinators", "name email phonenumber department")
+        .lean()
+
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    const isCreator = event.createdBy?._id
+        ? event.createdBy._id.toString() === req.user._id?.toString()
+        : event.createdBy?.toString() === req.user._id?.toString()
+    const isAdmin = req.user.role === "admin"
+    const isFacultyOrPrincipal =
+        ["faculty", "principal"].includes(req.user.role) &&
+        (!event.collegename || !req.user.collegename || isSameCollege(event.collegename, req.user.collegename))
+
+    if (!isCreator && !isAdmin && !isFacultyOrPrincipal) {
+        await assertEventAccess(event, req.user, {
+            allowCollegeStaff: true,
+            errorMessage: "You do not have permission to export this event's data"
+        })
+    }
+
+    const [teams, expenses] = await Promise.all([
+        Team.find({ eventId: id })
+            .populate("leaderId", "name firstname lastname email phonenumber department collegename usn")
+            .sort({ createdAt: 1 })
+            .lean(),
+        Expense.find({ eventId: id })
+            .populate("submittedBy", "name email role")
+            .sort({ createdAt: 1 })
+            .lean()
+    ])
+
+    const enrichedEvent = enrichEventRegistrationState(event)
+    const confirmedTeams = teams.filter((t) => t.registrationStatus === "confirmed")
+    const checkedInTeams = teams.filter((t) => Boolean(t.checkedIn))
+    const totalParticipants = teams.reduce(
+        (acc, t) => acc + (Array.isArray(t.members) && t.members.length > 0 ? t.members.length : 1),
+        0
+    )
+    const totalExpenses = expenses.reduce((sum, ex) => sum + (Number(ex.amount) || 0), 0)
+    const approvedExpenses = expenses
+        .filter((ex) => ex.status === "approved")
+        .reduce((sum, ex) => sum + (Number(ex.amount) || 0), 0)
+
+    const formattedTeams = teams.map((t) => ({
+        teamId: String(t._id),
+        teamName: t.teamName || "Individual Entry",
+        registrationNumber: t.registrationNumber || "",
+        registrationStatus: t.registrationStatus || "",
+        paymentStatus: t.paymentStatus || "",
+        transactionId: t.transactionId || "",
+        amountPaid: Number(t.amountPaid || event.registrationFee || 0),
+        checkedIn: Boolean(t.checkedIn),
+        checkedInAt: t.checkedInAt || null,
+        leaderName:
+            t.leaderId?.name ||
+            `${t.leaderId?.firstname || ""} ${t.leaderId?.lastname || ""}`.trim() ||
+            t.members?.[0]?.name ||
+            "",
+        leaderEmail: t.leaderId?.email || t.members?.[0]?.email || "",
+        leaderPhone: t.leaderId?.phonenumber || t.members?.[0]?.phone || "",
+        department: t.leaderId?.department || t.members?.[0]?.department || "",
+        members: Array.isArray(t.members)
+            ? t.members.map((m) => ({
+                name: m.name || "",
+                email: m.email || "",
+                usn: m.usn || m.collegeId || "",
+                department: m.department || "",
+                phone: m.phone || ""
+            }))
+            : [],
+        createdAt: t.createdAt || null
+    }))
+
+    const formattedExpenses = expenses.map((ex) => ({
+        expenseId: String(ex._id),
+        title: ex.title || ex.description || ex.category || "Expense",
+        category: ex.category || "Other",
+        amount: Number(ex.amount || 0),
+        status: ex.status || "pending",
+        submittedBy: ex.submittedBy?.name || ex.submittedBy?.email || "",
+        notes: ex.notes || ex.remarks || "",
+        createdAt: ex.createdAt || null
+    }))
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                exportedAt: new Date().toISOString(),
+                event: {
+                    id: String(enrichedEvent._id),
+                    title: enrichedEvent.title,
+                    category: enrichedEvent.category,
+                    department: enrichedEvent.department,
+                    collegename: enrichedEvent.collegename,
+                    venue: enrichedEvent.venue,
+                    status: enrichedEvent.status,
+                    registrationStatus: enrichedEvent.registrationStatus,
+                    startDate: enrichedEvent.startDate,
+                    endDate: enrichedEvent.endDate,
+                    registrationStartDate: enrichedEvent.registrationStartDate,
+                    registrationEndDate: enrichedEvent.registrationEndDate,
+                    participationType: enrichedEvent.participationType,
+                    teamSize: enrichedEvent.teamSize,
+                    maxParticipants: enrichedEvent.maxParticipants,
+                    registrationFee: enrichedEvent.registrationFee || 0,
+                    prizes: enrichedEvent.prizes || {},
+                    description: enrichedEvent.description || "",
+                    rules: enrichedEvent.rules || []
+                },
+                summary: {
+                    totalTeams: teams.length,
+                    confirmedTeams: confirmedTeams.length,
+                    checkedInTeams: checkedInTeams.length,
+                    totalParticipants,
+                    estimatedRevenue: confirmedTeams.length * Number(event.registrationFee || 0),
+                    totalExpenses,
+                    approvedExpenses
+                },
+                teams: formattedTeams,
+                expenses: formattedExpenses
+            },
+            "Event export data generated successfully"
+        )
+    )
+})
+
 export const deleteEvent = asyncHandler(async (req, res) => {
     const { id } = req.params
     const event = await Event.findById(id)
@@ -1172,20 +1306,31 @@ export const deleteEvent = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    if (event.createdBy.toString() !== req.user._id.toString() && req.user.role !== "admin") {
+    const isCreator = event.createdBy?.toString() === req.user._id?.toString()
+    const isAdmin = req.user.role === "admin"
+    const isFacultyOrPrincipal =
+        ["faculty", "principal"].includes(req.user.role) &&
+        (!event.collegename || !req.user.collegename || isSameCollege(event.collegename, req.user.collegename))
+
+    if (!isCreator && !isAdmin && !isFacultyOrPrincipal) {
         throw new ApiError(403, "You do not have permission to delete this event")
     }
 
     if (event.banner?.public_id) {
-        await deletFromCloudinary(event.banner.public_id)
+        await deletFromCloudinary(event.banner.public_id).catch(() => {})
     }
 
-    await Event.findByIdAndDelete(id)
-    await Coordinator.deleteMany({ eventId: id })
+    await Promise.all([
+        Event.findByIdAndDelete(id),
+        Coordinator.deleteMany({ eventId: id }),
+        Team.deleteMany({ eventId: id }),
+        Expense.deleteMany({ eventId: id })
+    ])
 
     await deleteCache(`event:${id}`)
     await deleteCache(`events:${event.collegename}`)
     await deleteCachePattern("events:*")
+    invalidateEventRagCache(id).catch(() => {})
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Event deleted successfully")
