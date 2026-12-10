@@ -2,7 +2,7 @@ import fs from "fs"
 import path from "path"
 import { timed } from "./requestContext.js"
 
-const normalizeAiBaseUrl = (rawUrl) => {
+export const normalizeAiBaseUrl = (rawUrl) => {
     const cleaned = (rawUrl || "http://127.0.0.1:8001").trim().replace(/\/+$/, "")
     const spaceMatch = cleaned.match(/^https?:\/\/huggingface\.co\/spaces\/([^/]+)\/([^/]+)$/i)
     if (spaceMatch) {
@@ -71,19 +71,24 @@ export const syncEventToVectorStore = async (event) => {
     return await response.json()
 }
 
-export const askRag = async (eventId, query) => {
+export const askRag = async (eventId, query, history = []) => {
     if (Date.now() < pythonRagCooldownUntil) {
         throw new Error("Python RAG cooling down after recent failure; using fast Node RAG")
     }
 
     try {
+        const body = {
+            event_id: String(eventId),
+            query: query
+        }
+        if (Array.isArray(history) && history.length > 0) {
+            body.history = history
+        }
+
         const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/rag/chat`, {
             method: "POST",
             headers: getInternalHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({
-                event_id: String(eventId),
-                query: query
-            }),
+            body: JSON.stringify(body),
             signal: AbortSignal.timeout(PYTHON_RAG_TIMEOUT_MS)
         }))
 

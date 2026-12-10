@@ -7,7 +7,7 @@ import tempfile
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -126,6 +126,7 @@ class SyncTextRequest(BaseModel):
 class RagChatRequest(BaseModel):
     event_id: str
     query: str
+    history: Optional[List[Dict[str, str]]] = []
 
 
 class AgentQueryRequest(BaseModel):
@@ -347,7 +348,7 @@ def student_rag_chat(payload: RagChatRequest):
             ai_logger.error("RAG_NOT_FOUND", f"Event '{payload.event_id}' not found in database")
             raise HTTPException(status_code=404, detail=f"Event '{payload.event_id}' not found")
 
-        answer = rag.ask(payload.query)
+        answer = rag.ask(payload.query, history=payload.history or [])
         ai_logger.success("RAG_ANSWER_READY", f"Generated answer for Event {payload.event_id} ({len(answer)} chars)")
         return {
             "success": True,

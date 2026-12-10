@@ -158,7 +158,7 @@ class AdvanceEventRAG:
         return instance
 
     @traceable(name="eventhub_python_rag", run_type="chain")
-    def ask(self, query: str, event_title: str = "") -> str:
+    def ask(self, query: str, event_title: str = "", history: list | None = None) -> str:
         if not event_title and hasattr(self, "event_title"):
             event_title = self.event_title
 
@@ -184,16 +184,37 @@ class AdvanceEventRAG:
             }
         }
 
-        relevant_docs = self.final_retriever.invoke(query, config=trace_config)
+        clean_history = []
+        if isinstance(history, list):
+            for item in history[-4:]:
+                if isinstance(item, dict) and item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str):
+                    cleaned_text = re.sub(r"</?(?:conversation_history|context|user_query)>", "", item["content"]).strip()[:280]
+                    if cleaned_text:
+                        clean_history.append({"role": item["role"], "content": cleaned_text})
+
+        retrieval_query = query
+        if clean_history and len(query.split()) <= 4:
+            last_user = next((m["content"] for m in reversed(clean_history) if m["role"] == "user"), "")
+            if last_user:
+                retrieval_query = f"{last_user} {query}"
+
+        relevant_docs = self.final_retriever.invoke(retrieval_query, config=trace_config)
         if not relevant_docs:
             return EVENT_RAG_EMPTY_CONTEXT_FALLBACK
 
         context = "\n\n".join([doc.page_content for doc in relevant_docs])
         safe_context = context.replace("<context>", "").replace("</context>", "")
         safe_query = message.replace("<user_query>", "").replace("</user_query>", "")
+        history_block = ""
+        if clean_history:
+            hist_lines = [
+                f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+                for m in clean_history
+            ]
+            history_block = "<conversation_history>\n" + "\n".join(hist_lines) + "\n</conversation_history>\n\n"
 
         system_msg = EVENT_RAG_PROMPT_TEMPLATE.format(event_title=event_title)
-        human_msg = f"<context>\n{safe_context}\n</context>\n\n<user_query>\n{safe_query}\n</user_query>"
+        human_msg = f"{history_block}<context>\n{safe_context}\n</context>\n\n<user_query>\n{safe_query}\n</user_query>"
         messages = [
             SystemMessage(content=system_msg),
             HumanMessage(content=human_msg)

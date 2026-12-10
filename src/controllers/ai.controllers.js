@@ -7,12 +7,16 @@ import Coordinator from "../models/coordinator.models.js"
 import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
 import {
+    appendRagThreadTurn,
     checkRagInfrastructureHealth,
     generateNodeRagAnswer,
     getCachedRagAnswer,
+    getRagThreadHistory,
     guardRagInput,
     invalidateEventRagCache,
+    isFollowUpQuery,
     resolveConversationalSmallTalk,
+    sanitizeRagThreadId,
     setCachedRagAnswer
 } from "../services/nodeRagService.js"
 import { createLangSmithTrace } from "../utils/langsmith.js"
@@ -231,6 +235,18 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     }
 
     const cleanQuery = String(query).trim()
+    const threadId = sanitizeRagThreadId(req.body?.threadId)
+    const cacheScopeId = eventId && eventId !== "all" ? String(eventId) : "all"
+    const saveThreadTurn = (answerText) => {
+        if (threadId && answerText) {
+            appendRagThreadTurn({
+                threadId,
+                eventId: cacheScopeId,
+                userQuery: cleanQuery,
+                assistantAnswer: answerText
+            }).catch(() => {})
+        }
+    }
     const actorUserId = req.optionalUser?._id || req.user?._id || ""
     const actorRole = req.optionalUser?.role || req.user?.role || "anonymous"
     const requestId = req.requestId || ""
@@ -295,6 +311,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             cleanQuery,
             scopedEventForSmallTalk?.title || ""
         )
+        saveThreadTurn(smallTalkAnswer)
         logRag({
             eventObj: scopedEventForSmallTalk,
             answer: smallTalkAnswer,
@@ -332,10 +349,14 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         )
     }
 
-    const cacheScopeId = eventId && eventId !== "all" ? String(eventId) : "all"
-    const cachedRag = await getCachedRagAnswer({ eventId: cacheScopeId, query: cleanQuery })
+    const threadHistory = threadId ? await getRagThreadHistory({ threadId, eventId: cacheScopeId }) : []
+    const useFollowUpContext = threadHistory.length > 0 && isFollowUpQuery(cleanQuery)
+    const activeHistory = useFollowUpContext ? threadHistory : []
+
+    const cachedRag = useFollowUpContext ? null : await getCachedRagAnswer({ eventId: cacheScopeId, query: cleanQuery })
     if (cachedRag?.answer) {
         const normalizedCachedAnswer = normalizeAiResponseDates(cachedRag.answer)
+        saveThreadTurn(normalizedCachedAnswer)
         logRag({
             eventObj: cachedRag.event ? { _id: cachedRag.event.id, title: cachedRag.event.title } : null,
             answer: normalizedCachedAnswer,
@@ -418,17 +439,21 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                 event: activeEvents.length === 1 ? primaryEvent : null,
                 eventsList: activeEvents,
                 query: cleanQuery,
-                db: mongoose.connection?.db
+                db: mongoose.connection?.db,
+                history: activeHistory
             })
             if (nodeRagResult) {
                 const { _telemetry, ...clientPayload } = nodeRagResult
                 clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
-                setCachedRagAnswer({
-                    eventId: "all",
-                    query: cleanQuery,
-                    payload: { ...clientPayload, model: _telemetry?.model || "" },
-                    ttlSec: 600
-                }).catch(() => {})
+                saveThreadTurn(clientPayload.answer)
+                if (!useFollowUpContext) {
+                    setCachedRagAnswer({
+                        eventId: "all",
+                        query: cleanQuery,
+                        payload: { ...clientPayload, model: _telemetry?.model || "" },
+                        ttlSec: 600
+                    }).catch(() => {})
+                }
                 logRag({
                     eventObj: activeEvents.length === 1 ? primaryEvent : null,
                     answer: clientPayload.answer || "",
@@ -474,7 +499,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
 
     if (process.env.PYTHON_AI_URL) {
         try {
-            const result = await askRag(eventId, cleanQuery)
+            const result = await askRag(eventId, cleanQuery, activeHistory)
             if (result?.answer) {
                 result.answer = normalizeAiResponseDates(result.answer)
             }
@@ -482,12 +507,15 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             const pTok = Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)
             const cTok = Number(pyUsage.completion_tokens || 0) || estimateTokenCount(result?.answer || "")
             const activePyModel = result?.model || process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b"
-            setCachedRagAnswer({
-                eventId: String(event._id || eventId),
-                query: cleanQuery,
-                payload: { ...result, model: activePyModel },
-                ttlSec: 1800
-            }).catch(() => {})
+            saveThreadTurn(result?.answer)
+            if (!useFollowUpContext) {
+                setCachedRagAnswer({
+                    eventId: String(event._id || eventId),
+                    query: cleanQuery,
+                    payload: { ...result, model: activePyModel },
+                    ttlSec: 1800
+                }).catch(() => {})
+            }
             logRag({
                 eventObj: event,
                 answer: result?.answer || "",
@@ -516,17 +544,21 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         const nodeRagResult = await generateNodeRagAnswer({
             event,
             query: cleanQuery,
-            db: mongoose.connection?.db
+            db: mongoose.connection?.db,
+            history: activeHistory
         })
         if (nodeRagResult) {
             const { _telemetry, ...clientPayload } = nodeRagResult
             clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
-            setCachedRagAnswer({
-                eventId: String(event._id || eventId),
-                query: cleanQuery,
-                payload: { ...clientPayload, model: _telemetry?.model || "" },
-                ttlSec: 1800
-            }).catch(() => {})
+            saveThreadTurn(clientPayload.answer)
+            if (!useFollowUpContext) {
+                setCachedRagAnswer({
+                    eventId: String(event._id || eventId),
+                    query: cleanQuery,
+                    payload: { ...clientPayload, model: _telemetry?.model || "" },
+                    ttlSec: 1800
+                }).catch(() => {})
+            }
             logRag({
                 eventObj: event,
                 answer: clientPayload.answer || "",
