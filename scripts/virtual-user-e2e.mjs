@@ -8,6 +8,7 @@ import User from "../src/models/user.models.js"
 import Event from "../src/models/event.models.js"
 import Team from "../src/models/team.models.js"
 import Coordinator from "../src/models/coordinator.models.js"
+import { getAiQueryLogModel } from "../src/models/log/aiQueryLog.model.js"
 import { setCache, deleteCachePattern } from "../src/utils/redis.helpers.js"
 import { deletFromCloudinary } from "../src/utils/cloudinary.js"
 import app from "../app.js"
@@ -289,7 +290,8 @@ async function runVirtualUserSuite() {
             collectWinnerBankDetails: true,
             rules: ["Individual entry"],
             budget: { totalAllocated: 2000, categories: [] },
-            submissionSettings: { isRequired: false, initialRegistrationFee: 0, finalParticipationFee: 0 }
+            submissionSettings: { isRequired: false, initialRegistrationFee: 0, finalParticipationFee: 0 },
+            isAiChatEnabled: true
         })
         assert.equal(createRes2.status, 201, `Create event2 failed: ${JSON.stringify(createRes2.body)}`)
         const event2 = createRes2.body.data
@@ -350,6 +352,10 @@ async function runVirtualUserSuite() {
             submissionDriveUrl: "https://drive.google.com/file/d/earlyTestDeck/view"
         })
         assert.equal(earlyPptRes.status, 400, "PPT submission must be rejected before payment verification!")
+
+        // Ensure QR pass endpoint rejects unconfirmed paid+PPT team
+        const earlyQrRes = await leadClient.request("GET", `/teams/${team1._id}/qr-pass`)
+        assert.equal(earlyQrRes.status, 400, "Unconfirmed team QR pass must be rejected with 400!")
 
         // Ensure savedPayoutBank was persisted on Lead's User profile and works on Event 2
         const meRes = await leadClient.request("GET", "/users/me")
@@ -454,6 +460,11 @@ async function runVirtualUserSuite() {
         assert(mateQrRes.body.data.qrCode.startsWith("data:image/png;base64,"))
 
         // Coordinator verifies QR at gate using registration number
+        redisCleanupKeys.push(
+            `event:${event1._id}:pending_checkin`,
+            `event:${event1._id}:checked_in`,
+            `event:${event1._id}:teams`
+        )
         const checkinRes = await coordClient.request("POST", "/teams/verify-qr-checkin", {
             eventId: event1._id,
             qrData: team1.registrationNumber
@@ -461,6 +472,126 @@ async function runVirtualUserSuite() {
         assert.equal(checkinRes.status, 200, `Gate QR check-in failed: ${JSON.stringify(checkinRes.body)}`)
         assert.equal(checkinRes.body.data.teamId, String(team1._id))
         console.log("  [PASS] Coordinator payment verification, gated Drive PPT, shortlist, final fee, QR pass, and check-in succeeded.")
+
+        console.log("\n=== 6. Free + PPT Flow, Meal Pass Claim, RAG Chat Guard, Export & Soft Delete Cascade ===")
+        // 6a. Free + PPT Required flow (event3)
+        const createRes3 = await facultyClient.request("POST", "/events", {
+            title: `${runTag} Free Pitch`,
+            description: "Free entry event requiring Google Drive pitch submission before shortlist confirmation.",
+            category: "Hackathon",
+            department: "AIML",
+            venue: "MIT Auditorium",
+            registrationStartDate: new Date(now - 60000).toISOString(),
+            registrationEndDate: new Date(now + 3600 * 1000).toISOString(),
+            startDate: new Date(now + 7200 * 1000).toISOString(),
+            endDate: new Date(now + 14400 * 1000).toISOString(),
+            participationType: "Individual",
+            maxParticipants: 30,
+            registrationFee: 0,
+            rules: ["Submit Drive pitch deck"],
+            budget: { totalAllocated: 1000, categories: [] },
+            submissionSettings: {
+                isRequired: true,
+                submissionMode: "drive_only",
+                initialRegistrationFee: 0,
+                finalParticipationFee: 0
+            }
+        })
+        assert.equal(createRes3.status, 201, `Create event3 failed: ${JSON.stringify(createRes3.body)}`)
+        const event3 = createRes3.body.data
+        createdEventIds.push(event3._id)
+        redisCleanupKeys.push(`event:${event3._id}`)
+
+        // Register without Drive URL must return 400
+        const missingDriveRes = await leadClient.request("POST", `/teams/events/${event3._id}/register`, {
+            teamName: `${runTag} MissingDeck`,
+            paymentMethod: "free"
+        })
+        assert.equal(missingDriveRes.status, 400, "Free+PPT event must reject registration without Google Drive link!")
+
+        // Register with Drive URL creates pending submission -> Faculty shortlist auto-confirms with QR
+        const reg3Res = await leadClient.request("POST", `/teams/events/${event3._id}/register`, {
+            teamName: `${runTag} PitchLead`,
+            paymentMethod: "free",
+            submissionDriveUrl: "https://drive.google.com/file/d/1FreePitchDeckId/view?usp=sharing"
+        })
+        assert.equal(reg3Res.status, 201, `Free+PPT register failed: ${JSON.stringify(reg3Res.body)}`)
+        const team3 = reg3Res.body.data
+        createdTeamIds.push(team3._id)
+        assert.equal(team3.registrationStatus, "pending")
+        assert.equal(team3.submissionStatus, "pending")
+        assert.equal(team3.qrCode, "")
+
+        const shortlistFreeRes = await facultyClient.request("PATCH", `/teams/${team3._id}/review-submission`, {
+            status: "shortlisted",
+            feedback: "Great pitch"
+        })
+        assert.equal(shortlistFreeRes.status, 200, `Free+PPT shortlist failed: ${JSON.stringify(shortlistFreeRes.body)}`)
+        assert.equal(shortlistFreeRes.body.data.registrationStatus, "confirmed")
+        assert(shortlistFreeRes.body.data.qrCode.startsWith("data:image/png;base64,"), "Free+PPT shortlist must generate QR!")
+
+        // 6b. Meal pass preview & member claim on event2 / team2
+        redisCleanupKeys.push(`event:${event2._id}:meal:lunch:claimed`)
+        const mealPreviewRes = await facultyClient.request("POST", "/teams/claim-meal-pass", {
+            qrData: team2.registrationNumber,
+            eventId: event2._id,
+            slotId: "lunch",
+            action: "preview"
+        })
+        assert.equal(mealPreviewRes.status, 200, `Meal preview failed: ${JSON.stringify(mealPreviewRes.body)}`)
+        assert.equal(mealPreviewRes.body.data.mode, "select_members")
+        assert(Array.isArray(mealPreviewRes.body.data.members) && mealPreviewRes.body.data.members.length >= 1)
+        const targetMemberKey = mealPreviewRes.body.data.members[0].memberKey
+
+        const mealClaimRes = await facultyClient.request("POST", "/teams/claim-meal-pass", {
+            qrData: team2.registrationNumber,
+            eventId: event2._id,
+            slotId: "lunch",
+            memberKeys: [targetMemberKey]
+        })
+        assert.equal(mealClaimRes.status, 200, `Meal claim failed: ${JSON.stringify(mealClaimRes.body)}`)
+        assert.equal(mealClaimRes.body.data.claimed, true)
+
+        const dupMealRes = await facultyClient.request("POST", "/teams/claim-meal-pass", {
+            qrData: team2.registrationNumber,
+            eventId: event2._id,
+            slotId: "lunch",
+            memberKeys: [targetMemberKey]
+        })
+        assert.equal(dupMealRes.status, 400, "Duplicate meal claim must be rejected with 400!")
+
+        // 6c. AI RAG chat guard (disabled on event1 -> 403, enabled on event2 -> 200)
+        const disabledRagRes = await leadClient.request("POST", "/ai/rag/chat", {
+            eventId: event1._id,
+            query: "hello"
+        })
+        assert.equal(disabledRagRes.status, 403, "Disabled event AI chat must return 403!")
+
+        const activeRagRes = await leadClient.request("POST", "/ai/rag/chat", {
+            eventId: event2._id,
+            query: "hello"
+        })
+        assert.equal(activeRagRes.status, 200, `Active event AI chat failed: ${JSON.stringify(activeRagRes.body)}`)
+        assert(typeof activeRagRes.body.data?.answer === "string" && activeRagRes.body.data.answer.length > 0)
+
+        // 6d. Export event1 data & Soft-delete cascade verification
+        const exportRes = await facultyClient.request("GET", `/events/${event1._id}/export`)
+        assert.equal(exportRes.status, 200, `Event export failed: ${JSON.stringify(exportRes.body)}`)
+        assert.equal(exportRes.body.data.summary.confirmedTeams, 1)
+        assert.equal(exportRes.body.data.summary.checkedInTeams, 1)
+        assert(exportRes.body.data.teams.some(t => t.teamId === String(team1._id)))
+
+        const delEventRes = await facultyClient.request("DELETE", `/events/${event1._id}`)
+        assert.equal(delEventRes.status, 200, `Soft delete event failed: ${JSON.stringify(delEventRes.body)}`)
+
+        const leadRegsAfterDel = await leadClient.request("GET", "/teams/my-registrations")
+        assert.equal(leadRegsAfterDel.status, 200)
+        assert(!leadRegsAfterDel.body.data.some(t => String(t._id) === String(team1._id)), "Deleted event team leaked in Lead my-registrations!")
+
+        const mateRegsAfterDel = await teammateClient.request("GET", "/teams/my-registrations")
+        assert.equal(mateRegsAfterDel.status, 200)
+        assert(!mateRegsAfterDel.body.data.some(t => String(t._id) === String(team1._id)), "Deleted event team leaked in Teammate my-registrations!")
+        console.log("  [PASS] Free+PPT flow, meal pass claim, RAG chat guard, event export, and soft-delete cascade verified.")
 
         console.log("\nVIRTUAL_USER_E2E_ALL_PASSED")
     } catch (err) {
@@ -474,6 +605,8 @@ async function runVirtualUserSuite() {
         if (createdEventIds.length > 0) {
             await Coordinator.deleteMany({ eventId: { $in: createdEventIds } }).catch(() => {})
             await Event.deleteMany({ _id: { $in: createdEventIds } }).setOptions({ withDeleted: true }).catch(() => {})
+            const AiQueryLog = getAiQueryLogModel()
+            await AiQueryLog?.deleteMany({ eventId: { $in: createdEventIds.map(String) } }).catch(() => {})
         }
         if (createdUserIds.length > 0) {
             await User.deleteMany({ _id: { $in: createdUserIds } }).setOptions({ withDeleted: true }).catch(() => {})
