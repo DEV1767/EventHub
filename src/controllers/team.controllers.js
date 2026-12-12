@@ -187,27 +187,48 @@ export const registerTeam = asyncHandler(async (req, res) => {
                 rawBank = {}
             }
         }
-        const holder = (rawBank?.accountHolderName || "").trim()
-        const rawAcct = String(rawBank?.accountNumber || "").replace(/\s+/g, "").trim()
-        const ifsc = String(rawBank?.ifscCode || "").trim().toUpperCase()
-        const bName = (rawBank?.bankName || "").trim()
+        if (rawBank?.useSavedBank === true) {
+            const userWithBank = await User.findById(req.user._id).select("+savedPayoutBank.accountNumber")
+            const sb = userWithBank?.savedPayoutBank
+            if (!sb?.accountNumber || !sb?.accountHolderName || !sb?.ifscCode) {
+                throw new ApiError(400, "No saved payout bank account found on your profile. Please enter your bank details.")
+            }
+            winnerBankDetailsPayload = {
+                accountHolderName: sb.accountHolderName,
+                accountNumber: sb.accountNumber,
+                accountNumberLast4: sb.accountNumberLast4 || "",
+                ifscCode: sb.ifscCode,
+                bankName: sb.bankName || ""
+            }
+        } else {
+            const holder = (rawBank?.accountHolderName || "").trim()
+            const rawAcct = String(rawBank?.accountNumber || "").replace(/\s+/g, "").trim()
+            const ifsc = String(rawBank?.ifscCode || "").trim().toUpperCase()
+            const bName = (rawBank?.bankName || "").trim()
 
-        if (holder.length < 2) {
-            throw new ApiError(400, "Account holder name is required for prize payout")
-        }
-        if (!/^[0-9]{9,18}$/.test(rawAcct)) {
-            throw new ApiError(400, "A valid bank account number (9-18 digits) is required for prize payout")
-        }
-        if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
-            throw new ApiError(400, "A valid 11-character IFSC code (e.g., SBIN0001234) is required for prize payout")
-        }
+            if (holder.length < 2) {
+                throw new ApiError(400, "Account holder name is required for prize payout")
+            }
+            if (!/^[0-9]{9,18}$/.test(rawAcct)) {
+                throw new ApiError(400, "A valid bank account number (9-18 digits) is required for prize payout")
+            }
+            if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+                throw new ApiError(400, "A valid 11-character IFSC code (e.g., SBIN0001234) is required for prize payout")
+            }
 
-        winnerBankDetailsPayload = {
-            accountHolderName: holder,
-            accountNumber: encryptAccountNumber(rawAcct),
-            accountNumberLast4: rawAcct.slice(-4),
-            ifscCode: ifsc,
-            bankName: bName
+            winnerBankDetailsPayload = {
+                accountHolderName: holder,
+                accountNumber: encryptAccountNumber(rawAcct),
+                accountNumberLast4: rawAcct.slice(-4),
+                ifscCode: ifsc,
+                bankName: bName
+            }
+
+            if (rawBank?.saveToProfile !== false) {
+                try {
+                    await User.findByIdAndUpdate(req.user._id, { savedPayoutBank: winnerBankDetailsPayload })
+                } catch (_) {}
+            }
         }
     }
 

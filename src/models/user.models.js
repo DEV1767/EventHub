@@ -122,6 +122,34 @@ const Userschema = new mongoose.Schema({
         }
 
     },
+    savedPayoutBank: {
+        accountHolderName: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+        accountNumber: {
+            type: String,
+            select: false,
+            default: ""
+        },
+        accountNumberLast4: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+        ifscCode: {
+            type: String,
+            uppercase: true,
+            trim: true,
+            default: ""
+        },
+        bankName: {
+            type: String,
+            trim: true,
+            default: ""
+        }
+    },
     isVerified: {
         type: Boolean,
         default: false
