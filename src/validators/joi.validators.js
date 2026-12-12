@@ -134,6 +134,14 @@ export const createEventSchema = joi.object({
     registrationFee: joi.number().min(0).max(1000000).default(0),
 
     paymentUpiId: joi.string().trim().max(120).allow("").optional(),
+    eligibility: joi.string().trim().max(300).allow("").optional(),
+    certificate: joi.alternatives().try(
+        joi.object({
+            isProvided: joi.boolean().default(true),
+            type: joi.string().valid("Participation", "Merit", "Appreciation", "None").default("Participation")
+        }).unknown(true),
+        joi.string()
+    ).optional(),
 
     rules: joi.alternatives().try(
         joi.array().items(joi.string().trim().min(1)).min(1),

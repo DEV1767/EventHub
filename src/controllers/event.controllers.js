@@ -457,8 +457,16 @@ export const createEvent = asyncHandler(async (req, res) => {
         maxParticipants: Number(maxParticipants),
         registrationFee: effectiveRegistrationFee,
         paymentUpiId: String(paymentUpiId || req.body.paymentUpiId || "").trim(),
+        eligibility: typeof req.body.eligibility === "string" && req.body.eligibility.trim() ? req.body.eligibility.trim() : "Open to all students",
         rules: parsedRules,
         termsAndConditions: parsedTerms,
+        certificate: (() => {
+            const parsedCert = parseMaybeJson(req.body.certificate, {}) || {}
+            const validTypes = ["Participation", "Merit", "Appreciation", "None"]
+            const isProvided = parsedCert.isProvided !== undefined ? Boolean(parsedCert.isProvided) : true
+            const certType = validTypes.includes(parsedCert.type) ? parsedCert.type : (isProvided ? "Participation" : "None")
+            return { isProvided, type: certType }
+        })(),
         budget: parsedBudget,
         prizes: parsedPrizes,
         collectWinnerBankDetails,
@@ -737,6 +745,7 @@ export const updateEvent = asyncHandler(async (req, res) => {
         "participationType",
         "registrationFee",
         "paymentUpiId",
+        "eligibility",
         "maxParticipants",
         "rules",
         "termsAndConditions",
@@ -836,6 +845,19 @@ export const updateEvent = asyncHandler(async (req, res) => {
             }
             event.markModified("budget")
         }
+    }
+
+    if (req.body.certificate !== undefined) {
+        const parsedCert = parseMaybeJson(req.body.certificate, {}) || {}
+        const validTypes = ["Participation", "Merit", "Appreciation", "None"]
+        const isProvided = parsedCert.isProvided !== undefined
+            ? Boolean(parsedCert.isProvided)
+            : Boolean(event.certificate?.isProvided ?? true)
+        const certType = validTypes.includes(parsedCert.type)
+            ? parsedCert.type
+            : (event.certificate?.type || (isProvided ? "Participation" : "None"))
+        event.certificate = { isProvided, type: certType }
+        event.markModified("certificate")
     }
 
     if (req.body.isAiChatEnabled !== undefined) {
