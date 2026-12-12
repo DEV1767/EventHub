@@ -678,10 +678,11 @@ export const resetPasswordWithOtp = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Password reset OTP has expired or was not requested.")
     }
 
+    const cachedStr = String(cachedHash)
     const providedHash = hashOtp(`reset:${email}`, otp)
     if (
-        cachedHash.length !== providedHash.length ||
-        !crypto.timingSafeEqual(Buffer.from(cachedHash, "utf8"), Buffer.from(providedHash, "utf8"))
+        cachedStr.length !== providedHash.length ||
+        !crypto.timingSafeEqual(Buffer.from(cachedStr, "utf8"), Buffer.from(providedHash, "utf8"))
     ) {
         const nextAttempts = attempts + 1
         if (nextAttempts >= MAX_OTP_ATTEMPTS) {
@@ -700,7 +701,7 @@ export const resetPasswordWithOtp = asyncHandler(async (req, res) => {
     user.password = password
     user.resetPasswordToken = undefined
     user.resetPasswordExpiry = undefined
-    await user.save()
+    await user.save({ validateBeforeSave: false })
 
     await Promise.all([
         deleteCache(otpKey),
@@ -741,7 +742,7 @@ export const resetPassword = asyncHandler(async (req, res) => {
     user.password = password
     user.resetPasswordToken = undefined
     user.resetPasswordExpiry = undefined
-    await user.save()
+    await user.save({ validateBeforeSave: false })
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Password has been reset successfully")
