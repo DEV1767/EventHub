@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken"
 import crypto from "crypto"
 import User from "../models/user.models.js"
+import Team from "../models/team.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import {hashToken} from "../utils/Invitationutils.js"
 import { encryptAccountNumber } from "../utils/crypto.js"
@@ -225,6 +226,15 @@ export const registerUser = asyncHandler(async (req, res) => {
     await deleteCache(`otp:${email}`)
     await deleteCache(`otp_verified:${email}`)
     await deleteCache(`otp_attempts:${email}`)
+
+    const cleanEmail = String(email || "").toLowerCase().trim()
+    if (cleanEmail) {
+        await Team.updateMany(
+            { "members.email": cleanEmail },
+            { $set: { "members.$[m].userId": user._id } },
+            { arrayFilters: [{ "m.email": cleanEmail }] }
+        ).catch(() => {})
+    }
 
     const createdUser = await User.findById(user._id).select("-password -refreshToken")
 

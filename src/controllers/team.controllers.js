@@ -81,6 +81,19 @@ export const registerTeam = asyncHandler(async (req, res) => {
         })
     }
 
+    if (dedupedMembers.length > 0) {
+        const existingUsers = await User.find({
+            email: { $in: dedupedMembers.map(m => m.email) }
+        }).select("_id email")
+        const userIdByEmail = new Map(existingUsers.map(u => [String(u.email || "").toLowerCase().trim(), u._id]))
+        dedupedMembers.forEach(m => {
+            const matchedId = userIdByEmail.get(m.email)
+            if (matchedId) {
+                m.userId = matchedId
+            }
+        })
+    }
+
     const allMembers = [leaderMember, ...dedupedMembers]
     const totalTeamSize = allMembers.length
 
@@ -390,11 +403,12 @@ export const registerTeam = asyncHandler(async (req, res) => {
 })
 
 export const getMyRegistrations = asyncHandler(async (req, res) => {
+    const cleanEmail = String(req.user.email || "").toLowerCase().trim()
     const registrations = await Team.find({
         $or: [
             { leaderId: req.user._id },
             { "members.userId": req.user._id },
-            { "members.email": req.user.email }
+            ...(cleanEmail ? [{ "members.email": cleanEmail }] : [])
         ]
     })
         .populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId submissionSettings formConfiguration status")
@@ -406,9 +420,21 @@ export const getMyRegistrations = asyncHandler(async (req, res) => {
         if (!reg.eventId) {
             orphanedIds.push(reg._id)
         } else if (reg.eventId.status !== "Deleted") {
+            let needsSave = false
+            if (cleanEmail && Array.isArray(reg.members)) {
+                for (const m of reg.members) {
+                    if (m && m.email === cleanEmail && !m.userId) {
+                        m.userId = req.user._id
+                        needsSave = true
+                    }
+                }
+            }
             if (reg.registrationStatus === "confirmed" && !reg.qrCode) {
                 const regNo = reg.registrationNumber || reg._id.toString()
                 reg.qrCode = await generateRegistrationQR(reg._id, regNo, reg.eventId._id || reg.eventId)
+                needsSave = true
+            }
+            if (needsSave) {
                 await reg.save().catch(() => {})
             }
             activeRegistrations.push(reg)
