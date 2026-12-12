@@ -14,12 +14,12 @@ import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { isSameCollege, assertPptReviewAccess } from "../utils/accessControl.js"
-import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
+import { sanitizeOptionalHttpUrl, sanitizeOptionalGoogleDriveUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 
 export const registerTeam = asyncHandler(async (req, res) => {
     const { eventId } = req.params
-    const { teamName, members, paymentMethod, transactionId } = req.body
+    const { teamName, members, paymentMethod, transactionId, domainTrack = "", projectConcept = "" } = req.body
 
     const event = await findEventSafely(eventId)
     if (!event) {
@@ -61,6 +61,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
         name: req.user.name,
         email: req.user.email,
         phonenumber: req.user.phonenumber,
+        collegeId: req.user.collegeId || req.user.usn || "",
         department: req.user.department || ""
     }
 
@@ -75,7 +76,8 @@ export const registerTeam = asyncHandler(async (req, res) => {
             name: String(m.name || "").trim(),
             email,
             phonenumber: String(m.phonenumber || "").trim(),
-            department: String(m.department || "").trim()
+            collegeId: String(m.collegeId || m.usn || "").trim().toUpperCase(),
+            department: String(m.department || "").trim().toUpperCase()
         })
     }
 
@@ -131,11 +133,32 @@ export const registerTeam = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Team leader's college ID card is required. Please upload your ID card in your profile or attach it here.")
     }
 
+    let resolvedDomainTrack = ""
+    const tracksList = Array.isArray(event.formConfiguration?.tracks)
+        ? event.formConfiguration.tracks.map(t => String(t || "").trim()).filter(Boolean)
+        : []
+    if (event.formConfiguration?.collectDomainTrack && tracksList.length > 0) {
+        const requestedTrack = String(domainTrack || "").trim()
+        const matchedTrack = tracksList.find(t => t.toLowerCase() === requestedTrack.toLowerCase())
+        if (!matchedTrack) {
+            throw new ApiError(400, "Please select a valid Track / Domain configured for this event")
+        }
+        resolvedDomainTrack = matchedTrack
+    }
+
+    let resolvedProjectConcept = ""
+    if (event.formConfiguration?.collectProjectConcept) {
+        resolvedProjectConcept = String(projectConcept || "").trim()
+        if (event.formConfiguration.requireProjectConcept && !resolvedProjectConcept) {
+            throw new ApiError(400, "Project Concept / Idea summary is required for this event")
+        }
+    }
+
     let submissionDocument = { url: "", public_id: "", originalName: "", submittedAt: undefined }
-    const submissionDriveUrl = sanitizeOptionalHttpUrl(
-        req.body?.submissionDriveUrl || req.body?.driveUrl || "",
-        "Submission link"
-    )
+    if (req.files?.submissionDocument?.[0] || req.file?.fieldname === "submissionDocument") {
+        throw new ApiError(400, "Direct PPT/PDF file upload is disabled. Submit a Google Drive link with view access.")
+    }
+    const rawDriveUrl = req.body?.submissionDriveUrl || req.body?.driveUrl || ""
 
     let customAnswers = []
     if (req.body.customAnswers) {
@@ -188,48 +211,38 @@ export const registerTeam = asyncHandler(async (req, res) => {
         }
     }
 
+    const initialRegistrationFee = Number(event.registrationFee) > 0
+        ? Number(event.registrationFee)
+        : (Number(event.submissionSettings?.initialRegistrationFee) || 0)
     let submissionStatus = "not_required"
-    let effectiveFee = Number(event.registrationFee) || 0
-    let paymentStatus = "not_required"
+    let submissionDriveUrl = ""
+    let effectiveFee = initialRegistrationFee
+    let paymentStatus = effectiveFee > 0 ? "pending" : "not_required"
     let registrationStatus = effectiveFee > 0 ? "pending" : "confirmed"
     let amountPaid = 0
     let paymentScreenshot = { url: "", public_id: "" }
 
     if (event.submissionSettings?.isRequired) {
-        const submissionDocPath = req.files?.submissionDocument?.[0]?.path || req.file?.path
-        if (!submissionDocPath && !submissionDriveUrl) {
-            throw new ApiError(400, "Project presentation document (PPT file or Google Drive link) is required for this event")
-        }
-
-        if (submissionDocPath) {
-            const maxBytes = (event.submissionSettings.maxSizeMB || 15) * 1024 * 1024
-            const docSize = req.files?.submissionDocument?.[0]?.size || req.file?.size
-            if (docSize && docSize > maxBytes) {
-                throw new ApiError(400, `Presentation file size exceeds the allowed limit of ${event.submissionSettings.maxSizeMB} MB`)
+        registrationStatus = "pending"
+        if (effectiveFee > 0) {
+            // Paid initial registration: PPT Google Drive link unlocks only after payment verification
+            submissionStatus = "awaiting_payment"
+        } else {
+            submissionDriveUrl = sanitizeOptionalGoogleDriveUrl(
+                rawDriveUrl,
+                "Google Drive presentation link"
+            )
+            if (!submissionDriveUrl) {
+                throw new ApiError(400, "Google Drive presentation link is required for this event")
             }
-
-            const docUpload = await uploadOnCloudinary(submissionDocPath, "eventhub/submissions")
-            if (!docUpload?.url) {
-                throw new ApiError(500, "Failed to upload presentation document")
-            }
-
-            submissionDocument = {
-                url: docUpload.url,
-                public_id: docUpload.public_id,
-                originalName: req.files?.submissionDocument?.[0]?.originalname || req.file?.originalname || "presentation",
-                submittedAt: new Date()
-            }
-        } else if (submissionDriveUrl) {
             submissionDocument = {
                 url: submissionDriveUrl,
                 public_id: "",
                 originalName: "Google Drive Presentation Link",
                 submittedAt: new Date()
             }
+            submissionStatus = "pending"
         }
-        submissionStatus = "pending"
-        registrationStatus = "pending"
-        effectiveFee = Number(event.submissionSettings.initialRegistrationFee) || 0
     }
 
     if (effectiveFee > 0) {
@@ -281,6 +294,8 @@ export const registerTeam = asyncHandler(async (req, res) => {
         team = await Team.create({
             eventId,
             teamName: teamName?.trim() || `${req.user.name}'s Team`,
+            domainTrack: resolvedDomainTrack,
+            projectConcept: resolvedProjectConcept,
             leaderId: req.user._id,
             leaderIdCard,
             collegename: req.user.collegename,
@@ -306,10 +321,12 @@ export const registerTeam = asyncHandler(async (req, res) => {
         throw createErr
     }
 
-    if (registrationStatus === "confirmed" && effectiveFee === 0 && !event.submissionSettings?.isRequired) {
+    if (registrationStatus === "confirmed") {
         team.qrCode = await generateRegistrationQR(team._id, regNumber, eventId)
         await team.save()
     }
+
+    await team.populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId submissionSettings formConfiguration status")
 
     dispatchNotificationWithFallback({
         to: req.user.email,
@@ -359,7 +376,7 @@ export const getMyRegistrations = asyncHandler(async (req, res) => {
             { "members.email": req.user.email }
         ]
     })
-        .populate("eventId", "title venue startDate endDate banner registrationFee status")
+        .populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId submissionSettings formConfiguration status")
         .sort({ createdAt: -1 })
 
     const orphanedIds = []
@@ -368,6 +385,11 @@ export const getMyRegistrations = asyncHandler(async (req, res) => {
         if (!reg.eventId) {
             orphanedIds.push(reg._id)
         } else if (reg.eventId.status !== "Deleted") {
+            if (reg.registrationStatus === "confirmed" && !reg.qrCode) {
+                const regNo = reg.registrationNumber || reg._id.toString()
+                reg.qrCode = await generateRegistrationQR(reg._id, regNo, reg.eventId._id || reg.eventId)
+                await reg.save().catch(() => {})
+            }
             activeRegistrations.push(reg)
         }
     }
@@ -461,10 +483,25 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     team.verifiedAt = new Date()
 
     if (status === "verified") {
-        team.registrationStatus = "confirmed"
         team.rejectionReason = ""
-        if (!team.qrCode) {
-            team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, team.eventId)
+        if (event.submissionSettings?.isRequired) {
+            const hasSubmittedDeck = Boolean(team.submissionDriveUrl || team.submissionDocument?.url)
+            if (!hasSubmittedDeck) {
+                team.submissionStatus = "awaiting_submission"
+                team.registrationStatus = "pending"
+            } else if (team.submissionStatus === "shortlisted" && (Number(event.submissionSettings?.finalParticipationFee) || 0) === 0) {
+                team.registrationStatus = "confirmed"
+                if (!team.qrCode) {
+                    team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, event._id)
+                }
+            } else {
+                team.registrationStatus = "pending"
+            }
+        } else {
+            team.registrationStatus = "confirmed"
+            if (!team.qrCode) {
+                team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, event._id)
+            }
         }
     } else {
         team.registrationStatus = "cancelled"
@@ -556,6 +593,16 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
         throw new ApiError(400, "PPT submission is not required for this event")
     }
 
+    if (status === "shortlisted") {
+        const initialFee = Number(event.registrationFee || event.submissionSettings?.initialRegistrationFee || 0)
+        if (initialFee > 0 && team.paymentStatus !== "verified") {
+            throw new ApiError(400, "Verify the team's initial registration payment before shortlisting")
+        }
+        if (!team.submissionDriveUrl && !team.submissionDocument?.url) {
+            throw new ApiError(400, "Team has not submitted a Google Drive PPT link yet")
+        }
+    }
+
     const existingEmailSentAt = team.submissionReview?.emailSentAt
     const existingEmailSentBy = team.submissionReview?.emailSentBy
 
@@ -572,8 +619,17 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
 
     if (status === "shortlisted") {
         if (finalFee > 0) {
-            team.finalPayment.status = "pending"
-            team.finalPayment.amount = finalFee
+            if (team.finalPayment?.status !== "verified") {
+                team.finalPayment.status = "pending"
+                team.finalPayment.amount = finalFee
+                team.registrationStatus = "pending"
+            } else {
+                team.registrationStatus = "confirmed"
+                if (!team.qrCode) {
+                    const regNo = team.registrationNumber || team._id.toString()
+                    team.qrCode = await generateRegistrationQR(team._id, regNo, event._id)
+                }
+            }
         } else if (team.paymentStatus === "not_required" || team.paymentStatus === "verified") {
             team.registrationStatus = "confirmed"
             if (!team.qrCode) {
@@ -731,6 +787,60 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
                     ? "Selected teams were already notified"
                     : "Failed to send confirmation emails"
         )
+    )
+})
+
+export const submitTeamPresentation = asyncHandler(async (req, res) => {
+    const { teamId } = req.params
+    const rawDriveUrl = req.body?.submissionDriveUrl || req.body?.driveUrl || ""
+
+    const team = await Team.findById(teamId).populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId submissionSettings formConfiguration status")
+    if (!team) {
+        throw new ApiError(404, "Team registration not found")
+    }
+
+    const isLeader = team.leaderId?.toString() === req.user._id.toString()
+    const isMember = (team.members || []).some(
+        m => (m.userId && m.userId.toString() === req.user._id.toString()) || m.email === req.user.email
+    )
+    if (!isLeader && !isMember) {
+        throw new ApiError(403, "Only team members can submit the presentation link")
+    }
+
+    const event = team.eventId
+    if (!event?.submissionSettings?.isRequired) {
+        throw new ApiError(400, "PPT submission is not enabled for this event")
+    }
+
+    const initialFee = Number(event.registrationFee || event.submissionSettings?.initialRegistrationFee || 0)
+    if (initialFee > 0 && team.paymentStatus !== "verified") {
+        throw new ApiError(400, "Google Drive PPT submission unlocks only after your registration payment is verified")
+    }
+
+    if (team.registrationStatus === "cancelled") {
+        throw new ApiError(400, "Cannot submit PPT for a cancelled registration")
+    }
+    if (team.submissionStatus === "shortlisted") {
+        throw new ApiError(400, "Your submission has already been shortlisted")
+    }
+
+    const cleanDriveUrl = sanitizeOptionalGoogleDriveUrl(rawDriveUrl, "Google Drive presentation link")
+    if (!cleanDriveUrl) {
+        throw new ApiError(400, "Please provide a valid Google Drive presentation URL")
+    }
+
+    team.submissionDriveUrl = cleanDriveUrl
+    team.submissionDocument = {
+        url: cleanDriveUrl,
+        public_id: "",
+        originalName: "Google Drive Presentation Link",
+        submittedAt: new Date()
+    }
+    team.submissionStatus = "pending"
+    await team.save()
+
+    return res.status(200).json(
+        new ApiResponse(200, team, "Google Drive presentation link submitted successfully")
     )
 })
 

@@ -143,6 +143,96 @@ const canManageEventMentors = async (event, user) => {
     return { allowed: false, roleLabel: "student" }
 }
 
+const parseMaybeJson = (raw, fallback) => {
+    if (raw === undefined || raw === null) return fallback
+    if (typeof raw === "string") {
+        try {
+            return JSON.parse(raw)
+        } catch {
+            return fallback
+        }
+    }
+    return typeof raw === "object" ? raw : fallback
+}
+
+const normalizeFormConfiguration = (rawConfig, existingConfig = {}) => {
+    const parsed = parseMaybeJson(rawConfig, {}) || {}
+    const base = typeof existingConfig?.toObject === "function" ? existingConfig.toObject() : (existingConfig || {})
+    const rawTracks = parsed.tracks !== undefined ? parsed.tracks : base.tracks
+    const seen = new Set()
+    const tracks = Array.isArray(rawTracks)
+        ? rawTracks
+            .map((t) => String(t || "").trim())
+            .filter((t) => {
+                if (!t) return false
+                const key = t.toLowerCase()
+                if (seen.has(key)) return false
+                seen.add(key)
+                return true
+            })
+        : []
+    const collectDomainTrack = parsed.collectDomainTrack !== undefined
+        ? Boolean(parsed.collectDomainTrack)
+        : Boolean(base.collectDomainTrack)
+    const collectProjectConcept = parsed.collectProjectConcept !== undefined
+        ? Boolean(parsed.collectProjectConcept)
+        : Boolean(base.collectProjectConcept)
+
+    return {
+        requireUsn: parsed.requireUsn !== undefined ? Boolean(parsed.requireUsn) : (base.requireUsn ?? true),
+        requirePhone: parsed.requirePhone !== undefined ? Boolean(parsed.requirePhone) : (base.requirePhone ?? true),
+        requireDepartment: parsed.requireDepartment !== undefined ? Boolean(parsed.requireDepartment) : (base.requireDepartment ?? true),
+        requireRole: parsed.requireRole !== undefined ? Boolean(parsed.requireRole) : (base.requireRole ?? true),
+        collectDomainTrack,
+        tracks: collectDomainTrack ? tracks : [],
+        collectProjectConcept,
+        requireProjectConcept: collectProjectConcept
+            ? (parsed.requireProjectConcept !== undefined ? Boolean(parsed.requireProjectConcept) : Boolean(base.requireProjectConcept))
+            : false
+    }
+}
+
+const normalizeSubmissionSettings = (rawSettings, existingSettings = {}, fallbackRegistrationFee = 0) => {
+    const parsed = parseMaybeJson(rawSettings, {}) || {}
+    const base = typeof existingSettings?.toObject === "function" ? existingSettings.toObject() : (existingSettings || {})
+    const isRequired = parsed.isRequired !== undefined ? Boolean(parsed.isRequired) : Boolean(base.isRequired)
+    const maxSizeMB = parsed.maxSizeMB !== undefined ? Number(parsed.maxSizeMB) : Number(base.maxSizeMB || 15)
+    const initialCandidate = parsed.initialRegistrationFee !== undefined
+        ? Number(parsed.initialRegistrationFee)
+        : (base.initialRegistrationFee !== undefined ? Number(base.initialRegistrationFee) : Number(fallbackRegistrationFee || 0))
+    const finalCandidate = parsed.finalParticipationFee !== undefined
+        ? Number(parsed.finalParticipationFee)
+        : Number(base.finalParticipationFee || 0)
+
+    if (!Number.isFinite(initialCandidate) || initialCandidate < 0 || initialCandidate > 1000000) {
+        throw new ApiError(400, "initialRegistrationFee must be a finite non-negative amount")
+    }
+    if (!Number.isFinite(finalCandidate) || finalCandidate < 0 || finalCandidate > 1000000) {
+        throw new ApiError(400, "finalParticipationFee must be a finite non-negative amount")
+    }
+    if (!Number.isFinite(maxSizeMB) || maxSizeMB < 1 || maxSizeMB > 50) {
+        throw new ApiError(400, "maxSizeMB must be between 1 and 50")
+    }
+
+    const syncedInitialFee = Math.round((initialCandidate > 0 ? initialCandidate : Number(fallbackRegistrationFee || 0)) * 100) / 100
+    const syncedFinalFee = isRequired ? Math.round(finalCandidate * 100) / 100 : 0
+
+    return {
+        isRequired,
+        submissionMode: "drive_only",
+        requirePostShortlistConfirmation: isRequired
+            ? (parsed.requirePostShortlistConfirmation !== undefined
+                ? Boolean(parsed.requirePostShortlistConfirmation)
+                : (Boolean(base.requirePostShortlistConfirmation) || syncedFinalFee > 0))
+            : false,
+        facultyNote: parsed.facultyNote !== undefined ? String(parsed.facultyNote).trim() : String(base.facultyNote || ""),
+        maxSizeMB,
+        initialRegistrationFee: syncedInitialFee,
+        finalParticipationFee: syncedFinalFee,
+        demoDocument: parsed.demoDocument || base.demoDocument || { url: "", public_id: "", originalName: "" }
+    }
+}
+
 export const createEvent = asyncHandler(async (req, res) => {
     if (!["faculty", "admin"].includes(req.user.role)) {
         throw new ApiError(403, "Only faculty and admin can create events")
@@ -169,6 +259,7 @@ export const createEvent = asyncHandler(async (req, res) => {
         maxTeamSize,
         maxParticipants,
         registrationFee,
+        paymentUpiId = "",
         rules,
         termsAndConditions,
         budget
@@ -280,25 +371,22 @@ export const createEvent = asyncHandler(async (req, res) => {
             : []
     }
 
-    let parsedSubmissionSettings = {
-        isRequired: false,
-        facultyNote: "",
-        maxSizeMB: 15,
-        initialRegistrationFee: 0,
-        finalParticipationFee: 0,
-        demoDocument: { url: "", public_id: "", originalName: "" }
-    }
-    if (req.body.submissionSettings) {
-        try {
-            parsedSubmissionSettings = typeof req.body.submissionSettings === "string" ? JSON.parse(req.body.submissionSettings) : req.body.submissionSettings
-        } catch {
-            parsedSubmissionSettings = { isRequired: false, facultyNote: "", maxSizeMB: 15, initialRegistrationFee: 0, finalParticipationFee: 0, demoDocument: { url: "", public_id: "", originalName: "" } }
-        }
-    }
+    const parsedSubmissionSettings = normalizeSubmissionSettings(
+        req.body.submissionSettings,
+        {},
+        Number(registrationFee) || 0
+    )
 
     if (req.body.facultyNote) {
         parsedSubmissionSettings.facultyNote = req.body.facultyNote.trim()
     }
+
+    const effectiveRegistrationFee = Number(registrationFee) > 0
+        ? Math.round(Number(registrationFee) * 100) / 100
+        : parsedSubmissionSettings.initialRegistrationFee
+    parsedSubmissionSettings.initialRegistrationFee = effectiveRegistrationFee
+
+    const parsedFormConfiguration = normalizeFormConfiguration(req.body.formConfiguration, {})
 
     const demoLocalPath = req.files?.demoDocument?.[0]?.path || req.files?.demoPpt?.[0]?.path
     if (demoLocalPath) {
@@ -367,12 +455,14 @@ export const createEvent = asyncHandler(async (req, res) => {
             max: participationType === "Team" ? Number(maxTeamSize) : 1
         },
         maxParticipants: Number(maxParticipants),
-        registrationFee: Number(registrationFee) || 0,
+        registrationFee: effectiveRegistrationFee,
+        paymentUpiId: String(paymentUpiId || req.body.paymentUpiId || "").trim(),
         rules: parsedRules,
         termsAndConditions: parsedTerms,
         budget: parsedBudget,
         prizes: parsedPrizes,
         collectWinnerBankDetails,
+        formConfiguration: parsedFormConfiguration,
         submissionSettings: parsedSubmissionSettings,
         banner,
         advertisementBanner,
@@ -646,6 +736,7 @@ export const updateEvent = asyncHandler(async (req, res) => {
         "registrationEndDate",
         "participationType",
         "registrationFee",
+        "paymentUpiId",
         "maxParticipants",
         "rules",
         "termsAndConditions",
@@ -680,35 +771,29 @@ export const updateEvent = asyncHandler(async (req, res) => {
     }
 
     if (req.body.submissionSettings !== undefined) {
-        let parsed = req.body.submissionSettings
-        if (typeof parsed === "string") {
-            try {
-                parsed = JSON.parse(parsed)
-            } catch {
-                parsed = {}
-            }
+        const nextSettings = normalizeSubmissionSettings(
+            req.body.submissionSettings,
+            event.submissionSettings,
+            event.registrationFee
+        )
+        if (event.submissionSettings?.demoDocument?.url && !nextSettings.demoDocument?.url) {
+            nextSettings.demoDocument = event.submissionSettings.demoDocument
         }
-        const existingDemo = event.submissionSettings?.demoDocument
-        const nextMaxSize = parsed.maxSizeMB !== undefined ? Number(parsed.maxSizeMB) : event.submissionSettings?.maxSizeMB
-        const nextInitialFee = parsed.initialRegistrationFee !== undefined ? Number(parsed.initialRegistrationFee) : event.submissionSettings?.initialRegistrationFee
-        const nextFinalFee = parsed.finalParticipationFee !== undefined ? Number(parsed.finalParticipationFee) : event.submissionSettings?.finalParticipationFee
-        if (nextInitialFee !== undefined && (!Number.isFinite(nextInitialFee) || nextInitialFee < 0 || nextInitialFee > 1000000)) {
-            throw new ApiError(400, "initialRegistrationFee must be a finite non-negative amount")
+        event.submissionSettings = nextSettings
+        if (req.body.registrationFee === undefined && nextSettings.initialRegistrationFee !== event.registrationFee) {
+            event.registrationFee = nextSettings.initialRegistrationFee
+        } else {
+            event.submissionSettings.initialRegistrationFee = event.registrationFee
         }
-        if (nextFinalFee !== undefined && (!Number.isFinite(nextFinalFee) || nextFinalFee < 0 || nextFinalFee > 1000000)) {
-            throw new ApiError(400, "finalParticipationFee must be a finite non-negative amount")
-        }
-        if (nextMaxSize !== undefined && (!Number.isFinite(nextMaxSize) || nextMaxSize < 1 || nextMaxSize > 50)) {
-            throw new ApiError(400, "maxSizeMB must be between 1 and 50")
-        }
-        event.submissionSettings = {
-            isRequired: parsed.isRequired !== undefined ? Boolean(parsed.isRequired) : event.submissionSettings?.isRequired,
-            facultyNote: parsed.facultyNote !== undefined ? String(parsed.facultyNote) : event.submissionSettings?.facultyNote,
-            maxSizeMB: nextMaxSize,
-            initialRegistrationFee: nextInitialFee,
-            finalParticipationFee: nextFinalFee,
-            demoDocument: event.submissionSettings?.demoDocument || existingDemo
-        }
+        event.markModified("submissionSettings")
+    } else if (req.body.registrationFee !== undefined && event.submissionSettings) {
+        event.submissionSettings.initialRegistrationFee = event.registrationFee
+        event.markModified("submissionSettings")
+    }
+
+    if (req.body.formConfiguration !== undefined) {
+        event.formConfiguration = normalizeFormConfiguration(req.body.formConfiguration, event.formConfiguration)
+        event.markModified("formConfiguration")
     }
 
     if (req.body.facultyNote !== undefined) {

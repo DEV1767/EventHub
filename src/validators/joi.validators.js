@@ -133,6 +133,8 @@ export const createEventSchema = joi.object({
 
     registrationFee: joi.number().min(0).max(1000000).default(0),
 
+    paymentUpiId: joi.string().trim().max(120).allow("").optional(),
+
     rules: joi.alternatives().try(
         joi.array().items(joi.string().trim().min(1)).min(1),
         joi.string().trim().min(1)
@@ -152,11 +154,27 @@ export const createEventSchema = joi.object({
     submissionSettings: joi.alternatives().try(
         joi.object({
             isRequired: joi.boolean().default(false),
+            submissionMode: joi.string().valid("drive_only").default("drive_only"),
+            requirePostShortlistConfirmation: joi.boolean().default(false),
             facultyNote: joi.string().trim().allow("").default(""),
             maxSizeMB: joi.number().min(1).max(50).default(15),
             initialRegistrationFee: joi.number().min(0).max(1000000).default(0),
             finalParticipationFee: joi.number().min(0).max(1000000).default(0)
-        }),
+        }).unknown(true),
+        joi.string()
+    ).optional(),
+
+    formConfiguration: joi.alternatives().try(
+        joi.object({
+            requireUsn: joi.boolean().default(true),
+            requirePhone: joi.boolean().default(true),
+            requireDepartment: joi.boolean().default(true),
+            requireRole: joi.boolean().default(true),
+            collectDomainTrack: joi.boolean().default(false),
+            tracks: joi.array().items(joi.string().trim().max(80)).max(30).default([]),
+            collectProjectConcept: joi.boolean().default(false),
+            requireProjectConcept: joi.boolean().default(false)
+        }).unknown(true),
         joi.string()
     ).optional(),
 

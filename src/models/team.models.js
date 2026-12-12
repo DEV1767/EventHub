@@ -45,6 +45,16 @@ const TeamSchema=new mongoose.Schema({
        required:true,
        trim:true,
     },
+    domainTrack: {
+        type: String,
+        trim: true,
+        default: ""
+    },
+    projectConcept: {
+        type: String,
+        trim: true,
+        default: ""
+    },
     leaderId:{
      type:mongoose.Schema.Types.ObjectId,
      ref:"User",
@@ -210,7 +220,7 @@ const TeamSchema=new mongoose.Schema({
     }],
     submissionStatus: {
         type: String,
-        enum: ["not_required", "pending", "shortlisted", "rejected"],
+        enum: ["not_required", "awaiting_payment", "awaiting_submission", "pending", "shortlisted", "rejected"],
         default: "not_required"
     },
     submissionReview: {

@@ -5,6 +5,7 @@ import {
     getEventTeams,
     verifyPayment,
     checkInTeam,
+    submitTeamPresentation,
     reviewTeamSubmission,
     sendShortlistEmails,
     submitFinalPayment,
@@ -47,6 +48,9 @@ router.route("/events/:eventId/teams")
 
 router.route("/:teamId/verify-payment")
     .patch(verifyJWT, paymentRateLimiter, verifyPayment)
+
+router.route("/:teamId/submit-ppt")
+    .patch(verifyJWT, blockRestricted, submitTeamPresentation)
 
 router.route("/:teamId/check-in")
     .patch(verifyJWT, checkInTeam)

@@ -6,16 +6,18 @@ export const generateRegistrationQR = async (teamId, registrationNumber, eventId
     if (!secret || secret.length < 32) {
         throw new Error("QR_HMAC_SECRET is not configured")
     }
+    const resolvedTeamId = teamId?._id ? teamId._id.toString() : String(teamId)
+    const resolvedEventId = eventId?._id ? eventId._id.toString() : String(eventId)
     const signature = crypto
         .createHmac("sha256", secret)
-        .update(`${teamId}:${registrationNumber}:${eventId}`)
+        .update(`${resolvedTeamId}:${registrationNumber}:${resolvedEventId}`)
         .digest("hex")
         .slice(0, 16)
 
     const payload = JSON.stringify({
-        tid: teamId.toString(),
+        tid: resolvedTeamId,
         reg: registrationNumber,
-        eid: eventId.toString(),
+        eid: resolvedEventId,
         sig: signature
     })
 

@@ -185,6 +185,12 @@ const EventSchema = new mongoose.Schema({
         min: 0
     },
 
+    paymentUpiId: {
+        type: String,
+        trim: true,
+        default: ""
+    },
+
     registrationStatus: {
         type: String,
         enum: ["Upcoming", "Open", "Closed"],
@@ -414,8 +420,52 @@ const EventSchema = new mongoose.Schema({
         }
     }],
 
+    formConfiguration: {
+        requireUsn: {
+            type: Boolean,
+            default: true
+        },
+        requirePhone: {
+            type: Boolean,
+            default: true
+        },
+        requireDepartment: {
+            type: Boolean,
+            default: true
+        },
+        requireRole: {
+            type: Boolean,
+            default: true
+        },
+        collectDomainTrack: {
+            type: Boolean,
+            default: false
+        },
+        tracks: [{
+            type: String,
+            trim: true
+        }],
+        collectProjectConcept: {
+            type: Boolean,
+            default: false
+        },
+        requireProjectConcept: {
+            type: Boolean,
+            default: false
+        }
+    },
+
     submissionSettings: {
         isRequired: {
+            type: Boolean,
+            default: false
+        },
+        submissionMode: {
+            type: String,
+            enum: ["drive_only"],
+            default: "drive_only"
+        },
+        requirePostShortlistConfirmation: {
             type: Boolean,
             default: false
         },
