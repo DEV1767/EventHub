@@ -26,4 +26,7 @@ def configure_langsmith() -> bool:
     os.environ["LANGCHAIN_ENDPOINT"] = endpoint
     os.environ["LANGSMITH_PROJECT"] = project
     os.environ["LANGCHAIN_PROJECT"] = project
+    # Avoid LangSmith EnvAddressError when both project and agent-address vars exist in .env
+    os.environ.pop("LANGSMITH_AGENT_ID", None)
+    os.environ.pop("LANGSMITH_AGENT_ENVIRONMENT", None)
     return True

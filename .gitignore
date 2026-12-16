@@ -18,10 +18,11 @@ __pycache__/
 *$py.class
 *.so
 .pytest_cache/
+.deepeval/
 chroma_db/
 qdrant_storage/
 *.sqlite3
 
 # Nested Frontend Repository
 EventHub/
-
+eventhub-sepm-diagram-updated.json
