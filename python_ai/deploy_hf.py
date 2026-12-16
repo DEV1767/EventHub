@@ -126,8 +126,8 @@ def resolve_repo_id(api: HfApi | None, repo_id: str | None, space_name: str, dry
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Upload python_ai to a Hugging Face Gradio Space.")
-    parser.add_argument("--repo-id", default=None, help="Optional Space repo id, e.g. username/eventhub-ai")
-    parser.add_argument("--space-name", default="eventhub-ai", help="Space name when --repo-id is omitted (default: eventhub-ai)")
+    parser.add_argument("--repo-id", default=None, help="Optional Space repo id, e.g. username/EVENTHUB_RAG")
+    parser.add_argument("--space-name", default="EVENTHUB_RAG", help="Space name when --repo-id is omitted (default: EVENTHUB_RAG)")
     parser.add_argument("--private", action="store_true", help="Create Space as private if it does not exist")
     parser.add_argument("--sync-secrets", action="store_true", help="Sync required API keys from .env to Space Secrets")
     parser.add_argument("--env-file", default=None, help="Optional path to .env file for --sync-secrets")
@@ -156,22 +156,25 @@ def main() -> None:
         return
 
     assert api is not None
-    print("\nEnsuring Gradio Space exists...")
-    try:
-        api.create_repo(
-            repo_id=repo_id,
-            repo_type="space",
-            space_sdk="gradio",
-            private=args.private,
-            exist_ok=True,
-        )
-    except HfHubHTTPError as exc:
-        if exc.response is not None and exc.response.status_code == 403:
-            raise SystemExit(
-                f"403 Forbidden creating/updating '{repo_id}'. Make sure your HF token is a 'Write' token "
-                "(or a Fine-grained token with Write access to repositories/Spaces under your account)."
-            ) from exc
-        raise
+    if api.repo_exists(repo_id=repo_id, repo_type="space"):
+        print("\nFound existing Hugging Face Space; skipping create_repo...")
+    else:
+        print("\nEnsuring Gradio Space exists...")
+        try:
+            api.create_repo(
+                repo_id=repo_id,
+                repo_type="space",
+                space_sdk="gradio",
+                private=args.private,
+                exist_ok=True,
+            )
+        except HfHubHTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 403:
+                raise SystemExit(
+                    f"403 Forbidden creating/updating '{repo_id}'. Make sure your HF token is a 'Write' token "
+                    "(or a Fine-grained token with Write access to repositories/Spaces under your account)."
+                ) from exc
+            raise
 
     if args.sync_secrets:
         env_map = load_env_candidates(args.env_file)
