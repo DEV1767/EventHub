@@ -146,17 +146,48 @@ export const appendRagThreadTurn = async ({ threadId, eventId = "all", userQuery
     }
 }
 
+const L1_RAG_TTL_MS = 60 * 1000
+const L1_RAG_MAX_ENTRIES = 500
+const l1RagCache = new Map()
+const inFlightRagQueries = new Map()
+
+const setL1Entry = (key, payload) => {
+    if (l1RagCache.size >= L1_RAG_MAX_ENTRIES) {
+        const oldestKey = l1RagCache.keys().next().value
+        if (oldestKey) l1RagCache.delete(oldestKey)
+    }
+    l1RagCache.set(key, {
+        payload,
+        expiresAt: Date.now() + L1_RAG_TTL_MS
+    })
+}
+
+const getL1Entry = (key) => {
+    const entry = l1RagCache.get(key)
+    if (!entry) return null
+    if (entry.expiresAt <= Date.now()) {
+        l1RagCache.delete(key)
+        return null
+    }
+    return entry.payload
+}
+
 export const normalizeRagCacheQuery = (rawQuery) => {
     const cleaned = String(rawQuery || "")
         .toLowerCase()
         .replace(/[^\w\s]/g, " ")
-        .replace(/\b(please|kindly|can you|could you|tell me|what is|what are|whats|give me|explain|about|the|and|for)\b/g, " ")
+        .replace(/\b(please|kindly|can you|could you|tell me|what is|what are|whats|give me|explain|about|the|and|for|of|in|at|to|is|are)\b/g, " ")
         .replace(/\s+/g, " ")
         .trim()
-    return cleaned || String(rawQuery || "").trim().toLowerCase()
+    if (!cleaned) return String(rawQuery || "").trim().toLowerCase()
+    const tokens = cleaned.split(" ").filter(Boolean)
+    if (tokens.length > 1 && tokens.length <= 6) {
+        return Array.from(new Set(tokens)).sort().join(" ")
+    }
+    return cleaned
 }
 
-const getRagCacheKey = async (eventId, query) => {
+export const getRagCacheKey = async (eventId, query) => {
     const scopeId = String(eventId || "all")
     let ver = "0"
     try {
@@ -171,17 +202,111 @@ const getRagCacheKey = async (eventId, query) => {
     return `${RAG_CACHE_PREFIX}${scopeId}:v${ver}:${hash}`
 }
 
-export const getCachedRagAnswer = async ({ eventId = "all", query }) => {
+const getL1ApproxBytes = () => {
+    let bytes = 0
+    const now = Date.now()
+    for (const [k, entry] of l1RagCache.entries()) {
+        if (!entry || entry.expiresAt <= now) continue
+        bytes += Buffer.byteLength(k, "utf8") + Buffer.byteLength(JSON.stringify(entry.payload || {}), "utf8")
+    }
+    return bytes
+}
+
+export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => {
     try {
         await ConnectRedis().catch(() => {})
-        if (!redisClient.isOpen) return null
         const key = await getRagCacheKey(eventId, query)
+        const l1Hit = getL1Entry(key)
+        if (l1Hit) return { payload: l1Hit, tier: "l1" }
+        if (!redisClient.isOpen) return null
         const raw = await redisClient.get(key)
         if (!raw) return null
-        return JSON.parse(raw)
+        const parsed = JSON.parse(raw)
+        if (parsed?.answer) {
+            setL1Entry(key, parsed)
+        }
+        return { payload: parsed, tier: "redis" }
     } catch {
         return null
     }
+}
+
+export const getCachedRagAnswer = async ({ eventId = "all", query }) => {
+    const res = await getCachedRagAnswerWithMeta({ eventId, query })
+    return res?.payload || null
+}
+
+export const getRagCacheStats = async () => {
+    const now = Date.now()
+    let l1ActiveCount = 0
+    for (const [k, entry] of l1RagCache.entries()) {
+        if (!entry || entry.expiresAt <= now) {
+            l1RagCache.delete(k)
+        } else {
+            l1ActiveCount += 1
+        }
+    }
+
+    const stats = {
+        l1: {
+            entries: l1ActiveCount,
+            maxEntries: L1_RAG_MAX_ENTRIES,
+            ttlSeconds: Math.round(L1_RAG_TTL_MS / 1000),
+            approxBytes: getL1ApproxBytes(),
+            inFlightCoalescingCount: inFlightRagQueries.size
+        },
+        redis: {
+            connected: false,
+            entries: 0,
+            approxBytes: 0,
+            eventTtlSeconds: 1800,
+            globalTtlSeconds: 600,
+            capped: false
+        }
+    }
+
+    try {
+        await ConnectRedis().catch(() => {})
+        stats.redis.connected = Boolean(redisClient.isOpen)
+        if (redisClient.isOpen) {
+            let count = 0
+            let bytes = 0
+            const sampleKeys = []
+            for await (const batch of redisClient.scanIterator({ MATCH: `${RAG_CACHE_PREFIX}*`, COUNT: 100 })) {
+                const keys = Array.isArray(batch) ? batch : [batch]
+                for (const k of keys) {
+                    if (!k) continue
+                    count += 1
+                    if (sampleKeys.length < 30) sampleKeys.push(k)
+                    if (count >= 500) {
+                        stats.redis.capped = true
+                        break
+                    }
+                }
+                if (count >= 500) break
+            }
+            if (sampleKeys.length > 0) {
+                const values = await Promise.all(sampleKeys.map((k) => redisClient.get(k).catch(() => null)))
+                let sampledBytes = 0
+                let sampledCount = 0
+                for (let i = 0; i < sampleKeys.length; i++) {
+                    if (typeof values[i] === "string") {
+                        sampledBytes += Buffer.byteLength(sampleKeys[i], "utf8") + Buffer.byteLength(values[i], "utf8")
+                        sampledCount += 1
+                    }
+                }
+                if (sampledCount > 0) {
+                    bytes = Math.round((sampledBytes / sampledCount) * count)
+                }
+            }
+            stats.redis.entries = count
+            stats.redis.approxBytes = bytes
+        }
+    } catch {
+        // best-effort stats
+    }
+
+    return stats
 }
 
 export const setCachedRagAnswer = async ({ eventId = "all", query, payload, ttlSec }) => {
@@ -194,18 +319,47 @@ export const setCachedRagAnswer = async ({ eventId = "all", query, payload, ttlS
             return
         }
         await ConnectRedis().catch(() => {})
-        if (!redisClient.isOpen) return
         const scopeId = String(eventId || "all")
         const ttl = Number(ttlSec) || (scopeId === "all" ? 600 : 1800)
         const key = await getRagCacheKey(scopeId, query)
+        setL1Entry(key, payload)
+        if (!redisClient.isOpen) return
         await redisClient.set(key, JSON.stringify(payload), { EX: ttl })
     } catch {
         // Cache write is best-effort
     }
 }
 
+export const runWithRagCoalescing = async ({ eventId = "all", query, enabled = true }, producerFn) => {
+    if (!enabled) {
+        const result = await producerFn()
+        return { shared: false, result }
+    }
+    const key = await getRagCacheKey(eventId, query)
+    const existing = inFlightRagQueries.get(key)
+    if (existing) {
+        const result = await existing
+        return { shared: true, result }
+    }
+    const promise = Promise.resolve().then(() => producerFn())
+    inFlightRagQueries.set(key, promise)
+    try {
+        const result = await promise
+        return { shared: false, result }
+    } finally {
+        if (inFlightRagQueries.get(key) === promise) {
+            inFlightRagQueries.delete(key)
+        }
+    }
+}
+
 export const invalidateEventRagCache = async (eventId) => {
     try {
+        for (const k of Array.from(l1RagCache.keys())) {
+            if (k.startsWith(`${RAG_CACHE_PREFIX}all:`) || (eventId && k.startsWith(`${RAG_CACHE_PREFIX}${String(eventId)}:`))) {
+                l1RagCache.delete(k)
+            }
+        }
         await ConnectRedis().catch(() => {})
         if (!redisClient.isOpen) return
         const multi = redisClient.multi()
@@ -220,9 +374,11 @@ export const invalidateEventRagCache = async (eventId) => {
 }
 
 export const checkRagInfrastructureHealth = async () => {
+    const cacheStats = await getRagCacheStats()
     const status = {
-        redisConnected: false,
-        cachedAnswerCount: 0,
+        redisConnected: cacheStats.redis.connected,
+        cachedAnswerCount: cacheStats.redis.entries,
+        cache: cacheStats,
         groqConfigured: Boolean((process.env.GROQ_API_KEY || "").trim()),
         primaryModel: (process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b").trim(),
         fallbackModels: [
@@ -233,21 +389,6 @@ export const checkRagInfrastructureHealth = async () => {
         qdrantPoints: 0,
         pythonAiConfigured: Boolean((process.env.PYTHON_AI_URL || "").trim()),
         pythonAiOk: false
-    }
-
-    try {
-        await ConnectRedis().catch(() => {})
-        status.redisConnected = Boolean(redisClient.isOpen)
-        if (redisClient.isOpen) {
-            let count = 0
-            for await (const batch of redisClient.scanIterator({ MATCH: `${RAG_CACHE_PREFIX}*`, COUNT: 100 })) {
-                count += Array.isArray(batch) ? batch.length : 1
-                if (count >= 500) break
-            }
-            status.cachedAnswerCount = count
-        }
-    } catch {
-        // ignore
     }
 
     const qdrantUrl = (process.env.QDRANT_URL || "").trim().replace(/\/$/, "")

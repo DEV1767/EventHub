@@ -1,3 +1,4 @@
+import crypto from "crypto"
 import mongoose from "mongoose"
 import Team from "../models/team.models.js"
 import Event from "../models/event.models.js"
@@ -312,7 +313,8 @@ export const registerTeam = asyncHandler(async (req, res) => {
         registrationStatus = "pending"
     }
 
-    const regNumber = `REG-${Date.now().toString().slice(-6)}-${Math.floor(1000 + Math.random() * 9000)}`
+    const randSuffix = crypto.randomBytes(3).toString("hex").toUpperCase()
+    const regNumber = `REG-${Date.now().toString().slice(-6)}-${randSuffix}`
 
     const reservedEvent = await Event.findOneAndUpdate(
         { _id: eventId, $expr: { $lt: ["$registeredCount", "$maxParticipants"] } },
@@ -323,9 +325,15 @@ export const registerTeam = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Event registration capacity has been reached")
     }
 
+    const teamId = new mongoose.Types.ObjectId()
     let team
+    let qrCode = ""
     try {
+        if (registrationStatus === "confirmed") {
+            qrCode = await generateRegistrationQR(teamId, regNumber, eventId)
+        }
         team = await Team.create({
+            _id: teamId,
             eventId,
             teamName: teamName?.trim() || `${req.user.name}'s Team`,
             domainTrack: resolvedDomainTrack,
@@ -341,6 +349,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
             paymentStatus,
             registrationStatus,
             registrationNumber: regNumber,
+            qrCode,
             submissionDocument,
             submissionDriveUrl,
             customAnswers,
@@ -352,12 +361,10 @@ export const registerTeam = asyncHandler(async (req, res) => {
             { _id: eventId, registeredCount: { $gt: 0 } },
             { $inc: { registeredCount: -1 } }
         )
+        if (team?._id) {
+            await Team.deleteOne({ _id: team._id }).catch(() => {})
+        }
         throw createErr
-    }
-
-    if (registrationStatus === "confirmed") {
-        team.qrCode = await generateRegistrationQR(team._id, regNumber, eventId)
-        await team.save()
     }
 
     await team.populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId submissionSettings formConfiguration status")

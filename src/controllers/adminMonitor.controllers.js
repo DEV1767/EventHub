@@ -33,6 +33,7 @@ import {
     checkRagInfrastructureHealth,
     generateNodeRagAnswer,
     getCachedRagAnswer,
+    getRagCacheStats,
     setCachedRagAnswer
 } from "../services/nodeRagService.js"
 import {
@@ -1174,7 +1175,11 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
     const rangeMatch = { timestamp: { $gte: parsedRange.since } }
     const filter = { ...rangeMatch }
     if (kind === "rag" || kind === "agent") filter.kind = kind
-    if (llmOnly === "true") filter.llmCalled = true
+    if (llmOnly === "true") {
+        filter.llmCalled = true
+    } else if (llmOnly === "cache") {
+        filter.source = { $in: ["l1-cache", "redis-cache", "single-flight-cache"] }
+    }
     if (status) filter.status = String(status).trim()
     if (cleanQ) {
         const escaped = cleanQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -1190,7 +1195,7 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
         filter._id = { $lt: new mongoose.Types.ObjectId(cursor) }
     }
 
-    const [docs, rangeAgg, dailySummary] = await Promise.all([
+    const [docs, rangeAgg, dailySummary, cacheStats] = await Promise.all([
         AiQueryLog.find(filter).sort({ _id: -1 }).limit(limitNum + 1).lean(),
         AiQueryLog.aggregate([
             { $match: rangeMatch },
@@ -1201,7 +1206,23 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
                     ragQueries: { $sum: { $cond: [{ $eq: ["$kind", "rag"] }, 1, 0] } },
                     agentQueries: { $sum: { $cond: [{ $eq: ["$kind", "agent"] }, 1, 0] } },
                     llmCalls: { $sum: { $cond: ["$llmCalled", 1, 0] } },
-                    cacheHits: { $sum: { $cond: [{ $eq: ["$source", "redis-cache"] }, 1, 0] } },
+                    ragLlmCalls: {
+                        $sum: {
+                            $cond: [
+                                { $and: [{ $eq: ["$kind", "rag"] }, { $eq: ["$llmCalled", true] }] },
+                                1,
+                                0
+                            ]
+                        }
+                    },
+                    cacheHits: {
+                        $sum: {
+                            $cond: [{ $in: ["$source", ["l1-cache", "redis-cache", "single-flight-cache"]] }, 1, 0]
+                        }
+                    },
+                    l1CacheHits: { $sum: { $cond: [{ $eq: ["$source", "l1-cache"] }, 1, 0] } },
+                    redisCacheHits: { $sum: { $cond: [{ $eq: ["$source", "redis-cache"] }, 1, 0] } },
+                    singleFlightHits: { $sum: { $cond: [{ $eq: ["$source", "single-flight-cache"] }, 1, 0] } },
                     smallTalkHits: { $sum: { $cond: [{ $eq: ["$source", "smalltalk"] }, 1, 0] } },
                     blockedQueries: { $sum: { $cond: [{ $eq: ["$status", "blocked"] }, 1, 0] } },
                     fallbackQueries: { $sum: { $cond: [{ $eq: ["$status", "fallback"] }, 1, 0] } },
@@ -1212,7 +1233,8 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
                 }
             }
         ]),
-        getDailyAiSummary().catch(() => ({ today: {}, limits: {} }))
+        getDailyAiSummary().catch(() => ({ today: {}, limits: {} })),
+        getRagCacheStats().catch(() => null)
     ])
 
     const hasMore = docs.length > limitNum
@@ -1231,6 +1253,12 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
     }))
 
     const agg = rangeAgg?.[0] || {}
+    const ragQueriesNum = Number(agg.ragQueries || 0)
+    const cacheHitsNum = Number(agg.cacheHits || 0)
+    const ragLlmCallsNum = Number(agg.ragLlmCalls || 0)
+    const cacheDenom = cacheHitsNum + ragLlmCallsNum
+    const cacheHitRate = cacheDenom > 0 ? Math.round((cacheHitsNum / cacheDenom) * 100) : 0
+
     const payload = {
         dataAsOf: new Date().toISOString(),
         range: parsedRange.key,
@@ -1238,12 +1266,18 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
             today: dailySummary.today || {},
             rpm: dailySummary.rpm || {},
             limits: dailySummary.limits || {},
+            cache: cacheStats,
             rangeTotals: {
                 totalQueries: Number(agg.totalQueries || 0),
-                ragQueries: Number(agg.ragQueries || 0),
+                ragQueries: ragQueriesNum,
                 agentQueries: Number(agg.agentQueries || 0),
                 llmCalls: Number(agg.llmCalls || 0),
-                cacheHits: Number(agg.cacheHits || 0),
+                ragLlmCalls: ragLlmCallsNum,
+                cacheHits: cacheHitsNum,
+                l1CacheHits: Number(agg.l1CacheHits || 0),
+                redisCacheHits: Number(agg.redisCacheHits || 0),
+                singleFlightHits: Number(agg.singleFlightHits || 0),
+                cacheHitRate,
                 smallTalkHits: Number(agg.smallTalkHits || 0),
                 blockedQueries: Number(agg.blockedQueries || 0),
                 fallbackQueries: Number(agg.fallbackQueries || 0),

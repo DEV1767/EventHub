@@ -254,10 +254,15 @@ export const recordAiQuery = async ({
             const minuteKey = getUtcMinuteKey(now)
             const rpmAllKey = `metrics:ai:rpm:all:${minuteKey}`
             const rpmLlmKey = `metrics:ai:rpm:llm:${minuteKey}`
+const CACHE_SOURCES = new Set(["l1-cache", "redis-cache", "single-flight-cache"])
+
             const multi = redisClient.multi()
             multi.hIncrBy(redisKey, "totalQueries", 1)
             multi.hIncrBy(redisKey, kind === "agent" ? "agentQueries" : "ragQueries", 1)
             if (llmCalled) multi.hIncrBy(redisKey, "llmCalls", 1)
+            if (!llmCalled && CACHE_SOURCES.has(String(source || ""))) {
+                multi.hIncrBy(redisKey, "cacheHits", 1)
+            }
             if (status === "blocked") multi.hIncrBy(redisKey, "blockedQueries", 1)
             if (status === "fallback") multi.hIncrBy(redisKey, "fallbackQueries", 1)
             if (status === "error") multi.hIncrBy(redisKey, "errorQueries", 1)
@@ -305,6 +310,11 @@ export const getDailyAiSummary = async (date = new Date()) => {
                     ragQueries: { $sum: { $cond: [{ $eq: ["$kind", "rag"] }, 1, 0] } },
                     agentQueries: { $sum: { $cond: [{ $eq: ["$kind", "agent"] }, 1, 0] } },
                     llmCalls: { $sum: { $cond: ["$llmCalled", 1, 0] } },
+                    cacheHits: {
+                        $sum: {
+                            $cond: [{ $in: ["$source", ["l1-cache", "redis-cache", "single-flight-cache"]] }, 1, 0]
+                        }
+                    },
                     blockedQueries: { $sum: { $cond: [{ $eq: ["$status", "blocked"] }, 1, 0] } },
                     fallbackQueries: { $sum: { $cond: [{ $eq: ["$status", "fallback"] }, 1, 0] } },
                     errorQueries: { $sum: { $cond: [{ $eq: ["$status", "error"] }, 1, 0] } },
@@ -325,6 +335,7 @@ export const getDailyAiSummary = async (date = new Date()) => {
         ragQueries: pick("ragQueries"),
         agentQueries: pick("agentQueries"),
         llmCalls: pick("llmCalls"),
+        cacheHits: pick("cacheHits"),
         blockedQueries: pick("blockedQueries"),
         fallbackQueries: pick("fallbackQueries"),
         errorQueries: pick("errorQueries"),

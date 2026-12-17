@@ -176,6 +176,39 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
                 return next()
             }
 
+            if (cfg.keyMode === "session_or_user_or_ip") {
+                const rawSession = String(req.body?.threadId || req.header?.("x-rag-session") || "").trim()
+                const cleanSession = /^[a-zA-Z0-9_-]{6,64}$/.test(rawSession) ? rawSession : ""
+                const ipCeiling = Number(cfg.ipCeiling) || 600
+
+                const ipKey = `rl:${limiterName}:ip_pool:${ip}:${bucket}`
+                const ipCount = await incrWindow(ipKey, windowSec)
+                if (ipCount > ipCeiling) {
+                    await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
+                    return next(new ApiError(429, message))
+                }
+
+                const actorKey = userId ? `user:${userId}` : cleanSession ? `sess:${cleanSession}` : ""
+                if (actorKey) {
+                    const actorRlKey = `rl:${limiterName}:${actorKey}:${bucket}`
+                    const actorCount = await incrWindow(actorRlKey, windowSec)
+                    res.setHeader("RateLimit-Limit", String(limit))
+                    res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - actorCount)))
+                    if (actorCount > limit) {
+                        await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
+                        if (userId) {
+                            await handleAutoFlagOn429({ req, userId, snapshot })
+                        }
+                        return next(new ApiError(429, message))
+                    }
+                    return next()
+                }
+
+                res.setHeader("RateLimit-Limit", String(ipCeiling))
+                res.setHeader("RateLimit-Remaining", String(Math.max(0, ipCeiling - ipCount)))
+                return next()
+            }
+
             const subjectKey = userId ? `user:${userId}` : `ip:${ip}`
             const rlKey = `rl:${limiterName}:${subjectKey}:${bucket}`
             const count = await incrWindow(rlKey, windowSec)

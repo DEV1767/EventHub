@@ -12,11 +12,13 @@ import {
     checkRagInfrastructureHealth,
     generateNodeRagAnswer,
     getCachedRagAnswer,
+    getCachedRagAnswerWithMeta,
     getRagThreadHistory,
     guardRagInput,
     invalidateEventRagCache,
     isFollowUpQuery,
     resolveConversationalSmallTalk,
+    runWithRagCoalescing,
     sanitizeRagThreadId,
     setCachedRagAnswer
 } from "../services/nodeRagService.js"
@@ -373,17 +375,20 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         threadHistory.length > 0 && isFollowUpQuery(cleanQuery, { isGlobalScope: cacheScopeId === "all" })
     const activeHistory = useFollowUpContext ? threadHistory : []
 
-    const cachedRag = useFollowUpContext ? null : await getCachedRagAnswer({ eventId: cacheScopeId, query: cleanQuery })
+    const cacheHitRes = useFollowUpContext ? null : await getCachedRagAnswerWithMeta({ eventId: cacheScopeId, query: cleanQuery })
+    const cachedRag = cacheHitRes?.payload || null
+    const cacheSourceTag = cacheHitRes?.tier === "l1" ? "l1-cache" : "redis-cache"
     if (cachedRag?.answer) {
         const normalizedCachedAnswer = normalizeAiResponseDates(cachedRag.answer)
         saveThreadTurn(normalizedCachedAnswer)
         logRag({
             eventObj: cachedRag.event ? { _id: cachedRag.event.id, title: cachedRag.event.title } : null,
             answer: normalizedCachedAnswer,
+            source: cacheSourceTag,
             telemetry: {
                 llmCalled: false,
                 status: "success",
-                source: "redis-cache",
+                source: cacheSourceTag,
                 provider: "cache",
                 model: cachedRag.model || "",
                 promptTokens: 0,
@@ -398,13 +403,14 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                     ...cachedRag,
                     answer: normalizedCachedAnswer,
                     cached: true,
+                    cacheTier: cacheHitRes?.tier || "redis",
                     followUpSuggestions:
                         cachedRag.followUpSuggestions ||
                         buildRagFollowUpSuggestions({
                             query: cleanQuery,
                             answer: normalizedCachedAnswer,
                             event: cachedRag.event || null,
-                            source: "redis-cache"
+                            source: cacheSourceTag
                         }),
                     source: cachedRag.source ? `${cachedRag.source} (Cached)` : "EventHub AI Cache"
                 },
@@ -413,11 +419,213 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         )
     }
 
-    const rpmCheck = await checkAndConsumeLlmRpmSlot()
-    res.setHeader("X-AI-RPM-Used", String(rpmCheck.used))
-    res.setHeader("X-AI-RPM-Limit", String(rpmCheck.limit))
+    const { shared, result: outcome } = await runWithRagCoalescing(
+        { eventId: cacheScopeId, query: cleanQuery, enabled: !useFollowUpContext },
+        async () => {
+            const rpmCheck = await checkAndConsumeLlmRpmSlot()
+            if (!rpmCheck.allowed) {
+                return { _rpmLimited: true, rpmCheck }
+            }
 
-    if (!rpmCheck.allowed) {
+            const trafficNotice = rpmCheck.nearLimit
+                ? {
+                    level: "high",
+                    rpmUsed: rpmCheck.used,
+                    rpmLimit: rpmCheck.limit,
+                    message: `High chatbot traffic (${rpmCheck.used}/${rpmCheck.limit} req/min). Requests may temporarily pause above ${rpmCheck.limit}/min.`
+                }
+                : null
+
+            if (!eventId || eventId === "all") {
+                const activeEvents = await Event.find({
+                    status: { $ne: "Deleted" },
+                    isAiChatEnabled: { $ne: false }
+                })
+                    .sort({ startDate: 1 })
+                    .limit(10)
+                    .lean()
+
+                if (!activeEvents.length) {
+                    throw new ApiError(404, "No active events available")
+                }
+
+                const primaryEvent = activeEvents[0]
+                const scopedEvent = activeEvents.length === 1 ? primaryEvent : null
+                try {
+                    const nodeRagResult = await generateNodeRagAnswer({
+                        event: scopedEvent,
+                        eventsList: activeEvents,
+                        query: cleanQuery,
+                        db: mongoose.connection?.db,
+                        history: activeHistory
+                    })
+                    if (nodeRagResult) {
+                        const { _telemetry, ...clientPayload } = nodeRagResult
+                        clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
+                        if (!useFollowUpContext) {
+                            await setCachedRagAnswer({
+                                eventId: "all",
+                                query: cleanQuery,
+                                payload: { ...clientPayload, model: _telemetry?.model || "" },
+                                ttlSec: 600
+                            }).catch(() => {})
+                        }
+                        return {
+                            rpmCheck,
+                            trafficNotice,
+                            eventObj: scopedEvent,
+                            clientPayload,
+                            telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" },
+                            sourceTag: "node-rag",
+                            responseMessage: "Response generated successfully"
+                        }
+                    }
+                } catch (nodeErr) {
+                    logger.warn("RAG_NODE_FALLBACK", `Node Groq RAG error (${nodeErr.message}); returning deterministic answer`)
+                }
+
+                const answer = buildEventKnowledgeAnswer(primaryEvent, cleanQuery)
+                const fallbackPayload = {
+                    answer,
+                    source: "Campus Event Knowledge Base",
+                    event: {
+                        id: primaryEvent._id,
+                        title: primaryEvent.title,
+                        venue: primaryEvent.venue,
+                        startDate: primaryEvent.startDate,
+                        endDate: primaryEvent.endDate
+                    }
+                }
+                return {
+                    rpmCheck,
+                    trafficNotice: null,
+                    eventObj: primaryEvent,
+                    clientPayload: fallbackPayload,
+                    telemetry: { llmCalled: false, status: "fallback", source: "fallback-kb", provider: "deterministic" },
+                    statusOverride: "fallback",
+                    sourceTag: "fallback-kb",
+                    responseMessage: "Response generated from campus event records"
+                }
+            }
+
+            const event = await findEventSafely(eventId)
+            if (!event) {
+                throw new ApiError(404, "Event not found")
+            }
+
+            if (event.isAiChatEnabled === false) {
+                logger.warn("RAG_BLOCKED", `Chat attempt rejected: AI Assistant is disabled for event '${event.title}' [${eventId}]`)
+                throw new ApiError(403, "AI Assistant is currently disabled by coordinators for this event")
+            }
+
+            logger.ai("RAG_QUERY_INCOMING", `Event: '${event.title}' [${eventId}] | Query: "${cleanQuery}"`)
+
+            if (process.env.PYTHON_AI_URL) {
+                try {
+                    const result = await askRag(eventId, cleanQuery, activeHistory)
+                    if (result?.answer) {
+                        result.answer = normalizeAiResponseDates(result.answer)
+                    }
+                    const pyUsage = result?.usage || {}
+                    const pTok = Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)
+                    const cTok = Number(pyUsage.completion_tokens || 0) || estimateTokenCount(result?.answer || "")
+                    const activePyModel = result?.model || process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b"
+                    if (!useFollowUpContext) {
+                        await setCachedRagAnswer({
+                            eventId: String(event._id || eventId),
+                            query: cleanQuery,
+                            payload: { ...result, model: activePyModel },
+                            ttlSec: 1800
+                        }).catch(() => {})
+                    }
+                    logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${cleanQuery}"`)
+                    return {
+                        rpmCheck,
+                        trafficNotice,
+                        eventObj: event,
+                        clientPayload: { ...result },
+                        telemetry: {
+                            llmCalled: true,
+                            source: "python-rag",
+                            provider: "python-ai",
+                            model: activePyModel,
+                            promptTokens: pTok,
+                            completionTokens: cTok,
+                            totalTokens: Number(pyUsage.total_tokens || 0) || pTok + cTok,
+                            estimatedTokens: !pyUsage.total_tokens
+                        },
+                        sourceTag: "python-rag",
+                        responseMessage: "Response generated successfully"
+                    }
+                } catch (err) {
+                    logger.warn("RAG_FALLBACK", `Python RAG unavailable (${err.message}); switching to Node RAG engine`)
+                }
+            }
+
+            try {
+                const nodeRagResult = await generateNodeRagAnswer({
+                    event,
+                    query: cleanQuery,
+                    db: mongoose.connection?.db,
+                    history: activeHistory
+                })
+                if (nodeRagResult) {
+                    const { _telemetry, ...clientPayload } = nodeRagResult
+                    clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
+                    if (!useFollowUpContext) {
+                        await setCachedRagAnswer({
+                            eventId: String(event._id || eventId),
+                            query: cleanQuery,
+                            payload: { ...clientPayload, model: _telemetry?.model || "" },
+                            ttlSec: 1800
+                        }).catch(() => {})
+                    }
+                    logger.ai("RAG_NODE_ANSWERED", `Answer generated via Node RAG engine for query: "${cleanQuery}"`)
+                    return {
+                        rpmCheck,
+                        trafficNotice,
+                        eventObj: event,
+                        clientPayload,
+                        telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" },
+                        sourceTag: "node-rag",
+                        responseMessage: "Response generated successfully"
+                    }
+                }
+            } catch (nodeErr) {
+                logger.warn("RAG_NODE_FALLBACK", `Node Groq RAG error (${nodeErr.message}); returning deterministic answer`)
+            }
+
+            const answer = buildEventKnowledgeAnswer(event, cleanQuery)
+            return {
+                rpmCheck,
+                trafficNotice: null,
+                eventObj: event,
+                clientPayload: {
+                    answer,
+                    source: "Campus Event Knowledge Base",
+                    event: {
+                        id: event._id,
+                        title: event.title,
+                        venue: event.venue,
+                        startDate: event.startDate,
+                        endDate: event.endDate
+                    }
+                },
+                telemetry: { llmCalled: false, status: "fallback", source: "fallback-kb", provider: "deterministic" },
+                statusOverride: "fallback",
+                sourceTag: "fallback-kb",
+                responseMessage: "Response generated from campus event records"
+            }
+        }
+    )
+
+    if (outcome?.rpmCheck) {
+        res.setHeader("X-AI-RPM-Used", String(outcome.rpmCheck.used))
+        res.setHeader("X-AI-RPM-Limit", String(outcome.rpmCheck.limit))
+    }
+
+    if (outcome?._rpmLimited) {
+        const { rpmCheck } = outcome
         const limitMsg = `AI assistant is experiencing high traffic (${rpmCheck.limit} requests/min limit reached). Please wait ${rpmCheck.retryAfterSec}s and try again.`
         logRag({
             answer: limitMsg,
@@ -439,213 +647,49 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         })
     }
 
-    const trafficNotice = rpmCheck.nearLimit
-        ? {
-            level: "high",
-            rpmUsed: rpmCheck.used,
-            rpmLimit: rpmCheck.limit,
-            message: `High chatbot traffic (${rpmCheck.used}/${rpmCheck.limit} req/min). Requests may temporarily pause above ${rpmCheck.limit}/min.`
-        }
-        : null
+    const finalPayload = { ...outcome.clientPayload }
+    saveThreadTurn(finalPayload.answer)
+    if (shared) {
+        finalPayload.cached = true
+        finalPayload.source = finalPayload.source
+            ? `${finalPayload.source} (Cached)`
+            : "EventHub AI Cache"
+    }
+    if (outcome.trafficNotice) {
+        finalPayload.trafficNotice = outcome.trafficNotice
+    }
+    finalPayload.followUpSuggestions = buildRagFollowUpSuggestions({
+        query: cleanQuery,
+        answer: finalPayload.answer || "",
+        event: outcome.eventObj || null,
+        source: shared ? "single-flight-cache" : outcome.sourceTag
+    })
 
-    if (!eventId || eventId === "all") {
-        const activeEvents = await Event.find({
-            status: { $ne: "Deleted" },
-            isAiChatEnabled: { $ne: false }
-        })
-            .sort({ startDate: 1 })
-            .limit(10)
-            .lean()
-
-        if (!activeEvents.length) {
-            throw new ApiError(404, "No active events available")
-        }
-
-        const primaryEvent = activeEvents[0]
-        try {
-            const nodeRagResult = await generateNodeRagAnswer({
-                event: activeEvents.length === 1 ? primaryEvent : null,
-                eventsList: activeEvents,
-                query: cleanQuery,
-                db: mongoose.connection?.db,
-                history: activeHistory
-            })
-            if (nodeRagResult) {
-                const { _telemetry, ...clientPayload } = nodeRagResult
-                clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
-                saveThreadTurn(clientPayload.answer)
-                if (!useFollowUpContext) {
-                    setCachedRagAnswer({
-                        eventId: "all",
-                        query: cleanQuery,
-                        payload: { ...clientPayload, model: _telemetry?.model || "" },
-                        ttlSec: 600
-                    }).catch(() => {})
-                }
-                logRag({
-                    eventObj: activeEvents.length === 1 ? primaryEvent : null,
-                    answer: clientPayload.answer || "",
-                    telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" }
-                })
-                if (trafficNotice) clientPayload.trafficNotice = trafficNotice
-                clientPayload.followUpSuggestions = buildRagFollowUpSuggestions({
-                    query: cleanQuery,
-                    answer: clientPayload.answer,
-                    event: activeEvents.length === 1 ? primaryEvent : null,
-                    source: "node-rag"
-                })
-                return res.status(200).json(
-                    new ApiResponse(200, clientPayload, "Response generated successfully")
-                )
+    logRag({
+        eventObj: outcome.eventObj || null,
+        answer: finalPayload.answer || "",
+        status: outcome.statusOverride || "success",
+        source: shared ? "single-flight-cache" : outcome.sourceTag,
+        telemetry: shared
+            ? {
+                llmCalled: false,
+                status: outcome.statusOverride || "success",
+                source: "single-flight-cache",
+                provider: "cache",
+                model: outcome.telemetry?.model || "",
+                promptTokens: 0,
+                completionTokens: 0,
+                totalTokens: 0
             }
-        } catch (nodeErr) {
-            logger.warn("RAG_NODE_FALLBACK", `Node Groq RAG error (${nodeErr.message}); returning deterministic answer`)
-        }
+            : outcome.telemetry
+    })
 
-        const answer = buildEventKnowledgeAnswer(primaryEvent, cleanQuery)
-        logRag({ eventObj: primaryEvent, answer, status: "fallback", source: "fallback-kb" })
-        return res.status(200).json(
-            new ApiResponse(200, {
-                answer,
-                source: "Campus Event Knowledge Base",
-                followUpSuggestions: buildRagFollowUpSuggestions({
-                    query: cleanQuery,
-                    answer,
-                    event: primaryEvent,
-                    source: "fallback-kb"
-                }),
-                event: {
-                    id: primaryEvent._id,
-                    title: primaryEvent.title,
-                    venue: primaryEvent.venue,
-                    startDate: primaryEvent.startDate,
-                    endDate: primaryEvent.endDate
-                }
-            }, "Response generated from campus event records")
-        )
-    }
-
-    const event = await findEventSafely(eventId)
-    if (!event) {
-        throw new ApiError(404, "Event not found")
-    }
-
-    if (event.isAiChatEnabled === false) {
-        logger.warn("RAG_BLOCKED", `Chat attempt rejected: AI Assistant is disabled for event '${event.title}' [${eventId}]`)
-        throw new ApiError(403, "AI Assistant is currently disabled by coordinators for this event")
-    }
-
-    logger.ai("RAG_QUERY_INCOMING", `Event: '${event.title}' [${eventId}] | Query: "${cleanQuery}"`)
-
-    if (process.env.PYTHON_AI_URL) {
-        try {
-            const result = await askRag(eventId, cleanQuery, activeHistory)
-            if (result?.answer) {
-                result.answer = normalizeAiResponseDates(result.answer)
-            }
-            const pyUsage = result?.usage || {}
-            const pTok = Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)
-            const cTok = Number(pyUsage.completion_tokens || 0) || estimateTokenCount(result?.answer || "")
-            const activePyModel = result?.model || process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b"
-            saveThreadTurn(result?.answer)
-            if (!useFollowUpContext) {
-                setCachedRagAnswer({
-                    eventId: String(event._id || eventId),
-                    query: cleanQuery,
-                    payload: { ...result, model: activePyModel },
-                    ttlSec: 1800
-                }).catch(() => {})
-            }
-            logRag({
-                eventObj: event,
-                answer: result?.answer || "",
-                telemetry: {
-                    llmCalled: true,
-                    source: "python-rag",
-                    provider: "python-ai",
-                    model: activePyModel,
-                    promptTokens: pTok,
-                    completionTokens: cTok,
-                    totalTokens: Number(pyUsage.total_tokens || 0) || pTok + cTok,
-                    estimatedTokens: !pyUsage.total_tokens
-                }
-            })
-            logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${cleanQuery}"`)
-            if (trafficNotice) result.trafficNotice = trafficNotice
-            result.followUpSuggestions = buildRagFollowUpSuggestions({
-                query: cleanQuery,
-                answer: result?.answer || "",
-                event,
-                source: "python-rag"
-            })
-            return res.status(200).json(
-                new ApiResponse(200, result, "Response generated successfully")
-            )
-        } catch (err) {
-            logger.warn("RAG_FALLBACK", `Python RAG unavailable (${err.message}); switching to Node RAG engine`)
-        }
-    }
-
-    try {
-        const nodeRagResult = await generateNodeRagAnswer({
-            event,
-            query: cleanQuery,
-            db: mongoose.connection?.db,
-            history: activeHistory
-        })
-        if (nodeRagResult) {
-            const { _telemetry, ...clientPayload } = nodeRagResult
-            clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
-            saveThreadTurn(clientPayload.answer)
-            if (!useFollowUpContext) {
-                setCachedRagAnswer({
-                    eventId: String(event._id || eventId),
-                    query: cleanQuery,
-                    payload: { ...clientPayload, model: _telemetry?.model || "" },
-                    ttlSec: 1800
-                }).catch(() => {})
-            }
-            logRag({
-                eventObj: event,
-                answer: clientPayload.answer || "",
-                telemetry: _telemetry || { llmCalled: true, source: "node-rag", provider: "groq" }
-            })
-            logger.ai("RAG_NODE_ANSWERED", `Answer generated via Node RAG engine for query: "${cleanQuery}"`)
-            if (trafficNotice) clientPayload.trafficNotice = trafficNotice
-            clientPayload.followUpSuggestions = buildRagFollowUpSuggestions({
-                query: cleanQuery,
-                answer: clientPayload.answer,
-                event,
-                source: "node-rag"
-            })
-            return res.status(200).json(
-                new ApiResponse(200, clientPayload, "Response generated successfully")
-            )
-        }
-    } catch (nodeErr) {
-        logger.warn("RAG_NODE_FALLBACK", `Node Groq RAG error (${nodeErr.message}); returning deterministic answer`)
-    }
-
-    const answer = buildEventKnowledgeAnswer(event, cleanQuery)
-    logRag({ eventObj: event, answer, status: "fallback", source: "fallback-kb" })
     return res.status(200).json(
-        new ApiResponse(200, {
-            answer,
-            source: "Campus Event Knowledge Base",
-            followUpSuggestions: buildRagFollowUpSuggestions({
-                query: cleanQuery,
-                answer,
-                event,
-                source: "fallback-kb"
-            }),
-            event: {
-                id: event._id,
-                title: event.title,
-                venue: event.venue,
-                startDate: event.startDate,
-                endDate: event.endDate
-            }
-        }, "Response generated from campus event records")
+        new ApiResponse(
+            200,
+            finalPayload,
+            shared ? "Response served from cache" : outcome.responseMessage
+        )
     )
 })
 
