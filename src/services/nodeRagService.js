@@ -4,6 +4,13 @@ import { createLangSmithTrace } from "../utils/langsmith.js"
 import { timed } from "../utils/requestContext.js"
 import { recordGroqRateLimitHeaders } from "./aiTelemetry.service.js"
 import { normalizeAiBaseUrl } from "../utils/aiClient.js"
+import { dedupeKnowledgeDocuments, dedupeKnowledgeNotices } from "../utils/knowledgeDedupe.js"
+import {
+    findSemanticCachedAnswer,
+    getSemanticCacheStats,
+    invalidateLocalSemanticCache,
+    storeSemanticCachedAnswer
+} from "./semanticCache.service.js"
 
 const RAG_CACHE_PREFIX = "ai:rag:ans:"
 const RAG_VERSION_PREFIX = "ai:rag:ver:"
@@ -215,17 +222,40 @@ const getL1ApproxBytes = () => {
 export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => {
     try {
         await ConnectRedis().catch(() => {})
-        const key = await getRagCacheKey(eventId, query)
+        const scopeId = String(eventId || "all")
+        let ver = "0"
+        try {
+            if (redisClient.isOpen) {
+                ver = (await redisClient.get(`${RAG_VERSION_PREFIX}${scopeId}`)) || "0"
+            }
+        } catch {
+            ver = "0"
+        }
+        const key = await getRagCacheKey(scopeId, query)
         const l1Hit = getL1Entry(key)
         if (l1Hit) return { payload: l1Hit, tier: "l1" }
-        if (!redisClient.isOpen) return null
-        const raw = await redisClient.get(key)
-        if (!raw) return null
-        const parsed = JSON.parse(raw)
-        if (parsed?.answer) {
-            setL1Entry(key, parsed)
+        if (redisClient.isOpen) {
+            const raw = await redisClient.get(key)
+            if (raw) {
+                const parsed = JSON.parse(raw)
+                if (parsed?.answer) {
+                    setL1Entry(key, parsed)
+                }
+                return { payload: parsed, tier: "redis" }
+            }
         }
-        return { payload: parsed, tier: "redis" }
+
+        const semanticHit = await findSemanticCachedAnswer({ eventId: scopeId, version: ver, query })
+        if (semanticHit?.payload?.answer) {
+            setL1Entry(key, semanticHit.payload)
+            return {
+                payload: semanticHit.payload,
+                tier: "semantic",
+                similarity: semanticHit.similarity,
+                semanticBackend: semanticHit.backend
+            }
+        }
+        return null
     } catch {
         return null
     }
@@ -255,6 +285,7 @@ export const getRagCacheStats = async () => {
             approxBytes: getL1ApproxBytes(),
             inFlightCoalescingCount: inFlightRagQueries.size
         },
+        semantic: getSemanticCacheStats(),
         redis: {
             connected: false,
             entries: 0,
@@ -321,10 +352,27 @@ export const setCachedRagAnswer = async ({ eventId = "all", query, payload, ttlS
         await ConnectRedis().catch(() => {})
         const scopeId = String(eventId || "all")
         const ttl = Number(ttlSec) || (scopeId === "all" ? 600 : 1800)
+        let ver = "0"
+        try {
+            if (redisClient.isOpen) {
+                ver = (await redisClient.get(`${RAG_VERSION_PREFIX}${scopeId}`)) || "0"
+            }
+        } catch {
+            ver = "0"
+        }
         const key = await getRagCacheKey(scopeId, query)
         setL1Entry(key, payload)
-        if (!redisClient.isOpen) return
-        await redisClient.set(key, JSON.stringify(payload), { EX: ttl })
+        if (redisClient.isOpen) {
+            await redisClient.set(key, JSON.stringify(payload), { EX: ttl })
+        }
+        await storeSemanticCachedAnswer({
+            eventId: scopeId,
+            version: ver,
+            query,
+            ansKey: key,
+            payload,
+            ttlSec: ttl
+        }).catch(() => {})
     } catch {
         // Cache write is best-effort
     }
@@ -360,6 +408,7 @@ export const invalidateEventRagCache = async (eventId) => {
                 l1RagCache.delete(k)
             }
         }
+        invalidateLocalSemanticCache(eventId)
         await ConnectRedis().catch(() => {})
         if (!redisClient.isOpen) return
         const multi = redisClient.multi()
@@ -744,10 +793,11 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db,
                         .catch(() => []),
                     qdrantPromise
                 ])
-                notices = noticeRows
+                notices = dedupeKnowledgeNotices(noticeRows)
+                const dedupedDocRows = dedupeKnowledgeDocuments(docRows)
                 qdrantChunks = fetchedQdrant
                 const terms = guard.query.toLowerCase().split(/\s+/).filter(w => w.length > 2)
-                const allPdfChunks = docRows.flatMap(doc =>
+                const allPdfChunks = dedupedDocRows.flatMap(doc =>
                     Array.isArray(doc.chunks)
                         ? doc.chunks.map(c => `[Document: ${doc.title || doc.filename || "Guideline"}]\n${c}`)
                         : []

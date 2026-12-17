@@ -24,6 +24,7 @@ import {
 } from "../services/nodeRagService.js"
 import { createLangSmithTrace } from "../utils/langsmith.js"
 import { extractPdfTextChunks } from "../utils/pdfTextExtractor.js"
+import { dedupeKnowledgeDocuments, dedupeKnowledgeNotices } from "../utils/knowledgeDedupe.js"
 import { checkAndConsumeLlmRpmSlot, estimateTokenCount, recordAiQuery } from "../services/aiTelemetry.service.js"
 import logger from "../utils/logger.js"
 
@@ -377,7 +378,12 @@ export const handleRagChat = asyncHandler(async (req, res) => {
 
     const cacheHitRes = useFollowUpContext ? null : await getCachedRagAnswerWithMeta({ eventId: cacheScopeId, query: cleanQuery })
     const cachedRag = cacheHitRes?.payload || null
-    const cacheSourceTag = cacheHitRes?.tier === "l1" ? "l1-cache" : "redis-cache"
+    const cacheSourceTag =
+        cacheHitRes?.tier === "l1"
+            ? "l1-cache"
+            : cacheHitRes?.tier === "semantic"
+              ? "semantic-cache"
+              : "redis-cache"
     if (cachedRag?.answer) {
         const normalizedCachedAnswer = normalizeAiResponseDates(cachedRag.answer)
         saveThreadTurn(normalizedCachedAnswer)
@@ -404,6 +410,8 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                     answer: normalizedCachedAnswer,
                     cached: true,
                     cacheTier: cacheHitRes?.tier || "redis",
+                    ...(cacheHitRes?.similarity ? { cacheSimilarity: cacheHitRes.similarity } : {}),
+                    ...(cacheHitRes?.semanticBackend ? { semanticBackend: cacheHitRes.semanticBackend } : {}),
                     followUpSuggestions:
                         cachedRag.followUpSuggestions ||
                         buildRagFollowUpSuggestions({
@@ -975,17 +983,20 @@ export const handleGetEventKnowledgeBase = asyncHandler(async (req, res) => {
     try {
         if (mongoose.connection?.db) {
             const idList = [String(eventId), String(event._id)].filter(Boolean)
-            documents = await mongoose.connection.db
+            const rawDocuments = await mongoose.connection.db
                 .collection("event_documents")
                 .find({ eventId: { $in: idList } }, { projection: { chunks: 0 } })
                 .sort({ createdAt: -1 })
                 .toArray()
 
-            notices = await mongoose.connection.db
+            const rawNotices = await mongoose.connection.db
                 .collection("event_notices")
                 .find({ eventId: { $in: idList } })
                 .sort({ createdAt: -1 })
                 .toArray()
+
+            documents = dedupeKnowledgeDocuments(rawDocuments)
+            notices = dedupeKnowledgeNotices(rawNotices)
         }
     } catch (dbErr) {
         console.warn("Knowledge base fetch warning:", dbErr.message)

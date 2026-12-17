@@ -1,5 +1,6 @@
 import { Router } from "express"
 import {
+    createTeamRazorpayOrder,
     registerTeam,
     getMyRegistrations,
     getEventTeams,
@@ -24,6 +25,9 @@ import { uploadRateLimiter, registerRateLimiter, paymentRateLimiter } from "../m
 import { checkEventRegistrationSwitch, checkUploadSwitch } from "../middlewares/opsGuards.middleware.js"
 
 const router = Router()
+
+router.route("/events/:eventId/razorpay-order")
+    .post(verifyJWT, blockRestricted, paymentRateLimiter, createTeamRazorpayOrder)
 
 router.route("/events/:eventId/register")
     .post(

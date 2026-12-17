@@ -12,9 +12,11 @@ import { computePercentiles, createEmptyBuckets, mergeBuckets } from "../utils/h
 import {
     BANS_IPS_KEY,
     CONFIG_ALERTS_KEY,
+    CONFIG_BILLING_KEY,
     CONFIG_RATELIMITS_KEY,
     CONFIG_SWITCHES_KEY,
     DEFAULT_ALERT_CONFIG,
+    DEFAULT_BILLING_CONFIG,
     DEFAULT_RATE_LIMITS,
     WHITELIST_IPS_KEY,
     WHITELIST_USERS_KEY,
@@ -138,6 +140,7 @@ export const getLiveOpsDashboard = asyncHandler(async (req, res) => {
         },
         needsReview: needsReviewUsers,
         switches: snapshot.switches,
+        billing: snapshot.billing,
         bans: Array.from(snapshot.bans.entries()).map(([ip, info]) => ({ ip, ...info })),
         whitelist: {
             ips: Array.from(snapshot.whitelistIps),
@@ -488,6 +491,53 @@ export const updateAlertThresholds = asyncHandler(async (req, res) => {
     return res.status(200).json(new ApiResponse(200, { thresholds: result, auditId }, "Alert thresholds updated"))
 })
 
+export const getBillingConfigHandler = asyncHandler(async (req, res) => {
+    const snapshot = await getOpsSnapshot(true)
+    return res.status(200).json(
+        new ApiResponse(200, snapshot.billing || DEFAULT_BILLING_CONFIG, "Billing & free team config fetched")
+    )
+})
+
+const billingUpdateSchema = Joi.object({
+    defaultFreeTeamLimit: Joi.number().integer().min(0).max(100000).required(),
+    lowFeeCommissionPercent: Joi.number().min(0).max(50).required(),
+    highFeeCommissionPercent: Joi.number().min(0).max(50).required(),
+    commissionThreshold: Joi.number().min(1).max(1000000).required(),
+    reason: Joi.string().trim().allow("").optional()
+})
+
+export const updateBillingConfigHandler = asyncHandler(async (req, res) => {
+    const { error, value } = billingUpdateSchema.validate(req.body || {})
+    if (error) throw new ApiError(400, error.details[0].message)
+
+    await ConnectRedis()
+    const { reason = "", ...cfg } = value
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: "billing.config.update",
+        target: { type: "billing", id: "global" },
+        reason,
+        stepUp: false,
+        getBefore: async () => (await getOpsSnapshot(true)).billing || DEFAULT_BILLING_CONFIG,
+        perform: async () => {
+            const entries = {}
+            for (const [k, v] of Object.entries(cfg)) {
+                entries[k] = String(v)
+            }
+            await redisClient.hSet(CONFIG_BILLING_KEY, entries)
+            invalidateOpsSnapshot()
+            return (await getOpsSnapshot(true)).billing || DEFAULT_BILLING_CONFIG
+        },
+        getAfter: async (b) => b
+    })
+
+    await invalidateAdminCacheByPrefix("admin:cache:ops:")
+    return res.status(200).json(
+        new ApiResponse(200, { billing: result, auditId }, "Free team size and commission config updated")
+    )
+})
+
 export default {
     getPublicSystemStatus,
     getLiveOpsDashboard,
@@ -501,5 +551,7 @@ export default {
     resolveNeedsReviewUser,
     toggleSwitchesHandler,
     getAlertsAndThresholds,
-    updateAlertThresholds
+    updateAlertThresholds,
+    getBillingConfigHandler,
+    updateBillingConfigHandler
 }

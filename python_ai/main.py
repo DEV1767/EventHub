@@ -135,6 +135,10 @@ class AgentQueryRequest(BaseModel):
     thread_id: Optional[str] = "default_session"
 
 
+class EmbedRequest(BaseModel):
+    text: str
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok", "service": "EventHub AI Microservice", "version": "1.0.0"}
@@ -201,23 +205,8 @@ async def upload_pdf_document(
         vector_svc = get_qdrant()
         vector_svc.upsert_documents(docs)
 
-        # Record document metadata in database
-        try:
-            db = get_db()
-            inserted_res = db.event_documents.insert_one({
-                "eventId": str(event_id),
-                "filename": safe_original_name,
-                "title": title or safe_original_name,
-                "collegeName": college_name or "",
-                "chunksCount": len(docs),
-                "uploadedAt": datetime.now(timezone.utc).isoformat(),
-                "status": "indexed"
-            })
-            ai_logger.mongo("event_documents", str(inserted_res.inserted_id), status="indexed")
-        except Exception as db_err:
-            ai_logger.error("MONGO_LOG_WARNING", f"Failed to log document metadata: {db_err}")
-
-        ai_logger.success("PDF_INGESTION_COMPLETE", f"Successfully chunked, vectorized, and indexed {len(docs)} chunk(s) from '{safe_original_name}' in Qdrant & MongoDB!")
+        # MongoDB `event_documents` metadata (uploader, chunks) is written once by Node backend.
+        ai_logger.success("PDF_INGESTION_COMPLETE", f"Successfully chunked, vectorized, and indexed {len(docs)} chunk(s) from '{safe_original_name}' in Qdrant!")
 
         return {
             "success": True,
@@ -288,21 +277,7 @@ def sync_text_notice(payload: SyncTextRequest):
         vector_svc = get_qdrant()
         vector_svc.upsert_documents(docs)
 
-        # Record event-day notice in database
-        try:
-            db = get_db()
-            db.event_notices.insert_one({
-                "eventId": str(payload.event_id),
-                "title": payload.title or "Event Day Update",
-                "text": payload.text,
-                "docType": payload.doc_type or "notice",
-                "chunksCount": len(docs),
-                "createdAt": datetime.now(timezone.utc).isoformat(),
-                "status": "synced"
-            })
-        except Exception as db_err:
-            print(f"[Warning] Failed to log notice record: {db_err}")
-
+        # MongoDB `event_notices` record (author, priority, timestamp) is written once by Node backend.
         return {
             "success": True,
             "event_id": payload.event_id,
@@ -362,6 +337,18 @@ def student_rag_chat(payload: RagChatRequest):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"RAG execution error: {str(e)}"
+        )
+
+
+@api_router.post("/api/embed")
+def embed_text_vector(payload: EmbedRequest):
+    try:
+        vec = get_qdrant().embeddings.embed_query(payload.text)
+        return {"success": True, "dimensions": len(vec), "embedding": vec}
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Embedding error: {str(e)}"
         )
 
 

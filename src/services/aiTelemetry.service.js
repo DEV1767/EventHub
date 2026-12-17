@@ -254,7 +254,7 @@ export const recordAiQuery = async ({
             const minuteKey = getUtcMinuteKey(now)
             const rpmAllKey = `metrics:ai:rpm:all:${minuteKey}`
             const rpmLlmKey = `metrics:ai:rpm:llm:${minuteKey}`
-const CACHE_SOURCES = new Set(["l1-cache", "redis-cache", "single-flight-cache"])
+const CACHE_SOURCES = new Set(["l1-cache", "redis-cache", "semantic-cache", "single-flight-cache"])
 
             const multi = redisClient.multi()
             multi.hIncrBy(redisKey, "totalQueries", 1)
@@ -312,7 +312,7 @@ export const getDailyAiSummary = async (date = new Date()) => {
                     llmCalls: { $sum: { $cond: ["$llmCalled", 1, 0] } },
                     cacheHits: {
                         $sum: {
-                            $cond: [{ $in: ["$source", ["l1-cache", "redis-cache", "single-flight-cache"]] }, 1, 0]
+                            $cond: [{ $in: ["$source", ["l1-cache", "redis-cache", "semantic-cache", "single-flight-cache"]] }, 1, 0]
                         }
                     },
                     blockedQueries: { $sum: { $cond: [{ $eq: ["$status", "blocked"] }, 1, 0] } },

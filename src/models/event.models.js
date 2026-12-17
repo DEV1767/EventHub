@@ -191,6 +191,47 @@ const EventSchema = new mongoose.Schema({
         default: ""
     },
 
+    paymentQrCode: {
+        url: {
+            type: String,
+            default: ""
+        },
+        public_id: {
+            type: String,
+            default: ""
+        }
+    },
+
+    paymentCollectionMode: {
+        type: String,
+        enum: ["manual_upi", "razorpay"],
+        default: "manual_upi"
+    },
+
+    freeTeamLimit: {
+        type: Number,
+        default: 15,
+        min: 0
+    },
+
+    unlockedTeamQuota: {
+        type: Number,
+        default: 15,
+        min: 0
+    },
+
+    commissionRatePercent: {
+        type: Number,
+        default: 5,
+        min: 0,
+        max: 50
+    },
+
+    isSubscriptionFree: {
+        type: Boolean,
+        default: false
+    },
+
     registrationStatus: {
         type: String,
         enum: ["Upcoming", "Open", "Closed"],

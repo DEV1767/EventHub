@@ -5,6 +5,7 @@ import Team from "../models/team.models.js"
 import Expense from "../models/expense.models.js"
 import User from "../models/user.models.js"
 import Coordinator from "../models/coordinator.models.js"
+import WalletTransaction from "../models/walletTransaction.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
@@ -55,6 +56,10 @@ const PATCH_SCHEMAS = {
         isPublished: Joi.boolean(),
         maxParticipants: Joi.number().integer().min(1),
         registrationFee: Joi.number().min(0),
+        freeTeamLimit: Joi.number().integer().min(0).max(100000),
+        unlockedTeamQuota: Joi.number().integer().min(0).max(100000),
+        isSubscriptionFree: Joi.boolean(),
+        commissionRatePercent: Joi.number().min(0).max(50),
         budget: Joi.object({
             totalAllocated: Joi.number().min(0),
             categories: Joi.array().items(
@@ -1040,6 +1045,198 @@ export const recalculateEventBudgetHandler = asyncHandler(async (req, res) => {
     return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Event budget recalculated"))
 })
 
+const userSubscriptionSchema = Joi.object({
+    plan: Joi.string().valid("pay_as_you_go", "free_forever", "pro_monthly", "campus_annual").required(),
+    isFreeOverride: Joi.boolean().default(false),
+    customFreeTeamLimit: Joi.number().integer().min(0).max(100000).allow(null).optional(),
+    durationDays: Joi.number().integer().min(1).max(3650).allow(null).optional(),
+    creditWalletAmount: Joi.number().min(0).max(100000).optional(),
+    unlockLockedTeams: Joi.boolean().default(true),
+    notes: Joi.string().trim().max(300).allow("").optional(),
+    reason: Joi.string().trim().max(300).allow("").optional()
+})
+
+export const updateUserSubscriptionHandler = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid user ID")
+
+    const { error, value } = userSubscriptionSchema.validate(req.body || {})
+    if (error) throw new ApiError(400, error.details[0].message)
+
+    const {
+        plan,
+        isFreeOverride,
+        customFreeTeamLimit = null,
+        durationDays = null,
+        creditWalletAmount = 0,
+        unlockLockedTeams = true,
+        notes = "",
+        reason = ""
+    } = value
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: "user.subscription.update",
+        target: { type: "user", id },
+        reason: reason || `Admin set subscription plan to ${plan}`,
+        stepUp: false,
+        getBefore: async () => await User.findById(id).select("subscription walletBalance").lean(),
+        perform: async () => {
+            const user = await User.findById(id)
+            if (!user) throw new ApiError(404, "User not found")
+
+            let validUntil = null
+            if (["pro_monthly", "campus_annual"].includes(plan)) {
+                const days = Number(durationDays) || (plan === "campus_annual" ? 365 : 30)
+                validUntil = new Date(Date.now() + days * 24 * 60 * 60 * 1000)
+            }
+
+            const effectiveFree = Boolean(isFreeOverride || plan === "free_forever")
+            user.subscription = {
+                plan,
+                isFreeOverride: effectiveFree,
+                customFreeTeamLimit:
+                    customFreeTeamLimit !== null && customFreeTeamLimit !== undefined
+                        ? Number(customFreeTeamLimit)
+                        : null,
+                validUntil,
+                grantedByAdmin: plan !== "pay_as_you_go" || effectiveFree || customFreeTeamLimit !== null,
+                notes: notes || reason || ""
+            }
+
+            const bonusCredit = Number(creditWalletAmount) > 0 ? Math.round(Number(creditWalletAmount) * 100) / 100 : 0
+            if (bonusCredit > 0) {
+                user.walletBalance = Math.round(((Number(user.walletBalance) || 0) + bonusCredit) * 100) / 100
+            }
+
+            await user.save({ validateBeforeSave: false })
+
+            if (bonusCredit > 0) {
+                await WalletTransaction.create({
+                    userId: user._id,
+                    type: "credit",
+                    amount: bonusCredit,
+                    balanceAfter: user.walletBalance,
+                    paymentMethod: "system",
+                    description: reason ? `Admin grant: ${reason}` : "Admin wallet credit grant",
+                    status: "completed"
+                })
+            }
+
+            let unlockedTeamsCount = 0
+            if (unlockLockedTeams && (effectiveFree || ["pro_monthly", "campus_annual"].includes(plan))) {
+                const ownedEvents = await Event.find({ createdBy: user._id }).select("_id").lean()
+                const ownedIds = ownedEvents.map((e) => e._id)
+                if (ownedIds.length > 0) {
+                    const updRes = await Team.updateMany(
+                        { eventId: { $in: ownedIds }, detailsUnlocked: false },
+                        { $set: { detailsUnlocked: true } }
+                    )
+                    unlockedTeamsCount = Number(updRes?.modifiedCount || 0)
+                }
+            }
+
+            await clearUserCache(id)
+            return {
+                subscription: user.subscription,
+                walletBalance: user.walletBalance,
+                unlockedTeamsCount
+            }
+        },
+        getAfter: async (r) => r
+    })
+
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
+    return res.status(200).json(
+        new ApiResponse(200, { ...result, auditId }, "User subscription & quota updated")
+    )
+})
+
+const eventSubscriptionSchema = Joi.object({
+    freeTeamLimit: Joi.number().integer().min(0).max(100000).optional(),
+    isSubscriptionFree: Joi.boolean().optional(),
+    unlockLockedTeams: Joi.boolean().default(true),
+    reason: Joi.string().trim().max(300).allow("").optional()
+})
+
+export const updateEventSubscriptionHandler = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid event ID")
+
+    const { error, value } = eventSubscriptionSchema.validate(req.body || {})
+    if (error) throw new ApiError(400, error.details[0].message)
+
+    const { freeTeamLimit, isSubscriptionFree, unlockLockedTeams = true, reason = "" } = value
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: "event.subscription.update",
+        target: { type: "event", id },
+        reason: reason || "Admin updated event free team quota / subscription override",
+        stepUp: false,
+        getBefore: async () => await Event.findById(id).select("freeTeamLimit unlockedTeamQuota isSubscriptionFree").lean(),
+        perform: async () => {
+            const event = await Event.findById(id)
+            if (!event) throw new ApiError(404, "Event not found")
+
+            if (freeTeamLimit !== undefined) {
+                event.freeTeamLimit = Number(freeTeamLimit)
+                if (event.unlockedTeamQuota < Number(freeTeamLimit)) {
+                    event.unlockedTeamQuota = Number(freeTeamLimit)
+                }
+            }
+            if (typeof isSubscriptionFree === "boolean") {
+                event.isSubscriptionFree = isSubscriptionFree
+            }
+            await event.save({ validateBeforeSave: false })
+
+            let unlockedTeamsCount = 0
+            if (unlockLockedTeams && (event.isSubscriptionFree || freeTeamLimit !== undefined)) {
+                if (event.isSubscriptionFree) {
+                    const upd = await Team.updateMany(
+                        { eventId: event._id, detailsUnlocked: false },
+                        { $set: { detailsUnlocked: true } }
+                    )
+                    unlockedTeamsCount = Number(upd?.modifiedCount || 0)
+                } else if (freeTeamLimit !== undefined) {
+                    const active = await Team.find({
+                        eventId: event._id,
+                        registrationStatus: { $ne: "rejected" },
+                        paymentStatus: { $ne: "rejected" }
+                    })
+                        .sort({ createdAt: 1 })
+                        .select("_id detailsUnlocked")
+                        .lean()
+                    const idsToUnlock = active
+                        .slice(0, Number(freeTeamLimit))
+                        .filter((t) => t.detailsUnlocked === false)
+                        .map((t) => t._id)
+                    if (idsToUnlock.length > 0) {
+                        const upd = await Team.updateMany(
+                            { _id: { $in: idsToUnlock } },
+                            { $set: { detailsUnlocked: true } }
+                        )
+                        unlockedTeamsCount = Number(upd?.modifiedCount || 0)
+                    }
+                }
+            }
+
+            return {
+                freeTeamLimit: event.freeTeamLimit,
+                unlockedTeamQuota: event.unlockedTeamQuota,
+                isSubscriptionFree: event.isSubscriptionFree,
+                unlockedTeamsCount
+            }
+        },
+        getAfter: async (r) => r
+    })
+
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
+    return res.status(200).json(
+        new ApiResponse(200, { ...result, auditId }, "Event free team limit & subscription override updated")
+    )
+})
+
 export default {
     detectPatchSensitiveRequirement,
     globalAdminSearch,
@@ -1059,5 +1256,7 @@ export default {
     triggerUserPasswordReset,
     confirmStuckRegistration,
     recountEventTeamsHandler,
-    recalculateEventBudgetHandler
+    recalculateEventBudgetHandler,
+    updateUserSubscriptionHandler,
+    updateEventSubscriptionHandler
 }

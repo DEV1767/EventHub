@@ -154,6 +154,40 @@ const Userschema = new mongoose.Schema({
         type: Boolean,
         default: false
     },
+    walletBalance: {
+        type: Number,
+        default: 0,
+        min: 0
+    },
+    subscription: {
+        plan: {
+            type: String,
+            enum: ["pay_as_you_go", "free_forever", "pro_monthly", "campus_annual"],
+            default: "pay_as_you_go"
+        },
+        isFreeOverride: {
+            type: Boolean,
+            default: false
+        },
+        customFreeTeamLimit: {
+            type: Number,
+            default: null,
+            min: 0
+        },
+        validUntil: {
+            type: Date,
+            default: null
+        },
+        grantedByAdmin: {
+            type: Boolean,
+            default: false
+        },
+        notes: {
+            type: String,
+            trim: true,
+            default: ""
+        }
+    },
     lastNameUpdateAt: {
         type: Date
     },

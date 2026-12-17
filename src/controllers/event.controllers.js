@@ -18,6 +18,8 @@ import { invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
 import { assertEventAccess, isSameCollege } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
+import { resolveCommissionPercent } from "../utils/commission.js"
+import { getOpsSnapshot } from "../services/opsConfig.service.js"
 
 // Ensure Mongoose accepts all domain event categories in memory without modifying model files
 Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
@@ -260,6 +262,7 @@ export const createEvent = asyncHandler(async (req, res) => {
         maxParticipants,
         registrationFee,
         paymentUpiId = "",
+        paymentCollectionMode = "manual_upi",
         rules,
         termsAndConditions,
         budget
@@ -288,6 +291,17 @@ export const createEvent = asyncHandler(async (req, res) => {
         }
     } else if (req.body.bannerUrl) {
         banner = { url: sanitizeOptionalHttpUrl(req.body.bannerUrl, "Banner URL"), public_id: "" }
+    }
+
+    let paymentQrCode = { url: "", public_id: "" }
+    const paymentQrLocalPath = req.files?.paymentQrCode?.[0]?.path
+    if (paymentQrLocalPath) {
+        const uploadedQr = await uploadOnCloudinary(paymentQrLocalPath, "eventhub/payment_qrs")
+        if (uploadedQr?.url) {
+            paymentQrCode = { url: uploadedQr.url, public_id: uploadedQr.public_id }
+        }
+    } else if (req.body.paymentQrUrl) {
+        paymentQrCode = { url: sanitizeOptionalHttpUrl(req.body.paymentQrUrl, "Payment QR URL"), public_id: "" }
     }
 
     let advertisementBanner = { url: "", public_id: "", redirectUrl: "" }
@@ -438,6 +452,12 @@ export const createEvent = asyncHandler(async (req, res) => {
     const hasMonetaryPrize = (parsedPrizes.totalPool || 0) > 0 || (parsedPrizes.tiers || []).some(t => Number(t.amount) > 0)
     const collectWinnerBankDetails = hasMonetaryPrize && (req.body.collectWinnerBankDetails === true || req.body.collectWinnerBankDetails === "true" || req.body.collectWinnerBankDetails === 1)
 
+    const opsSnap = await getOpsSnapshot().catch(() => null)
+    const billingCfg = opsSnap?.billing || null
+    const defaultFreeLimit = Number.isFinite(Number(billingCfg?.defaultFreeTeamLimit))
+        ? Number(billingCfg.defaultFreeTeamLimit)
+        : 15
+
     const event = await Event.create({
         title,
         description,
@@ -457,6 +477,15 @@ export const createEvent = asyncHandler(async (req, res) => {
         maxParticipants: Number(maxParticipants),
         registrationFee: effectiveRegistrationFee,
         paymentUpiId: String(paymentUpiId || req.body.paymentUpiId || "").trim(),
+        paymentQrCode,
+        paymentCollectionMode:
+            String(paymentCollectionMode || req.body.paymentCollectionMode || "manual_upi").trim() === "razorpay"
+                ? "razorpay"
+                : "manual_upi",
+        freeTeamLimit: defaultFreeLimit,
+        unlockedTeamQuota: defaultFreeLimit,
+        commissionRatePercent: resolveCommissionPercent(effectiveRegistrationFee, billingCfg),
+        commissionRatePercent: resolveCommissionPercent(effectiveRegistrationFee),
         eligibility: typeof req.body.eligibility === "string" && req.body.eligibility.trim() ? req.body.eligibility.trim() : "Open to all students",
         rules: parsedRules,
         termsAndConditions: parsedTerms,
@@ -705,6 +734,22 @@ export const updateEvent = asyncHandler(async (req, res) => {
         }
     }
 
+    const paymentQrLocalPath = req.files?.paymentQrCode?.[0]?.path
+    if (paymentQrLocalPath) {
+        const uploadedQr = await uploadOnCloudinary(paymentQrLocalPath, "eventhub/payment_qrs")
+        if (uploadedQr?.url) {
+            if (event.paymentQrCode?.public_id) {
+                await deletFromCloudinary(event.paymentQrCode.public_id).catch(() => {})
+            }
+            event.paymentQrCode = { url: uploadedQr.url, public_id: uploadedQr.public_id }
+        }
+    } else if (req.body.removePaymentQrCode === "true") {
+        if (event.paymentQrCode?.public_id) {
+            await deletFromCloudinary(event.paymentQrCode.public_id).catch(() => {})
+        }
+        event.paymentQrCode = { url: "", public_id: "" }
+    }
+
     const demoLocalPath = req.files?.demoDocument?.[0]?.path || req.files?.demoPpt?.[0]?.path
     if (demoLocalPath) {
         const demoFile = req.files?.demoDocument?.[0] || req.files?.demoPpt?.[0]
@@ -745,6 +790,7 @@ export const updateEvent = asyncHandler(async (req, res) => {
         "participationType",
         "registrationFee",
         "paymentUpiId",
+        "paymentCollectionMode",
         "eligibility",
         "maxParticipants",
         "rules",
@@ -767,6 +813,13 @@ export const updateEvent = asyncHandler(async (req, res) => {
                     throw new ApiError(400, "registrationFee must be a finite number between 0 and 1000000")
                 }
                 event.registrationFee = Math.round(fee * 100) / 100
+                event.commissionRatePercent = resolveCommissionPercent(event.registrationFee)
+            } else if (field === "paymentCollectionMode") {
+                const mode = String(req.body.paymentCollectionMode || "").trim()
+                if (!["manual_upi", "razorpay"].includes(mode)) {
+                    throw new ApiError(400, "paymentCollectionMode must be 'manual_upi' or 'razorpay'")
+                }
+                event.paymentCollectionMode = mode
             } else if (field === "rules" && typeof req.body.rules === "string") {
                 try {
                     event.rules = JSON.parse(req.body.rules)
@@ -1322,35 +1375,42 @@ export const exportEventData = asyncHandler(async (req, res) => {
         .filter((ex) => ex.status === "approved")
         .reduce((sum, ex) => sum + (Number(ex.amount) || 0), 0)
 
-    const formattedTeams = teams.map((t) => ({
-        teamId: String(t._id),
-        teamName: t.teamName || "Individual Entry",
-        registrationNumber: t.registrationNumber || "",
-        registrationStatus: t.registrationStatus || "",
-        paymentStatus: t.paymentStatus || "",
-        transactionId: t.transactionId || "",
-        amountPaid: Number(t.amountPaid || event.registrationFee || 0),
-        checkedIn: Boolean(t.checkedIn),
-        checkedInAt: t.checkedInAt || null,
-        leaderName:
-            t.leaderId?.name ||
-            `${t.leaderId?.firstname || ""} ${t.leaderId?.lastname || ""}`.trim() ||
-            t.members?.[0]?.name ||
-            "",
-        leaderEmail: t.leaderId?.email || t.members?.[0]?.email || "",
-        leaderPhone: t.leaderId?.phonenumber || t.members?.[0]?.phone || "",
-        department: t.leaderId?.department || t.members?.[0]?.department || "",
-        members: Array.isArray(t.members)
-            ? t.members.map((m) => ({
-                name: m.name || "",
-                email: m.email || "",
-                usn: m.usn || m.collegeId || "",
-                department: m.department || "",
-                phone: m.phone || ""
-            }))
-            : [],
-        createdAt: t.createdAt || null
-    }))
+    const formattedTeams = teams.map((t) => {
+        const isLocked = t.detailsUnlocked === false
+        return {
+            teamId: String(t._id),
+            teamName: t.teamName || "Individual Entry",
+            registrationNumber: t.registrationNumber || "",
+            registrationStatus: t.registrationStatus || "",
+            paymentStatus: t.paymentStatus || "",
+            transactionId: t.transactionId || "",
+            amountPaid: Number(t.amountPaid || event.registrationFee || 0),
+            detailsUnlocked: !isLocked,
+            checkedIn: Boolean(t.checkedIn),
+            checkedInAt: t.checkedInAt || null,
+            leaderName: isLocked
+                ? "Locked (Recharge wallet to unlock)"
+                : t.leaderId?.name ||
+                  `${t.leaderId?.firstname || ""} ${t.leaderId?.lastname || ""}`.trim() ||
+                  t.members?.[0]?.name ||
+                  "",
+            leaderEmail: isLocked ? "" : (t.leaderId?.email || t.members?.[0]?.email || ""),
+            leaderPhone: isLocked ? "" : (t.leaderId?.phonenumber || t.members?.[0]?.phone || ""),
+            department: isLocked ? "" : (t.leaderId?.department || t.members?.[0]?.department || ""),
+            members: isLocked
+                ? []
+                : Array.isArray(t.members)
+                    ? t.members.map((m) => ({
+                        name: m.name || "",
+                        email: m.email || "",
+                        usn: m.usn || m.collegeId || "",
+                        department: m.department || "",
+                        phone: m.phone || ""
+                    }))
+                    : [],
+            createdAt: t.createdAt || null
+        }
+    })
 
     const formattedExpenses = expenses.map((ex) => ({
         expenseId: String(ex._id),

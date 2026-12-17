@@ -49,7 +49,9 @@ import {
     triggerUserPasswordReset,
     confirmStuckRegistration,
     recountEventTeamsHandler,
-    recalculateEventBudgetHandler
+    recalculateEventBudgetHandler,
+    updateUserSubscriptionHandler,
+    updateEventSubscriptionHandler
 } from "../controllers/adminManagement.controllers.js"
 import {
     getLiveOpsDashboard,
@@ -63,7 +65,9 @@ import {
     resolveNeedsReviewUser,
     toggleSwitchesHandler,
     getAlertsAndThresholds,
-    updateAlertThresholds
+    updateAlertThresholds,
+    getBillingConfigHandler,
+    updateBillingConfigHandler
 } from "../controllers/adminOps.controllers.js"
 import {
     adminCors,
@@ -145,6 +149,8 @@ router.post("/ops/needs-review/:userId/resolve", adminAuth, adminSessionRateLimi
 router.post("/ops/switches", adminAuth, adminSessionRateLimiter, toggleSwitchesHandler)
 router.get("/ops/alerts", adminAuth, adminSessionRateLimiter, getAlertsAndThresholds)
 router.put("/ops/alert-thresholds", adminAuth, adminSessionRateLimiter, updateAlertThresholds)
+router.get("/ops/billing", adminAuth, adminSessionRateLimiter, getBillingConfigHandler)
+router.put("/ops/billing", adminAuth, adminSessionRateLimiter, updateBillingConfigHandler)
 
 // Phase 4: Search, Fix Actions, User Status & Management CRUD
 router.get("/search", adminAuth, adminSessionRateLimiter, globalAdminSearch)
@@ -155,10 +161,12 @@ router.post("/users/:id/unsuspend", adminAuth, adminSessionRateLimiter, unsuspen
 router.post("/users/:id/force-logout", adminAuth, adminSessionRateLimiter, forceLogoutUser)
 router.post("/users/:id/resend-verification", adminAuth, adminSessionRateLimiter, resendUserVerification)
 router.post("/users/:id/trigger-password-reset", adminAuth, adminSessionRateLimiter, triggerUserPasswordReset)
+router.post("/users/:id/subscription", adminAuth, adminSessionRateLimiter, updateUserSubscriptionHandler)
 
 router.post("/registrations/:id/confirm-stuck", adminAuth, adminSessionRateLimiter, confirmStuckRegistration)
 router.post("/events/:id/recount-teams", adminAuth, adminSessionRateLimiter, recountEventTeamsHandler)
 router.post("/events/:id/recalculate-budget", adminAuth, adminSessionRateLimiter, recalculateEventBudgetHandler)
+router.post("/events/:id/subscription", adminAuth, adminSessionRateLimiter, updateEventSubscriptionHandler)
 
 router.post(
     "/bulk",

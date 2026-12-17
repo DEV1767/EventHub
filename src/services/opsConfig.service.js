@@ -3,6 +3,7 @@ import redisClient, { ConnectRedis } from "../config/redis.js"
 export const CONFIG_RATELIMITS_KEY = "config:ratelimits"
 export const CONFIG_SWITCHES_KEY = "config:switches"
 export const CONFIG_ALERTS_KEY = "config:alerts"
+export const CONFIG_BILLING_KEY = "config:billing"
 export const WHITELIST_IPS_KEY = "whitelist:ips"
 export const WHITELIST_USERS_KEY = "whitelist:users"
 export const BANS_IPS_KEY = "bans:ips"
@@ -37,6 +38,13 @@ export const DEFAULT_ALERT_CONFIG = {
     cooldownMinutes: 30
 }
 
+export const DEFAULT_BILLING_CONFIG = {
+    defaultFreeTeamLimit: 15,
+    lowFeeCommissionPercent: 5,
+    highFeeCommissionPercent: 2.5,
+    commissionThreshold: 1500
+}
+
 let cachedSnapshot = null
 let snapshotFetchedAt = 0
 
@@ -67,6 +75,7 @@ const buildFallbackSnapshot = () => ({
     rateLimits: { ...DEFAULT_RATE_LIMITS },
     switches: { ...DEFAULT_SWITCHES },
     alerts: { ...DEFAULT_ALERT_CONFIG },
+    billing: { ...DEFAULT_BILLING_CONFIG },
     whitelistIps: new Set(),
     whitelistUsers: new Set(),
     bans: new Map(),
@@ -93,6 +102,7 @@ export const getOpsSnapshot = async (forceRefresh = false) => {
             .sMembers(WHITELIST_USERS_KEY)
             .hGetAll(BANS_IPS_KEY)
             .hGetAll(CONFIG_ALERTS_KEY)
+            .hGetAll(CONFIG_BILLING_KEY)
             .exec()
 
         const rawRateLimits = results?.[0] || {}
@@ -101,6 +111,7 @@ export const getOpsSnapshot = async (forceRefresh = false) => {
         const rawWhitelistUsers = Array.isArray(results?.[3]) ? results[3] : []
         const rawBans = results?.[4] || {}
         const rawAlerts = results?.[5] || {}
+        const rawBilling = results?.[6] || {}
 
         const rateLimits = { ...DEFAULT_RATE_LIMITS }
         for (const [k, v] of Object.entries(rawRateLimits)) {
@@ -155,10 +166,37 @@ export const getOpsSnapshot = async (forceRefresh = false) => {
             cooldownMinutes: Number(rawAlerts.cooldownMinutes) || DEFAULT_ALERT_CONFIG.cooldownMinutes
         }
 
+        const parseNum = (val, fallback, minVal = 0) => {
+            const n = Number(val)
+            return Number.isFinite(n) && n >= minVal ? n : fallback
+        }
+
+        const billing = {
+            defaultFreeTeamLimit: Math.floor(
+                parseNum(rawBilling.defaultFreeTeamLimit, DEFAULT_BILLING_CONFIG.defaultFreeTeamLimit, 0)
+            ),
+            lowFeeCommissionPercent: parseNum(
+                rawBilling.lowFeeCommissionPercent,
+                DEFAULT_BILLING_CONFIG.lowFeeCommissionPercent,
+                0
+            ),
+            highFeeCommissionPercent: parseNum(
+                rawBilling.highFeeCommissionPercent,
+                DEFAULT_BILLING_CONFIG.highFeeCommissionPercent,
+                0
+            ),
+            commissionThreshold: parseNum(
+                rawBilling.commissionThreshold,
+                DEFAULT_BILLING_CONFIG.commissionThreshold,
+                1
+            )
+        }
+
         cachedSnapshot = {
             rateLimits,
             switches,
             alerts,
+            billing,
             whitelistIps: new Set(rawWhitelistIps.map((s) => String(s).trim())),
             whitelistUsers: new Set(rawWhitelistUsers.map((s) => String(s).trim())),
             bans,
@@ -187,12 +225,14 @@ export default {
     CONFIG_RATELIMITS_KEY,
     CONFIG_SWITCHES_KEY,
     CONFIG_ALERTS_KEY,
+    CONFIG_BILLING_KEY,
     WHITELIST_IPS_KEY,
     WHITELIST_USERS_KEY,
     BANS_IPS_KEY,
     DEFAULT_RATE_LIMITS,
     DEFAULT_SWITCHES,
     DEFAULT_ALERT_CONFIG,
+    DEFAULT_BILLING_CONFIG,
     getReliableClientIp,
     invalidateOpsSnapshot,
     getOpsSnapshot,

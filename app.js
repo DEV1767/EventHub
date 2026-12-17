@@ -22,6 +22,7 @@ import analyticsRouter from "./src/routes/analytics.routes.js"
 import adminRouter from "./src/routes/admin.routes.js"
 import publicRouter from "./src/routes/public.routes.js"
 import aiRouter from "./src/routes/ai.routes.js"
+import walletRouter from "./src/routes/wallet.routes.js"
 import { requestIdMiddleware } from "./src/middlewares/requestId.middleware.js"
 import { requestLogger } from "./src/middlewares/logger.middleware.js"
 import { banCheckMiddleware, maintenanceGuard } from "./src/middlewares/opsGuards.middleware.js"
@@ -127,6 +128,7 @@ app.use("/api/v1/webhooks", webhookRouter)
 app.use("/api/v1/analytics", analyticsRouter)
 app.use("/api/v1/admin", adminRouter)
 app.use("/api/v1/ai", aiRouter)
+app.use("/api/v1/wallet", walletRouter)
 app.use(errorHandler)
 
 export default app

@@ -117,6 +117,15 @@ const TeamSchema=new mongoose.Schema({
         enum: ["not_required", "pending", "verified", "rejected"],
         default: "not_required"
     },
+    detailsUnlocked: {
+        type: Boolean,
+        default: true
+    },
+    platformFeeCharged: {
+        type: Number,
+        default: 0,
+        min: 0
+    },
     verifiedBy: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "User"

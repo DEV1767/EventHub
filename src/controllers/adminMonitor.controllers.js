@@ -1178,7 +1178,7 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
     if (llmOnly === "true") {
         filter.llmCalled = true
     } else if (llmOnly === "cache") {
-        filter.source = { $in: ["l1-cache", "redis-cache", "single-flight-cache"] }
+        filter.source = { $in: ["l1-cache", "redis-cache", "semantic-cache", "single-flight-cache"] }
     }
     if (status) filter.status = String(status).trim()
     if (cleanQ) {
@@ -1217,11 +1217,12 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
                     },
                     cacheHits: {
                         $sum: {
-                            $cond: [{ $in: ["$source", ["l1-cache", "redis-cache", "single-flight-cache"]] }, 1, 0]
+                            $cond: [{ $in: ["$source", ["l1-cache", "redis-cache", "semantic-cache", "single-flight-cache"]] }, 1, 0]
                         }
                     },
                     l1CacheHits: { $sum: { $cond: [{ $eq: ["$source", "l1-cache"] }, 1, 0] } },
                     redisCacheHits: { $sum: { $cond: [{ $eq: ["$source", "redis-cache"] }, 1, 0] } },
+                    semanticCacheHits: { $sum: { $cond: [{ $eq: ["$source", "semantic-cache"] }, 1, 0] } },
                     singleFlightHits: { $sum: { $cond: [{ $eq: ["$source", "single-flight-cache"] }, 1, 0] } },
                     smallTalkHits: { $sum: { $cond: [{ $eq: ["$source", "smalltalk"] }, 1, 0] } },
                     blockedQueries: { $sum: { $cond: [{ $eq: ["$status", "blocked"] }, 1, 0] } },
@@ -1276,6 +1277,7 @@ export const getAdminAiLogs = asyncHandler(async (req, res) => {
                 cacheHits: cacheHitsNum,
                 l1CacheHits: Number(agg.l1CacheHits || 0),
                 redisCacheHits: Number(agg.redisCacheHits || 0),
+                semanticCacheHits: Number(agg.semanticCacheHits || 0),
                 singleFlightHits: Number(agg.singleFlightHits || 0),
                 cacheHitRate,
                 smallTalkHits: Number(agg.smallTalkHits || 0),

@@ -4,6 +4,7 @@ import Team from "../models/team.models.js"
 import Event from "../models/event.models.js"
 import User from "../models/user.models.js"
 import Coordinator from "../models/coordinator.models.js"
+import WalletTransaction from "../models/walletTransaction.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
@@ -17,6 +18,85 @@ import { findEventSafely } from "./ai.controllers.js"
 import { isSameCollege, assertPptReviewAccess } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl, sanitizeOptionalGoogleDriveUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
+import {
+    createRazorpayOrder,
+    fetchRazorpayOrder,
+    verifyRazorpayPaymentSignature
+} from "../utils/razorpay.js"
+import {
+    DEFAULT_FREE_TEAM_LIMIT,
+    calculateTeamPlatformFee,
+    isUserSubscriptionActive,
+    resolveCommissionPercent
+} from "../utils/commission.js"
+import { getOpsSnapshot } from "../services/opsConfig.service.js"
+
+export const createTeamRazorpayOrder = asyncHandler(async (req, res) => {
+    const { eventId } = req.params
+    const event = await findEventSafely(eventId)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    if (event.status === "Cancelled" || event.status === "Completed") {
+        throw new ApiError(400, "Registration is closed for this event")
+    }
+
+    const now = new Date()
+    if (event.registrationEndDate && now > new Date(event.registrationEndDate)) {
+        throw new ApiError(400, "Registration deadline for this event has passed")
+    }
+    if (event.registrationStartDate && now < new Date(event.registrationStartDate)) {
+        throw new ApiError(400, "Registration has not started yet")
+    }
+    if (event.registeredCount >= event.maxParticipants) {
+        throw new ApiError(400, "Event registration capacity has been reached")
+    }
+
+    const existingTeam = await Team.findOne({ eventId, leaderId: req.user._id })
+    if (existingTeam) {
+        throw new ApiError(409, "You have already registered for this event")
+    }
+
+    const effectiveFee = Number(event.registrationFee) > 0
+        ? Number(event.registrationFee)
+        : (Number(event.submissionSettings?.initialRegistrationFee) || 0)
+
+    if (effectiveFee <= 0) {
+        throw new ApiError(400, "This event does not require a registration fee")
+    }
+
+    if (event.paymentCollectionMode !== "razorpay") {
+        throw new ApiError(400, "This event uses Manual UPI Screenshot verification rather than Razorpay")
+    }
+
+    const order = await createRazorpayOrder({
+        amountRupees: effectiveFee,
+        receipt: `reg_${String(eventId).slice(-8)}_${Date.now()}`,
+        notes: {
+            type: "team_registration",
+            eventId: String(eventId),
+            userId: String(req.user._id),
+            amountRupees: String(effectiveFee)
+        }
+    })
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                ...order,
+                eventTitle: event.title,
+                prefill: {
+                    name: req.user.name || "",
+                    email: req.user.email || "",
+                    contact: req.user.phonenumber || ""
+                }
+            },
+            "Razorpay registration order created"
+        )
+    )
+})
 
 export const registerTeam = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -280,37 +360,106 @@ export const registerTeam = asyncHandler(async (req, res) => {
         }
     }
 
+    let resolvedPaymentMethod = "free"
+    let resolvedTransactionId = undefined
+
     if (effectiveFee > 0) {
         amountPaid = effectiveFee
-        if (paymentMethod !== "manual_upi") {
-            throw new ApiError(400, "This event requires a verified manual UPI payment proof")
-        }
+        const eventMode = event.paymentCollectionMode || "manual_upi"
 
-        if (!transactionId || !/^\d{12}$/.test(transactionId.trim())) {
-            throw new ApiError(400, "Manual UPI payment requires a valid 12-digit numeric transaction reference (UTR)")
-        }
+        if (eventMode === "razorpay" || paymentMethod === "razorpay") {
+            if (eventMode !== "razorpay") {
+                throw new ApiError(400, "This event requires a verified manual UPI payment proof")
+            }
+            const rzpOrderId = String(req.body.razorpayOrderId || "").trim()
+            const rzpPaymentId = String(req.body.razorpayPaymentId || "").trim()
+            const rzpSignature = String(req.body.razorpaySignature || "").trim()
 
-        const existingTx = await Team.findOne({ transactionId: transactionId.trim() })
-        if (existingTx) {
-            throw new ApiError(409, "This transaction reference (UTR) has already been submitted")
-        }
+            if (!rzpOrderId || !rzpPaymentId || !rzpSignature) {
+                throw new ApiError(400, "Razorpay payment confirmation (orderId, paymentId, signature) is required")
+            }
 
-        const screenshotPath = req.files?.paymentScreenshot?.[0]?.path || req.file?.path
-        if (!screenshotPath) {
-            throw new ApiError(400, "Payment proof screenshot is required for manual UPI verification")
-        }
+            if (!verifyRazorpayPaymentSignature({
+                orderId: rzpOrderId,
+                paymentId: rzpPaymentId,
+                signature: rzpSignature
+            })) {
+                throw new ApiError(400, "Invalid Razorpay payment signature")
+            }
 
-        const uploadRes = await uploadOnCloudinary(screenshotPath, "eventhub/payments")
-        if (!uploadRes?.url) {
-            throw new ApiError(500, "Failed to upload payment receipt screenshot")
-        }
+            const existingTx = await Team.findOne({ transactionId: rzpPaymentId })
+            if (existingTx) {
+                throw new ApiError(409, "This Razorpay payment has already been used for a registration")
+            }
 
-        paymentScreenshot = {
-            url: uploadRes.url,
-            public_id: uploadRes.public_id
+            const rzpOrder = await fetchRazorpayOrder(rzpOrderId)
+            const orderNotesEvent = String(rzpOrder?.notes?.eventId || "")
+            const orderNotesUser = String(rzpOrder?.notes?.userId || "")
+            const paidOrderRupees = Number(rzpOrder?.amount || 0) / 100
+            if (orderNotesEvent && orderNotesEvent !== String(eventId)) {
+                throw new ApiError(400, "Razorpay order does not match this event")
+            }
+            if (orderNotesUser && orderNotesUser !== String(req.user._id)) {
+                throw new ApiError(403, "Razorpay order does not belong to your account")
+            }
+            if (paidOrderRupees + 0.01 < effectiveFee) {
+                throw new ApiError(400, "Razorpay paid amount is less than the registration fee")
+            }
+
+            resolvedPaymentMethod = "razorpay"
+            resolvedTransactionId = rzpPaymentId
+            paymentStatus = "verified"
+            registrationStatus = event.submissionSettings?.isRequired ? "pending" : "confirmed"
+            if (event.submissionSettings?.isRequired) {
+                submissionDriveUrl = sanitizeOptionalGoogleDriveUrl(
+                    rawDriveUrl,
+                    "Google Drive presentation link"
+                )
+                if (submissionDriveUrl) {
+                    submissionDocument = {
+                        url: submissionDriveUrl,
+                        public_id: "",
+                        originalName: "Google Drive Presentation Link",
+                        submittedAt: new Date()
+                    }
+                    submissionStatus = "pending"
+                } else {
+                    submissionStatus = "pending"
+                }
+            }
+        } else {
+            if (paymentMethod !== "manual_upi") {
+                throw new ApiError(400, "This event requires a verified manual UPI payment proof")
+            }
+
+            if (!transactionId || !/^\d{12}$/.test(transactionId.trim())) {
+                throw new ApiError(400, "Manual UPI payment requires a valid 12-digit numeric transaction reference (UTR)")
+            }
+
+            const existingTx = await Team.findOne({ transactionId: transactionId.trim() })
+            if (existingTx) {
+                throw new ApiError(409, "This transaction reference (UTR) has already been submitted")
+            }
+
+            const screenshotPath = req.files?.paymentScreenshot?.[0]?.path || req.file?.path
+            if (!screenshotPath) {
+                throw new ApiError(400, "Payment proof screenshot is required for manual UPI verification")
+            }
+
+            const uploadRes = await uploadOnCloudinary(screenshotPath, "eventhub/payments")
+            if (!uploadRes?.url) {
+                throw new ApiError(500, "Failed to upload payment receipt screenshot")
+            }
+
+            paymentScreenshot = {
+                url: uploadRes.url,
+                public_id: uploadRes.public_id
+            }
+            resolvedPaymentMethod = "manual_upi"
+            resolvedTransactionId = transactionId.trim()
+            paymentStatus = "pending"
+            registrationStatus = "pending"
         }
-        paymentStatus = "pending"
-        registrationStatus = "pending"
     }
 
     const randSuffix = crypto.randomBytes(3).toString("hex").toUpperCase()
@@ -342,9 +491,9 @@ export const registerTeam = asyncHandler(async (req, res) => {
             leaderIdCard,
             collegename: req.user.collegename,
             members: allMembers,
-            paymentMethod: effectiveFee > 0 ? "manual_upi" : "free",
+            paymentMethod: resolvedPaymentMethod,
             amountPaid,
-            transactionId: effectiveFee > 0 && transactionId ? transactionId.trim() : undefined,
+            transactionId: resolvedTransactionId,
             paymentScreenshot,
             paymentStatus,
             registrationStatus,
@@ -356,6 +505,80 @@ export const registerTeam = asyncHandler(async (req, res) => {
             submissionStatus,
             winnerBankDetails: winnerBankDetailsPayload
         })
+
+        // Quota & Wallet Auto-Deduct beyond freeTeamLimit (first 15 teams free, or admin-configurable)
+        try {
+            if (event.isSubscriptionFree) {
+                // Admin exempted this event from fees
+            } else {
+                const opsSnap = await getOpsSnapshot().catch(() => null)
+                const billingCfg = opsSnap?.billing || null
+                const eventOwner = await User.findById(event.createdBy)
+                    .select("walletBalance subscription")
+                    .lean()
+
+                if (!isUserSubscriptionActive(eventOwner)) {
+                    const ownerCustomFree = eventOwner?.subscription?.customFreeTeamLimit
+                    const freeLimit =
+                        ownerCustomFree !== null && ownerCustomFree !== undefined && Number.isFinite(Number(ownerCustomFree))
+                            ? Number(ownerCustomFree)
+                            : Number(event.freeTeamLimit ?? billingCfg?.defaultFreeTeamLimit ?? DEFAULT_FREE_TEAM_LIMIT)
+
+                    const commissionRate = resolveCommissionPercent(effectiveFee, billingCfg)
+                    const platformFee = calculateTeamPlatformFee(effectiveFee, commissionRate, billingCfg)
+                    if (platformFee > 0) {
+                        const activeCount = typeof Team.countDocuments === "function"
+                            ? await Team.countDocuments({
+                                eventId,
+                                registrationStatus: { $ne: "rejected" },
+                                paymentStatus: { $ne: "rejected" }
+                            })
+                            : Number(reservedEvent.registeredCount || 1)
+
+                        if (activeCount > freeLimit) {
+                            const debitedOwner = await User.findOneAndUpdate(
+                                { _id: event.createdBy, walletBalance: { $gte: platformFee } },
+                                { $inc: { walletBalance: -platformFee } },
+                                { new: true }
+                            ).select("walletBalance")
+
+                            if (debitedOwner) {
+                                const newBalance = Math.round(Number(debitedOwner.walletBalance || 0) * 100) / 100
+                                await Promise.all([
+                                    Team.updateOne(
+                                        { _id: team._id },
+                                        { $set: { detailsUnlocked: true, platformFeeCharged: platformFee } }
+                                    ),
+                                    Event.updateOne({ _id: eventId }, { $inc: { unlockedTeamQuota: 1 } }),
+                                    WalletTransaction.create({
+                                        userId: event.createdBy,
+                                        type: "debit",
+                                        amount: platformFee,
+                                        balanceAfter: newBalance,
+                                        paymentMethod: "wallet",
+                                        eventId,
+                                        teamId: team._id,
+                                        description: `${commissionRate}% team fee for "${team.teamName}" (${event.title})`,
+                                        status: "completed"
+                                    })
+                                ])
+                                team.detailsUnlocked = true
+                                team.platformFeeCharged = platformFee
+                            } else {
+                                await Team.updateOne(
+                                    { _id: team._id },
+                                    { $set: { detailsUnlocked: false, platformFeeCharged: platformFee } }
+                                )
+                                team.detailsUnlocked = false
+                                team.platformFeeCharged = platformFee
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (walletErr) {
+            console.warn("Wallet auto-deduct check skipped:", walletErr?.message)
+        }
     } catch (createErr) {
         await Event.findOneAndUpdate(
             { _id: eventId, registeredCount: { $gt: 0 } },
@@ -367,7 +590,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
         throw createErr
     }
 
-    await team.populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId submissionSettings formConfiguration status")
+    await team.populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status")
 
     dispatchNotificationWithFallback({
         to: req.user.email,
@@ -418,7 +641,7 @@ export const getMyRegistrations = asyncHandler(async (req, res) => {
             ...(cleanEmail ? [{ "members.email": cleanEmail }] : [])
         ]
     })
-        .populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId submissionSettings formConfiguration status")
+        .populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status")
         .sort({ createdAt: -1 })
 
     const orphanedIds = []
@@ -500,8 +723,39 @@ export const getEventTeams = asyncHandler(async (req, res) => {
         .populate("checkedInBy", "name email")
         .sort({ createdAt: -1 })
 
+    const sanitizedTeams = teams.map((doc) => {
+        const plain = typeof doc.toObject === "function" ? doc.toObject() : { ...doc }
+        if (plain.detailsUnlocked !== false) {
+            return { ...plain, detailsLocked: false }
+        }
+        return {
+            _id: plain._id,
+            id: String(plain._id),
+            eventId: plain.eventId,
+            teamName: plain.teamName,
+            registrationNumber: plain.registrationNumber,
+            collegename: plain.collegename,
+            paymentMethod: plain.paymentMethod,
+            amountPaid: plain.amountPaid,
+            transactionId: plain.transactionId,
+            paymentScreenshot: plain.paymentScreenshot,
+            paymentStatus: plain.paymentStatus,
+            registrationStatus: plain.registrationStatus,
+            finalPayment: plain.finalPayment,
+            checkedIn: plain.checkedIn,
+            createdAt: plain.createdAt,
+            detailsUnlocked: false,
+            detailsLocked: true,
+            platformFeeDue: Number(plain.platformFeeCharged || 0),
+            memberCount: Array.isArray(plain.members) && plain.members.length > 0 ? plain.members.length : 1,
+            members: [],
+            leaderId: null,
+            leaderIdCard: { url: "", public_id: "" }
+        }
+    })
+
     return res.status(200).json(
-        new ApiResponse(200, teams, "Event teams fetched successfully")
+        new ApiResponse(200, sanitizedTeams, "Event teams fetched successfully")
     )
 })
 
@@ -848,7 +1102,7 @@ export const submitTeamPresentation = asyncHandler(async (req, res) => {
     const { teamId } = req.params
     const rawDriveUrl = req.body?.submissionDriveUrl || req.body?.driveUrl || ""
 
-    const team = await Team.findById(teamId).populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId submissionSettings formConfiguration status")
+    const team = await Team.findById(teamId).populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status")
     if (!team) {
         throw new ApiError(404, "Team registration not found")
     }

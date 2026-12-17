@@ -12,10 +12,10 @@ const formatDetailRows = (rows = []) =>
         .map(
             (row, index) => `
             <tr>
-                <td style="padding: 11px 16px; font-size: 13px; font-weight: 600; color: #64748B; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""} width: 42%;">
+                <td valign="top" style="padding: 11px 14px; font-size: 12.5px; font-weight: 600; color: #64748B; white-space: nowrap; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""} width: 36%;">
                     ${escapeHtml(row.label)}
                 </td>
-                <td style="padding: 11px 16px; font-size: 14px; font-weight: 700; color: #0F172A; text-align: right; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
+                <td valign="top" style="padding: 11px 14px; font-size: 13.5px; font-weight: 700; color: #0F172A; text-align: right; word-break: break-word; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
                     ${escapeHtml(row.value)}
                 </td>
             </tr>`
@@ -55,32 +55,32 @@ const renderEmailLayout = ({
 </head>
 <body style="margin: 0; padding: 0; background-color: #FFF7ED; font-family: 'Plus Jakarta Sans', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #0F172A; -webkit-font-smoothing: antialiased;">
     ${preheader ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">${escapeHtml(preheader)}</div>` : ""}
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFF7ED; padding: 32px 14px;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFF7ED; padding: 24px 10px;">
         <tr>
             <td align="center">
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width: 580px; background-color: #FFFFFF; border: 1px solid #FED7AA; border-radius: 18px; overflow: hidden; box-shadow: 0 10px 30px rgba(234, 88, 12, 0.08);">
                     <!-- Brand Header -->
                     <tr>
-                        <td style="background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%); padding: 24px 30px;">
+                        <td style="background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%); padding: 20px 22px;">
                             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
                                 <tr>
                                     <td valign="middle">
                                         <a href="${escapeHtml(portalUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">
                                             <table role="presentation" cellspacing="0" cellpadding="0" border="0">
                                                 <tr>
-                                                    <td valign="middle" align="center" style="background-color: #FFFFFF; width: 42px; height: 42px; border-radius: 11px; padding: 4px;">
-                                                        <img src="${escapeHtml(logoUrl)}" alt="EventHub Logo" width="32" height="32" style="display: block; width: 32px; height: 32px; border: 0; object-fit: contain;" />
+                                                    <td valign="middle" align="center" style="background-color: #FFFFFF; width: 38px; height: 38px; border-radius: 10px; padding: 4px;">
+                                                        <img src="${escapeHtml(logoUrl)}" alt="EventHub Logo" width="30" height="30" style="display: block; width: 30px; height: 30px; border: 0; object-fit: contain;" />
                                                     </td>
-                                                    <td valign="middle" style="padding-left: 12px;">
-                                                        <div style="color: #FFFFFF; font-size: 20px; font-weight: 800; letter-spacing: -0.4px; line-height: 1.1;">EventHub</div>
-                                                        <div style="color: #FFEDD5; font-size: 11px; font-weight: 600; letter-spacing: 0.4px; margin-top: 2px;">CAMPUS EVENTS &amp; QR PASSES</div>
+                                                    <td valign="middle" style="padding-left: 10px;">
+                                                        <div style="color: #FFFFFF; font-size: 18px; font-weight: 800; letter-spacing: -0.4px; line-height: 1.1;">EventHub</div>
+                                                        <div style="color: #FFEDD5; font-size: 10px; font-weight: 600; letter-spacing: 0.4px; margin-top: 2px;">CAMPUS EVENTS &amp; QR PASSES</div>
                                                     </td>
                                                 </tr>
                                             </table>
                                         </a>
                                     </td>
-                                    <td align="right" valign="middle">
-                                        <span style="display: inline-block; background-color: rgba(255, 255, 255, 0.2); border: 1px solid rgba(255, 255, 255, 0.35); color: #FFFFFF; font-size: 11px; font-weight: 700; letter-spacing: 0.7px; padding: 6px 12px; border-radius: 999px; text-transform: uppercase;">
+                                    <td align="right" valign="middle" style="padding-left: 8px;">
+                                        <span style="display: inline-block; white-space: nowrap; background-color: rgba(255, 255, 255, 0.2); border: 1px solid rgba(255, 255, 255, 0.35); color: #FFFFFF; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; padding: 5px 10px; border-radius: 999px; text-transform: uppercase;">
                                             ${escapeHtml(badge)}
                                         </span>
                                     </td>
@@ -91,8 +91,8 @@ const renderEmailLayout = ({
 
                     <!-- Body Content -->
                     <tr>
-                        <td style="padding: 30px 30px 26px 30px;">
-                            <h1 style="margin: 0 0 14px 0; font-size: 22px; line-height: 1.3; font-weight: 800; color: #0F172A; letter-spacing: -0.4px;">
+                        <td style="padding: 24px 22px 22px 22px;">
+                            <h1 style="margin: 0 0 12px 0; font-size: 21px; line-height: 1.3; font-weight: 800; color: #0F172A; letter-spacing: -0.4px;">
                                 ${escapeHtml(heading)}
                             </h1>
                             ${bodyHtml}
@@ -101,7 +101,7 @@ const renderEmailLayout = ({
 
                     <!-- Footer -->
                     <tr>
-                        <td style="background-color: #FFFBF7; border-top: 1px solid #FFEDD5; padding: 20px 30px; text-align: center;">
+                        <td style="background-color: #FFFBF7; border-top: 1px solid #FFEDD5; padding: 18px 22px; text-align: center;">
                             <p style="margin: 0 0 8px 0; font-size: 13px; font-weight: 600; color: #334155;">
                                 Made with <span style="color: #FF6B00; font-size: 15px; line-height: 1;">&#9829;</span> by
                                 <a href="https://my-portfoliyo-nine.vercel.app/" target="_blank" rel="noopener noreferrer" style="color: #FF6B00; font-weight: 800; text-decoration: none;">Shivam</a>
@@ -135,7 +135,7 @@ export const buildOtpEmailHtml = ({ otp, expiryMinutes = 5 }) =>
                         <div style="font-size: 11px; font-weight: 700; letter-spacing: 1.4px; text-transform: uppercase; color: #EA580C; margin-bottom: 8px;">
                             One-Time Passcode
                         </div>
-                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 36px; font-weight: 800; letter-spacing: 9px; color: #EA580C; line-height: 1.1; padding-left: 9px;">
+                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 32px; font-weight: 800; letter-spacing: 7px; color: #EA580C; line-height: 1.1; padding-left: 7px; white-space: nowrap;">
                             ${escapeHtml(otp)}
                         </div>
                     </td>
@@ -166,7 +166,7 @@ export const buildPasswordResetOtpEmailHtml = ({ otp, expiryMinutes = 10 }) =>
                         <div style="font-size: 11px; font-weight: 700; letter-spacing: 1.4px; text-transform: uppercase; color: #EA580C; margin-bottom: 8px;">
                             Password Reset OTP
                         </div>
-                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 36px; font-weight: 800; letter-spacing: 9px; color: #EA580C; line-height: 1.1; padding-left: 9px;">
+                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 32px; font-weight: 800; letter-spacing: 7px; color: #EA580C; line-height: 1.1; padding-left: 7px; white-space: nowrap;">
                             ${escapeHtml(otp)}
                         </div>
                     </td>
@@ -192,10 +192,10 @@ export const buildPasswordResetEmailHtml = ({ resetUrl, expiryMinutes = 20 }) =>
             <p style="margin: 0 0 18px 0; font-size: 15px; line-height: 1.65; color: #475569;">
                 We received a request to reset the password for your EventHub account. Click the button below to choose a new password:
             </p>
-            <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin: 24px 0;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 24px 0;">
                 <tr>
-                    <td align="center" style="border-radius: 12px; background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%);">
-                        <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; padding: 14px 28px; font-size: 15px; font-weight: 700; color: #FFFFFF; text-decoration: none; border-radius: 12px;">
+                    <td align="center">
+                        <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%); padding: 14px 28px; font-size: 15px; font-weight: 700; color: #FFFFFF; text-decoration: none; border-radius: 12px; white-space: nowrap;">
                             Reset Password &rarr;
                         </a>
                     </td>
@@ -243,14 +243,15 @@ const formatTeamRosterRows = (members = []) =>
                     : "background-color: #FFEDD5; color: #C2410C;"
             return `
             <tr>
-                <td style="padding: 10px 14px; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
+                <td valign="middle" style="padding: 11px 14px; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
                     <div style="font-size: 13.5px; font-weight: 700; color: #0F172A;">
                         ${escapeHtml(member.name || member.email)}
                     </div>
-                    ${member.email || member.department ? `<div style="font-size: 12px; color: #64748B; margin-top: 2px;">${escapeHtml([member.email, member.department].filter(Boolean).join(" • "))}</div>` : ""}
+                    ${member.email ? `<div style="font-size: 12px; color: #64748B; margin-top: 2px; word-break: break-all;">${escapeHtml(member.email)}</div>` : ""}
+                    ${member.department ? `<div style="font-size: 11px; font-weight: 600; color: #EA580C; margin-top: 2px; letter-spacing: 0.3px;">${escapeHtml(member.department)}</div>` : ""}
                 </td>
-                <td align="right" valign="middle" style="padding: 10px 14px; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
-                    <span style="display: inline-block; ${badgeStyle} font-size: 10.5px; font-weight: 700; padding: 4px 10px; border-radius: 999px; letter-spacing: 0.3px;">
+                <td align="right" valign="middle" style="padding: 11px 14px; white-space: nowrap; ${index > 0 ? "border-top: 1px solid #FFEDD5;" : ""}">
+                    <span style="display: inline-block; white-space: nowrap; ${badgeStyle} font-size: 10.5px; font-weight: 700; padding: 4px 10px; border-radius: 999px; letter-spacing: 0.3px;">
                         ${escapeHtml(roleLabel)}
                     </span>
                 </td>
@@ -290,11 +291,11 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
             <!-- Highlighted Registration Pass Banner -->
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 18px 0;">
                 <tr>
-                    <td align="center" style="background-color: #FFF7ED; border: 2px dashed #FB923C; border-radius: 14px; padding: 18px 16px;">
+                    <td align="center" style="background-color: #FFF7ED; border: 2px dashed #FB923C; border-radius: 14px; padding: 16px 12px;">
                         <div style="font-size: 11px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; color: #EA580C; margin-bottom: 6px;">
                             Team Registration ID
                         </div>
-                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 24px; font-weight: 800; letter-spacing: 2px; color: #0F172A; line-height: 1.2;">
+                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 19px; font-weight: 800; letter-spacing: 1px; color: #0F172A; line-height: 1.25; white-space: nowrap;">
                             ${escapeHtml(registrationNumber)}
                         </div>
                         <div style="font-size: 12px; font-weight: 600; color: #C2410C; margin-top: 6px;">
@@ -327,10 +328,10 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
                 ${rosterHtml}
             </table>` : ""}
 
-            <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin: 22px 0 6px 0;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 22px 0 6px 0;">
                 <tr>
-                    <td align="center" style="border-radius: 12px; background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%);">
-                        <a href="${escapeHtml(portalUrl)}" target="_blank" rel="noopener noreferrer" style="display: inline-block; padding: 13px 26px; font-size: 14.5px; font-weight: 700; color: #FFFFFF; text-decoration: none; border-radius: 12px;">
+                    <td align="center">
+                        <a href="${escapeHtml(portalUrl)}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%); padding: 13px 28px; font-size: 14.5px; font-weight: 700; color: #FFFFFF; text-decoration: none; border-radius: 12px; white-space: nowrap;">
                             View Team &amp; QR Pass &rarr;
                         </a>
                     </td>
