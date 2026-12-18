@@ -157,6 +157,18 @@ const parseMaybeJson = (raw, fallback) => {
     return typeof raw === "object" ? raw : fallback
 }
 
+const parseBoolFlag = (val, fallback) => {
+    if (val === undefined || val === null) return fallback
+    if (typeof val === "boolean") return val
+    if (typeof val === "number") return val !== 0
+    if (typeof val === "string") {
+        const lower = val.trim().toLowerCase()
+        if (lower === "false" || lower === "0" || lower === "no") return false
+        if (lower === "true" || lower === "1" || lower === "yes") return true
+    }
+    return Boolean(val)
+}
+
 const normalizeFormConfiguration = (rawConfig, existingConfig = {}) => {
     const parsed = parseMaybeJson(rawConfig, {}) || {}
     const base = typeof existingConfig?.toObject === "function" ? existingConfig.toObject() : (existingConfig || {})
@@ -173,23 +185,19 @@ const normalizeFormConfiguration = (rawConfig, existingConfig = {}) => {
                 return true
             })
         : []
-    const collectDomainTrack = parsed.collectDomainTrack !== undefined
-        ? Boolean(parsed.collectDomainTrack)
-        : Boolean(base.collectDomainTrack)
-    const collectProjectConcept = parsed.collectProjectConcept !== undefined
-        ? Boolean(parsed.collectProjectConcept)
-        : Boolean(base.collectProjectConcept)
+    const collectDomainTrack = parseBoolFlag(parsed.collectDomainTrack, Boolean(base.collectDomainTrack))
+    const collectProjectConcept = parseBoolFlag(parsed.collectProjectConcept, Boolean(base.collectProjectConcept))
 
     return {
-        requireUsn: parsed.requireUsn !== undefined ? Boolean(parsed.requireUsn) : (base.requireUsn ?? true),
-        requirePhone: parsed.requirePhone !== undefined ? Boolean(parsed.requirePhone) : (base.requirePhone ?? true),
-        requireDepartment: parsed.requireDepartment !== undefined ? Boolean(parsed.requireDepartment) : (base.requireDepartment ?? true),
-        requireRole: parsed.requireRole !== undefined ? Boolean(parsed.requireRole) : (base.requireRole ?? true),
+        requireUsn: parseBoolFlag(parsed.requireUsn, base.requireUsn ?? true),
+        requirePhone: parseBoolFlag(parsed.requirePhone, base.requirePhone ?? true),
+        requireDepartment: parseBoolFlag(parsed.requireDepartment, base.requireDepartment ?? true),
+        requireRole: parseBoolFlag(parsed.requireRole, base.requireRole ?? true),
         collectDomainTrack,
         tracks: collectDomainTrack ? tracks : [],
         collectProjectConcept,
         requireProjectConcept: collectProjectConcept
-            ? (parsed.requireProjectConcept !== undefined ? Boolean(parsed.requireProjectConcept) : Boolean(base.requireProjectConcept))
+            ? parseBoolFlag(parsed.requireProjectConcept, Boolean(base.requireProjectConcept))
             : false
     }
 }
