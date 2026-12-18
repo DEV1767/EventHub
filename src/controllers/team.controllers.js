@@ -25,6 +25,7 @@ import {
 } from "../utils/razorpay.js"
 import {
     DEFAULT_FREE_TEAM_LIMIT,
+    ENABLE_TEAM_QUOTA_LOCK,
     calculateTeamPlatformFee,
     isUserSubscriptionActive,
     resolveCommissionPercent
@@ -508,8 +509,8 @@ export const registerTeam = asyncHandler(async (req, res) => {
 
         // Quota & Wallet Auto-Deduct beyond freeTeamLimit (first 15 teams free, or admin-configurable)
         try {
-            if (event.isSubscriptionFree) {
-                // Admin exempted this event from fees
+            if (!ENABLE_TEAM_QUOTA_LOCK || event.isSubscriptionFree) {
+                // Quota lock disabled for testing or admin exempted this event from fees
             } else {
                 const opsSnap = await getOpsSnapshot().catch(() => null)
                 const billingCfg = opsSnap?.billing || null
@@ -725,7 +726,7 @@ export const getEventTeams = asyncHandler(async (req, res) => {
 
     const sanitizedTeams = teams.map((doc) => {
         const plain = typeof doc.toObject === "function" ? doc.toObject() : { ...doc }
-        if (plain.detailsUnlocked !== false) {
+        if (!ENABLE_TEAM_QUOTA_LOCK || plain.detailsUnlocked !== false) {
             return { ...plain, detailsLocked: false }
         }
         return {

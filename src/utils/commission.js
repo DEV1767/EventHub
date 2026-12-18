@@ -1,3 +1,4 @@
+export const ENABLE_TEAM_QUOTA_LOCK = process.env.ENABLE_TEAM_QUOTA_LOCK === "true"
 export const DEFAULT_FREE_TEAM_LIMIT = 15
 export const DEFAULT_COMMISSION_PERCENT = 5
 export const COMMISSION_TIER_THRESHOLD = 1500

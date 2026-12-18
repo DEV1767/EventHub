@@ -15,6 +15,7 @@ import {
     COMMISSION_TIER_THRESHOLD,
     DEFAULT_COMMISSION_PERCENT,
     DEFAULT_FREE_TEAM_LIMIT,
+    ENABLE_TEAM_QUOTA_LOCK,
     HIGH_FEE_COMMISSION_PERCENT,
     calculateTeamPlatformFee,
     isUserSubscriptionActive
@@ -57,7 +58,7 @@ export const getMyWallet = asyncHandler(async (req, res) => {
 
     const eventIds = createdEvents.map((e) => e._id)
     let lockedTeams = []
-    if (eventIds.length > 0) {
+    if (ENABLE_TEAM_QUOTA_LOCK && eventIds.length > 0) {
         lockedTeams = await Team.find({
             eventId: { $in: eventIds },
             detailsUnlocked: false
@@ -100,6 +101,7 @@ export const getMyWallet = asyncHandler(async (req, res) => {
                 commissionRuleText: `${lowPct}% (< ₹${thresh}) · ${highPct}% (₹${thresh}+)`,
                 subscription: user.subscription || { plan: "pay_as_you_go", isFreeOverride: false },
                 hasActiveSubscription: isUserSubscriptionActive(user),
+                quotaLockEnabled: ENABLE_TEAM_QUOTA_LOCK,
                 lockedEvents: Array.from(lockedByEvent.values()),
                 transactions
             },

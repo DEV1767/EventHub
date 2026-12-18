@@ -32,7 +32,7 @@ import {
 } from "../services/adminManagement.service.js"
 import { getAdminCache, setAdminCache, invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
 import { isRazorpayConfigured } from "../utils/razorpay.js"
-import { calculateTeamPlatformFee } from "../utils/commission.js"
+import { ENABLE_TEAM_QUOTA_LOCK, calculateTeamPlatformFee } from "../utils/commission.js"
 
 const MODEL_MAP = {
     events: { Model: Event, singular: "event", targetType: "event" },
@@ -1356,7 +1356,9 @@ export const getWalletRazorpayMonitorHandler = asyncHandler(async (req, res) => 
             .lean(),
         Team.find({
             $or: [
+                { paymentMethod: "razorpay" },
                 { paymentMode: "razorpay" },
+                { transactionId: /^pay_/i },
                 { razorpayPaymentId: { $exists: true, $ne: "" } },
                 { razorpayOrderId: { $exists: true, $ne: "" } }
             ]
@@ -1401,12 +1403,19 @@ export const getWalletRazorpayMonitorHandler = asyncHandler(async (req, res) => 
             { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }
         ]),
         Team.aggregate([
-            { $match: { paymentMode: "razorpay", paymentStatus: "verified" } },
+            {
+                $match: {
+                    $or: [{ paymentMethod: "razorpay" }, { paymentMode: "razorpay" }],
+                    paymentStatus: "verified"
+                }
+            },
             { $group: { _id: null, total: { $sum: "$amountPaid" }, fees: { $sum: "$platformFeeCharged" }, count: { $sum: 1 } } }
         ]),
-        Team.find({ detailsUnlocked: false })
-            .select("amountPaid platformFeeCharged")
-            .lean()
+        ENABLE_TEAM_QUOTA_LOCK
+            ? Team.find({ detailsUnlocked: false })
+                .select("amountPaid platformFeeCharged")
+                .lean()
+            : Promise.resolve([])
     ])
 
     const matchesQuery = (haystacks) => {
@@ -1432,6 +1441,7 @@ export const getWalletRazorpayMonitorHandler = asyncHandler(async (req, res) => 
             t.eventId?.title,
             t.leaderId?.name,
             t.leaderId?.email,
+            t.transactionId,
             t.razorpayOrderId,
             t.razorpayPaymentId
         ])
