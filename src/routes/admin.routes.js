@@ -51,7 +51,9 @@ import {
     recountEventTeamsHandler,
     recalculateEventBudgetHandler,
     updateUserSubscriptionHandler,
-    updateEventSubscriptionHandler
+    updateEventSubscriptionHandler,
+    adjustUserWalletHandler,
+    getWalletRazorpayMonitorHandler
 } from "../controllers/adminManagement.controllers.js"
 import {
     getLiveOpsDashboard,
@@ -154,6 +156,7 @@ router.put("/ops/billing", adminAuth, adminSessionRateLimiter, updateBillingConf
 
 // Phase 4: Search, Fix Actions, User Status & Management CRUD
 router.get("/search", adminAuth, adminSessionRateLimiter, globalAdminSearch)
+router.get("/wallet-monitor", adminAuth, adminSessionRateLimiter, getWalletRazorpayMonitorHandler)
 
 router.post("/users/:id/suspend", adminAuth, adminSessionRateLimiter, suspendUser)
 router.post("/users/:id/restrict", adminAuth, adminSessionRateLimiter, restrictUser)
@@ -162,6 +165,7 @@ router.post("/users/:id/force-logout", adminAuth, adminSessionRateLimiter, force
 router.post("/users/:id/resend-verification", adminAuth, adminSessionRateLimiter, resendUserVerification)
 router.post("/users/:id/trigger-password-reset", adminAuth, adminSessionRateLimiter, triggerUserPasswordReset)
 router.post("/users/:id/subscription", adminAuth, adminSessionRateLimiter, updateUserSubscriptionHandler)
+router.post("/users/:id/wallet", adminAuth, adminSessionRateLimiter, adjustUserWalletHandler)
 
 router.post("/registrations/:id/confirm-stuck", adminAuth, adminSessionRateLimiter, confirmStuckRegistration)
 router.post("/events/:id/recount-teams", adminAuth, adminSessionRateLimiter, recountEventTeamsHandler)

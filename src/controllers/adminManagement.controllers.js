@@ -31,6 +31,8 @@ import {
     setUserBlockInRedis
 } from "../services/adminManagement.service.js"
 import { getAdminCache, setAdminCache, invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
+import { isRazorpayConfigured } from "../utils/razorpay.js"
+import { calculateTeamPlatformFee } from "../utils/commission.js"
 
 const MODEL_MAP = {
     events: { Model: Event, singular: "event", targetType: "event" },
@@ -313,14 +315,19 @@ export const getAdminRecordDetail = asyncHandler(async (req, res) => {
         related = { registrations, expenses, coordinators }
     } else if (typeKey === "users") {
         const RequestLog = getRequestLogModel()
-        const [registrations, recentRequests] = await Promise.all([
+        const [registrations, recentRequests, walletTransactions] = await Promise.all([
             Team.find({ leaderId: id }).setOptions({ withDeleted: true }).limit(25).lean(),
             RequestLog.find({ userId: new mongoose.Types.ObjectId(id) })
                 .sort({ timestamp: -1 })
                 .limit(30)
+                .lean(),
+            WalletTransaction.find({ userId: id })
+                .populate("eventId", "title")
+                .sort({ createdAt: -1 })
+                .limit(25)
                 .lean()
         ])
-        related = { registrations, recentRequests }
+        related = { registrations, recentRequests, walletTransactions }
     } else if (typeKey === "registrations") {
         const [event, leader] = await Promise.all([
             Event.findById(record.eventId).setOptions({ withDeleted: true }).select("title venue startDate registrationFee").lean(),
@@ -1237,6 +1244,233 @@ export const updateEventSubscriptionHandler = asyncHandler(async (req, res) => {
     )
 })
 
+const walletAdjustSchema = Joi.object({
+    mode: Joi.string().valid("credit", "deduct", "set").required(),
+    amount: Joi.number().min(0).max(500000).required(),
+    reason: Joi.string().trim().max(300).allow("").optional()
+})
+
+export const adjustUserWalletHandler = asyncHandler(async (req, res) => {
+    const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) throw new ApiError(400, "Invalid user ID")
+
+    const { error, value } = walletAdjustSchema.validate(req.body || {})
+    if (error) throw new ApiError(400, error.details[0].message)
+
+    const { mode, amount, reason = "" } = value
+    const cleanAmount = Math.round(Number(amount) * 100) / 100
+
+    if ((mode === "credit" || mode === "deduct") && cleanAmount <= 0) {
+        throw new ApiError(400, "Amount must be greater than 0 for credit or deduct")
+    }
+
+    const { result, auditId } = await withAudit({
+        req,
+        action: `user.wallet.${mode}`,
+        target: { type: "user", id },
+        reason: reason || `Admin wallet ${mode}: ₹${cleanAmount}`,
+        stepUp: false,
+        getBefore: async () => await User.findById(id).select("walletBalance name email").lean(),
+        perform: async () => {
+            const user = await User.findById(id)
+            if (!user) throw new ApiError(404, "User not found")
+
+            const prevBalance = Math.round((Number(user.walletBalance) || 0) * 100) / 100
+            let nextBalance = prevBalance
+            if (mode === "credit") {
+                nextBalance = Math.round((prevBalance + cleanAmount) * 100) / 100
+            } else if (mode === "deduct") {
+                if (cleanAmount > prevBalance) {
+                    throw new ApiError(400, `Cannot deduct ₹${cleanAmount}; current wallet balance is ₹${prevBalance}`)
+                }
+                nextBalance = Math.round((prevBalance - cleanAmount) * 100) / 100
+            } else {
+                nextBalance = cleanAmount
+            }
+
+            const delta = Math.round((nextBalance - prevBalance) * 100) / 100
+            user.walletBalance = nextBalance
+            await user.save({ validateBeforeSave: false })
+
+            let transaction = null
+            if (delta !== 0) {
+                transaction = await WalletTransaction.create({
+                    userId: user._id,
+                    type: delta > 0 ? "credit" : "debit",
+                    amount: Math.abs(delta),
+                    balanceAfter: nextBalance,
+                    paymentMethod: "system",
+                    description:
+                        reason ||
+                        (mode === "set"
+                            ? `Admin set wallet balance to ₹${nextBalance}`
+                            : mode === "deduct"
+                              ? `Admin wallet deduction of ₹${Math.abs(delta)}`
+                              : `Admin wallet credit of ₹${Math.abs(delta)}`),
+                    status: "completed"
+                })
+            }
+
+            await clearUserCache(id)
+            return {
+                previousBalance: prevBalance,
+                walletBalance: nextBalance,
+                delta,
+                transaction
+            }
+        },
+        getAfter: async (r) => r
+    })
+
+    await invalidateAdminCacheByPrefix("admin:cache:mgmt:")
+    return res.status(200).json(
+        new ApiResponse(200, { ...result, auditId }, `Wallet updated (Balance: ₹${result.walletBalance})`)
+    )
+})
+
+export const getWalletRazorpayMonitorHandler = asyncHandler(async (req, res) => {
+    const q = String(req.query.q || "").trim().toLowerCase()
+    const typeFilter = String(req.query.type || "all").toLowerCase()
+    const methodFilter = String(req.query.method || "all").toLowerCase()
+    const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 80))
+
+    const txFilter = {}
+    if (typeFilter === "credit" || typeFilter === "debit") txFilter.type = typeFilter
+    if (["razorpay", "wallet", "system"].includes(methodFilter)) txFilter.paymentMethod = methodFilter
+
+    const [
+        rawTransactions,
+        rawRazorpayTeams,
+        rawWalletUsers,
+        walletAgg,
+        rechargeAgg,
+        debitAgg,
+        rzpTeamAgg,
+        lockedTeams
+    ] = await Promise.all([
+        WalletTransaction.find(txFilter)
+            .populate("userId", "name email role collegename walletBalance")
+            .populate("eventId", "title")
+            .sort({ createdAt: -1 })
+            .limit(limit)
+            .lean(),
+        Team.find({
+            $or: [
+                { paymentMode: "razorpay" },
+                { razorpayPaymentId: { $exists: true, $ne: "" } },
+                { razorpayOrderId: { $exists: true, $ne: "" } }
+            ]
+        })
+            .populate("eventId", "title registrationFee")
+            .populate("leaderId", "name email")
+            .sort({ createdAt: -1 })
+            .limit(limit)
+            .lean(),
+        User.find(
+            q
+                ? {
+                    $or: [
+                        { name: { $regex: escapeRegex(q), $options: "i" } },
+                        { email: { $regex: escapeRegex(q), $options: "i" } },
+                        { collegename: { $regex: escapeRegex(q), $options: "i" } }
+                    ]
+                }
+                : {
+                    $or: [
+                        { walletBalance: { $gt: 0 } },
+                        { role: { $in: ["faculty", "principal"] } },
+                        { "subscription.isFreeOverride": true },
+                        { "subscription.plan": { $in: ["free_forever", "pro_monthly", "campus_annual"] } }
+                    ]
+                }
+        )
+            .select("name email role collegename walletBalance subscription createdAt")
+            .sort({ walletBalance: -1, createdAt: -1 })
+            .limit(limit)
+            .lean(),
+        User.aggregate([
+            { $match: { walletBalance: { $gt: 0 } } },
+            { $group: { _id: null, total: { $sum: "$walletBalance" }, count: { $sum: 1 } } }
+        ]),
+        WalletTransaction.aggregate([
+            { $match: { type: "credit", paymentMethod: "razorpay", status: "completed" } },
+            { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }
+        ]),
+        WalletTransaction.aggregate([
+            { $match: { type: "debit", status: "completed" } },
+            { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }
+        ]),
+        Team.aggregate([
+            { $match: { paymentMode: "razorpay", paymentStatus: "verified" } },
+            { $group: { _id: null, total: { $sum: "$amountPaid" }, fees: { $sum: "$platformFeeCharged" }, count: { $sum: 1 } } }
+        ]),
+        Team.find({ detailsUnlocked: false })
+            .select("amountPaid platformFeeCharged")
+            .lean()
+    ])
+
+    const matchesQuery = (haystacks) => {
+        if (!q) return true
+        return haystacks.some((val) => String(val || "").toLowerCase().includes(q))
+    }
+
+    const transactions = rawTransactions.filter((tx) =>
+        matchesQuery([
+            tx.userId?.name,
+            tx.userId?.email,
+            tx.eventId?.title,
+            tx.razorpayOrderId,
+            tx.razorpayPaymentId,
+            tx.description
+        ])
+    )
+
+    const razorpayTeams = rawRazorpayTeams.filter((t) =>
+        matchesQuery([
+            t.teamName,
+            t.registrationNumber,
+            t.eventId?.title,
+            t.leaderId?.name,
+            t.leaderId?.email,
+            t.razorpayOrderId,
+            t.razorpayPaymentId
+        ])
+    )
+
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
+    const lockedUnlockBillTotal = round2(
+        lockedTeams.reduce(
+            (sum, t) => sum + (Number(t.platformFeeCharged) > 0 ? Number(t.platformFeeCharged) : calculateTeamPlatformFee(t.amountPaid || 0)),
+            0
+        )
+    )
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                summary: {
+                    razorpayConfigured: isRazorpayConfigured(),
+                    totalHeldBalance: round2(walletAgg[0]?.total || 0),
+                    walletHoldersCount: walletAgg[0]?.count || 0,
+                    totalRazorpayRecharged: round2(rechargeAgg[0]?.total || 0),
+                    razorpayRechargeCount: rechargeAgg[0]?.count || 0,
+                    totalWalletDebits: round2(debitAgg[0]?.total || 0),
+                    walletDebitCount: debitAgg[0]?.count || 0,
+                    totalRazorpayEventPayments: round2(rzpTeamAgg[0]?.total || 0),
+                    razorpayEventPaymentsCount: rzpTeamAgg[0]?.count || 0,
+                    lockedTeamsCount: lockedTeams.length,
+                    lockedUnlockBillTotal
+                },
+                transactions,
+                razorpayTeams,
+                walletUsers: rawWalletUsers
+            },
+            "Wallet & Razorpay monitor fetched successfully"
+        )
+    )
+})
+
 export default {
     detectPatchSensitiveRequirement,
     globalAdminSearch,
@@ -1258,5 +1492,7 @@ export default {
     recountEventTeamsHandler,
     recalculateEventBudgetHandler,
     updateUserSubscriptionHandler,
-    updateEventSubscriptionHandler
+    updateEventSubscriptionHandler,
+    adjustUserWalletHandler,
+    getWalletRazorpayMonitorHandler
 }
