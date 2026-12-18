@@ -56,6 +56,11 @@ import {
     getWalletRazorpayMonitorHandler
 } from "../controllers/adminManagement.controllers.js"
 import {
+    getAdminInquiriesHandler,
+    updateAdminInquiryHandler,
+    deleteAdminInquiryHandler
+} from "../controllers/contactBooking.controllers.js"
+import {
     getLiveOpsDashboard,
     getRateLimitConfig,
     updateRateLimitConfig,
@@ -157,6 +162,9 @@ router.put("/ops/billing", adminAuth, adminSessionRateLimiter, updateBillingConf
 // Phase 4: Search, Fix Actions, User Status & Management CRUD
 router.get("/search", adminAuth, adminSessionRateLimiter, globalAdminSearch)
 router.get("/wallet-monitor", adminAuth, adminSessionRateLimiter, getWalletRazorpayMonitorHandler)
+router.get("/inquiries", adminAuth, adminSessionRateLimiter, getAdminInquiriesHandler)
+router.patch("/inquiries/:id", adminAuth, adminSessionRateLimiter, updateAdminInquiryHandler)
+router.delete("/inquiries/:id", adminAuth, adminSessionRateLimiter, deleteAdminInquiryHandler)
 
 router.post("/users/:id/suspend", adminAuth, adminSessionRateLimiter, suspendUser)
 router.post("/users/:id/restrict", adminAuth, adminSessionRateLimiter, restrictUser)

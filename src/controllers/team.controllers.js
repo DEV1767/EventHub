@@ -179,6 +179,35 @@ export const registerTeam = asyncHandler(async (req, res) => {
     const allMembers = [leaderMember, ...dedupedMembers]
     const totalTeamSize = allMembers.length
 
+    const coordinatorIdSet = new Set(
+        (Array.isArray(event.coordinators) ? event.coordinators : [])
+            .filter(Boolean)
+            .map((id) => id.toString())
+    )
+    const activeCoordinators = await Coordinator.find({
+        eventId: event._id,
+        invitationStatus: { $in: ["accepted", "pending"] }
+    })
+        .select("userId")
+        .lean()
+    for (const c of activeCoordinators) {
+        if (c?.userId) coordinatorIdSet.add(c.userId.toString())
+    }
+
+    if (coordinatorIdSet.has(req.user._id.toString())) {
+        throw new ApiError(403, "Coordinators assigned to this event cannot participate or register a team for it.")
+    }
+
+    const coordinatorMember = dedupedMembers.find(
+        (m) => m.userId && coordinatorIdSet.has(m.userId.toString())
+    )
+    if (coordinatorMember) {
+        throw new ApiError(
+            403,
+            `${coordinatorMember.email} is an assigned coordinator for this event and cannot participate as a team member.`
+        )
+    }
+
     if (event.participationType === "Team") {
         if (totalTeamSize < event.teamSize.min) {
             throw new ApiError(400, `Team must have at least ${event.teamSize.min} members`)
