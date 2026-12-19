@@ -66,7 +66,12 @@ const CONCEPT_MAP = new Map([
 
     ["contact", "__contact"], ["email", "__contact"], ["phone", "__contact"], ["organizer", "__contact"],
     ["organizers", "__contact"], ["coordinator", "__contact"], ["coordinators", "__contact"],
-    ["help", "__contact"], ["support", "__contact"]
+    ["help", "__contact"], ["support", "__contact"],
+
+    ["overview", "__overview"], ["summary", "__overview"], ["summarize", "__overview"], ["summarise", "__overview"],
+    ["about", "__overview"], ["describe", "__overview"], ["description", "__overview"], ["explain", "__overview"],
+    ["intro", "__overview"], ["introduction", "__overview"], ["brief", "__overview"], ["highlights", "__overview"],
+    ["info", "__overview"], ["information", "__overview"], ["details", "__overview"], ["detail", "__overview"]
 ])
 
 const STOPWORDS = new Set([
@@ -74,25 +79,39 @@ const STOPWORDS = new Set([
     "do", "does", "did", "can", "could", "would", "should", "will", "shall", "may",
     "i", "we", "you", "they", "it", "this", "that", "these", "those", "my", "our", "your",
     "what", "whats", "which", "who", "how", "much", "many", "there", "here",
-    "for", "of", "in", "on", "at", "to", "from", "with", "by", "about", "as", "into",
+    "for", "of", "in", "on", "at", "to", "from", "with", "by", "as", "into",
     "and", "or", "but", "if", "so", "than", "any", "all", "some",
-    "please", "kindly", "tell", "me", "us", "give", "explain", "know", "want", "need", "have", "get",
-    "event", "events", "hackathon", "workshop", "fest", "details", "detail", "info", "information"
+    "please", "kindly", "tell", "me", "us", "give", "know", "want", "need", "have", "get",
+    "quick", "short", "general",
+    "event", "events", "hackathon", "workshop", "fest"
 ])
 
 const EXCLUSIVE_SLOTS = ["breakfast", "lunch", "dinner", "initial", "final", "first", "second", "third"]
 const GUARDED_CONCEPTS = ["__food", "__prize", "__certificate", "__ppt", "__deadline", "__fee", "__venue"]
 
-export const extractSemanticProfile = (rawQuery) => {
+export const extractSemanticProfile = (rawQuery, { eventTitle = "" } = {}) => {
     const clean = String(rawQuery || "")
         .toLowerCase()
         .replace(/[^\w\s]/g, " ")
         .replace(/\s+/g, " ")
         .trim()
 
+    const titleTokens = new Set(
+        String(eventTitle || "")
+            .toLowerCase()
+            .replace(/[^\w\s]/g, " ")
+            .split(/\s+/)
+            .filter((w) => w.length >= 3 && !STOPWORDS.has(w))
+    )
+
     const rawWords = clean.split(" ").filter(Boolean)
-    const filteredWords = rawWords.filter((w) => !STOPWORDS.has(w))
-    const workingWords = filteredWords.length > 0 ? filteredWords : rawWords
+    const withoutTitle =
+        titleTokens.size > 0
+            ? rawWords.filter((w) => !titleTokens.has(w))
+            : rawWords
+    const candidateWords = withoutTitle.length > 0 ? withoutTitle : rawWords
+    const filteredWords = candidateWords.filter((w) => !STOPWORDS.has(w))
+    const workingWords = filteredWords.length > 0 ? filteredWords : candidateWords
 
     const uniqueConcepts = []
     const canonicalIntents = []
@@ -290,12 +309,12 @@ const setL1SemanticScope = (idxKey, list) => {
     l1SemanticIndex.set(idxKey, list)
 }
 
-export const findSemanticCachedAnswer = async ({ eventId = "all", version = "0", query }) => {
+export const findSemanticCachedAnswer = async ({ eventId = "all", version = "0", query, eventTitle = "" }) => {
     const scopeId = String(eventId || "all")
     const verStr = String(version || "0")
 
     // 1. Fast Concept + N-gram Semantic Cache (zero extra network calls when in L1, ~5ms on Redis)
-    const incomingProfile = extractSemanticProfile(query)
+    const incomingProfile = extractSemanticProfile(query, { eventTitle })
     if (incomingProfile.concepts.length > 0) {
         try {
             const idxKey = `${SEMANTIC_IDX_PREFIX}${scopeId}:v${verStr}`
@@ -401,11 +420,11 @@ export const findSemanticCachedAnswer = async ({ eventId = "all", version = "0",
     return null
 }
 
-export const storeSemanticCachedAnswer = async ({ eventId = "all", version = "0", query, ansKey, payload, ttlSec = 1800 }) => {
+export const storeSemanticCachedAnswer = async ({ eventId = "all", version = "0", query, eventTitle = "", ansKey, payload, ttlSec = 1800 }) => {
     if (!payload?.answer) return
     const scopeId = String(eventId || "all")
     const verStr = String(version || "0")
-    const profile = extractSemanticProfile(query)
+    const profile = extractSemanticProfile(query, { eventTitle })
     if (!profile.concepts.length) return
 
     const idxKey = `${SEMANTIC_IDX_PREFIX}${scopeId}:v${verStr}`

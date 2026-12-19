@@ -79,6 +79,12 @@ import {
     clearServerLoadMonitorHandler
 } from "../controllers/adminOps.controllers.js"
 import {
+    getAdminIssueReports,
+    getAdminIssueAnalytics,
+    getAdminIssueDetail,
+    updateAdminIssue
+} from "../controllers/issueReport.controllers.js"
+import {
     adminCors,
     adminNoStore,
     adminIpAllowlist,
@@ -168,6 +174,12 @@ router.get("/search", adminAuth, adminSessionRateLimiter, globalAdminSearch)
 router.get("/wallet-monitor", adminAuth, adminSessionRateLimiter, getWalletRazorpayMonitorHandler)
 router.get("/inquiries", adminAuth, adminSessionRateLimiter, getAdminInquiriesHandler)
 router.patch("/inquiries/:id", adminAuth, adminSessionRateLimiter, updateAdminInquiryHandler)
+
+// User Issue Reports & Incident Monitoring
+router.get("/issues", adminAuth, adminSessionRateLimiter, getAdminIssueReports)
+router.get("/issues/analytics", adminAuth, adminSessionRateLimiter, getAdminIssueAnalytics)
+router.get("/issues/:id", adminAuth, adminSessionRateLimiter, getAdminIssueDetail)
+router.patch("/issues/:id", adminAuth, adminSessionRateLimiter, updateAdminIssue)
 router.delete("/inquiries/:id", adminAuth, adminSessionRateLimiter, deleteAdminInquiryHandler)
 router.get("/book-calls", adminAuth, adminSessionRateLimiter, getAdminInquiriesHandler)
 router.patch("/book-calls/:id", adminAuth, adminSessionRateLimiter, updateAdminInquiryHandler)

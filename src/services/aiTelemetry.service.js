@@ -140,9 +140,9 @@ export const getAiLimitsConfig = () => {
         model: (process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b").trim(),
         fallbackModel: (process.env.GROQ_FALLBACK_MODEL || "openai/gpt-oss-120b").trim(),
         dailyTokenLimit: parseLimit(process.env.LLM_DAILY_TOKEN_LIMIT, 200000),
-        dailyCallLimit: parseLimit(process.env.LLM_DAILY_CALL_LIMIT, 1000),
+        dailyCallLimit: parseLimit(process.env.LLM_DAILY_CALL_LIMIT, 100),
         tpmLimit: parseLimit(process.env.LLM_TPM_LIMIT, 8000),
-        rpmLimit: parseLimit(process.env.LLM_RPM_LIMIT, 30)
+        rpmLimit: parseLimit(process.env.LLM_RPM_LIMIT, 10)
     }
 }
 
@@ -367,7 +367,7 @@ export const getDailyAiSummary = async (date = new Date()) => {
         getAiRpmStats(15).catch(() => ({
             currentMinuteRpm: 0,
             currentMinuteQueries: 0,
-            rpmLimit: 30,
+            rpmLimit: 10,
             peakRpm15m: 0,
             totalLast15m: 0,
             series: []

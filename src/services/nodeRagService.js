@@ -44,6 +44,114 @@ export const isFollowUpQuery = (rawQuery, { isGlobalScope = false } = {}) => {
     return false
 }
 
+const CONTEXTUAL_REF_PATTERN = /\b(it|its|this event|that event|the event|same event|there|this|that)\b/i
+const VAGUE_FOLLOWUP_PATTERN =
+    /^(?:and|also|plus)?\s*(?:tell\s+me\s+more|more\s+(?:details|info|information)|what\s+about\s+(?:this|that|it)|how\s+about\s+(?:this|that|it)|explain\s+more|elaborate)\s*[?!.]*$/i
+
+const findEventMentionInText = (text, activeEvents = []) => {
+    const lower = String(text || "").toLowerCase()
+    if (!lower || !Array.isArray(activeEvents) || activeEvents.length === 0) return null
+    for (const ev of activeEvents) {
+        const title = String(ev?.title || "").trim()
+        if (!title) continue
+        if (lower.includes(title.toLowerCase())) return ev
+    }
+    return null
+}
+
+/**
+ * Resolves contextual references ("it", "its", "this event", "that event") using at most
+ * the previous 3 conversation turns so equivalent follow-up questions can safely hit cache
+ * without cross-event leakage or caching ambiguous queries.
+ */
+export const resolveContextualCacheQuery = ({
+    query,
+    threadHistory = [],
+    scopedEvent = null,
+    activeEvents = []
+} = {}) => {
+    const clean = String(query || "").trim()
+    const scopedId = scopedEvent?._id ? String(scopedEvent._id) : null
+    const scopedTitle = String(scopedEvent?.title || "").trim()
+
+    if (!clean) {
+        return {
+            cacheQuery: "",
+            resolvedEventId: scopedId,
+            resolvedEventTitle: scopedTitle,
+            isResolved: false,
+            hasContextualRef: false
+        }
+    }
+
+    const explicitEvent = scopedEvent || findEventMentionInText(clean, activeEvents)
+    const hasRef = CONTEXTUAL_REF_PATTERN.test(clean)
+    const isPurelyVague = VAGUE_FOLLOWUP_PATTERN.test(clean)
+
+    // Independent query (no contextual pronoun/demonstrative and not a vague "tell me more")
+    if (!hasRef && !isPurelyVague) {
+        return {
+            cacheQuery: clean,
+            resolvedEventId: explicitEvent?._id ? String(explicitEvent._id) : scopedId,
+            resolvedEventTitle: String(explicitEvent?.title || scopedTitle || "").trim(),
+            isResolved: true,
+            hasContextualRef: false
+        }
+    }
+
+    // Purely vague follow-ups without an explicit topic must go to LLM with history, never cache
+    if (isPurelyVague) {
+        return {
+            cacheQuery: clean,
+            resolvedEventId: scopedId,
+            resolvedEventTitle: scopedTitle,
+            isResolved: false,
+            hasContextualRef: true
+        }
+    }
+
+    // Resolve target event from scopedEvent or the previous 3 turns (6 messages)
+    let targetEvent = scopedEvent
+    if (!targetEvent && Array.isArray(threadHistory) && threadHistory.length > 0) {
+        const recentTurns = threadHistory.slice(-6)
+        for (let i = recentTurns.length - 1; i >= 0; i--) {
+            const matched = findEventMentionInText(recentTurns[i]?.content, activeEvents)
+            if (matched) {
+                targetEvent = matched
+                break
+            }
+        }
+    }
+
+    const targetId = targetEvent?._id ? String(targetEvent._id) : scopedId
+    const targetTitle = String(targetEvent?.title || scopedTitle || "").trim()
+
+    if (!targetId || !targetTitle) {
+        return {
+            cacheQuery: clean,
+            resolvedEventId: null,
+            resolvedEventTitle: "",
+            isResolved: false,
+            hasContextualRef: true
+        }
+    }
+
+    const rewritten = clean
+        .replace(/\b(this|that|the|same)\s+event\b/gi, targetTitle)
+        .replace(/\bits\b/gi, `${targetTitle}`)
+        .replace(/\bit\b/gi, targetTitle)
+        .replace(/\s+/g, " ")
+        .trim()
+
+    return {
+        cacheQuery: rewritten,
+        resolvedEventId: targetId,
+        resolvedEventTitle: targetTitle,
+        isResolved: true,
+        hasContextualRef: true
+    }
+}
+
 export const buildRagFollowUpSuggestions = ({ query = "", answer = "", event = null, source = "" } = {}) => {
     const qLower = String(query || "").toLowerCase()
     const srcLower = String(source || "").toLowerCase()
@@ -238,7 +346,7 @@ const getL1ApproxBytes = () => {
     return bytes
 }
 
-export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => {
+export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query, eventTitle = "" }) => {
     try {
         await ConnectRedis().catch(() => {})
         const scopeId = String(eventId || "all")
@@ -268,7 +376,7 @@ export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => 
             }
         }
 
-        const semanticHit = await findSemanticCachedAnswer({ eventId: scopeId, version: ver, query })
+        const semanticHit = await findSemanticCachedAnswer({ eventId: scopeId, version: ver, query, eventTitle })
         if (semanticHit?.payload?.answer) {
             setL1Entry(key, semanticHit.payload)
             if (semanticHit.backend === "qdrant-vector") ragCacheMetrics.qdrantSemanticHits += 1
@@ -287,8 +395,8 @@ export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => 
     }
 }
 
-export const getCachedRagAnswer = async ({ eventId = "all", query }) => {
-    const res = await getCachedRagAnswerWithMeta({ eventId, query })
+export const getCachedRagAnswer = async ({ eventId = "all", query, eventTitle = "" }) => {
+    const res = await getCachedRagAnswerWithMeta({ eventId, query, eventTitle })
     return res?.payload || null
 }
 
@@ -380,7 +488,7 @@ export const getRagCacheStats = async () => {
     return stats
 }
 
-export const setCachedRagAnswer = async ({ eventId = "all", query, payload, ttlSec }) => {
+export const setCachedRagAnswer = async ({ eventId = "all", query, eventTitle = "", payload, ttlSec }) => {
     try {
         if (
             !payload?.answer ||
@@ -409,6 +517,7 @@ export const setCachedRagAnswer = async ({ eventId = "all", query, payload, ttlS
             eventId: scopeId,
             version: ver,
             query,
+            eventTitle,
             ansKey: key,
             payload,
             ttlSec: ttl

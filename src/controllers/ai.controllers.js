@@ -19,6 +19,7 @@ import {
     invalidateEventRagCache,
     isFollowUpQuery,
     recordRagObservabilityEvent,
+    resolveContextualCacheQuery,
     resolveConversationalSmallTalk,
     runWithRagCoalescing,
     sanitizeRagThreadId,
@@ -396,7 +397,31 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         threadHistory.length > 0 && isFollowUpQuery(cleanQuery, { isGlobalScope: cacheScopeId === "all" })
     const activeHistory = useFollowUpContext ? threadHistory : []
 
-    const cacheHitRes = useFollowUpContext ? null : await getCachedRagAnswerWithMeta({ eventId: cacheScopeId, query: cleanQuery })
+    let globalActiveEvents = []
+    if (!scopedEvent && threadHistory.length > 0) {
+        globalActiveEvents = await Event.find({ isPublished: true, isArchived: { $ne: true } })
+            .select("_id title")
+            .lean()
+            .catch(() => [])
+    }
+
+    const contextualResolution = resolveContextualCacheQuery({
+        query: cleanQuery,
+        threadHistory,
+        scopedEvent,
+        activeEvents: globalActiveEvents
+    })
+    const canUseCache = Boolean(contextualResolution.isResolved && contextualResolution.cacheQuery)
+    const resolvedCacheScopeId = contextualResolution.resolvedEventId || cacheScopeId
+    const resolvedCacheTitle = contextualResolution.resolvedEventTitle || scopedEvent?.title || ""
+
+    const cacheHitRes = canUseCache
+        ? await getCachedRagAnswerWithMeta({
+              eventId: resolvedCacheScopeId,
+              query: contextualResolution.cacheQuery,
+              eventTitle: resolvedCacheTitle
+          })
+        : null
     const cachedRag = cacheHitRes?.payload || null
     const cacheSourceTag =
         cacheHitRes?.tier === "l1"
@@ -448,7 +473,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     }
 
     const { shared, result: outcome } = await runWithRagCoalescing(
-        { eventId: cacheScopeId, query: cleanQuery, enabled: !useFollowUpContext },
+        { eventId: resolvedCacheScopeId, query: contextualResolution.cacheQuery, enabled: canUseCache },
         async () => {
             recordRagObservabilityEvent("miss")
             const rpmCheck = await checkAndConsumeLlmRpmSlot()
@@ -492,10 +517,11 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                     if (nodeRagResult) {
                         const { _telemetry, ...clientPayload } = nodeRagResult
                         clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
-                        if (!useFollowUpContext) {
+                        if (canUseCache) {
                             await setCachedRagAnswer({
-                                eventId: "all",
-                                query: cleanQuery,
+                                eventId: resolvedCacheScopeId,
+                                query: contextualResolution.cacheQuery,
+                                eventTitle: resolvedCacheTitle,
                                 payload: { ...clientPayload, model: _telemetry?.model || "" },
                                 ttlSec: 600
                             }).catch(() => {})
@@ -552,10 +578,11 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                     const pTok = Number(pyUsage.prompt_tokens || 0) || estimateTokenCount(cleanQuery)
                     const cTok = Number(pyUsage.completion_tokens || 0) || estimateTokenCount(result?.answer || "")
                     const activePyModel = result?.model || process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b"
-                    if (!useFollowUpContext) {
+                    if (canUseCache) {
                         await setCachedRagAnswer({
                             eventId: String(event._id || eventId),
-                            query: cleanQuery,
+                            query: contextualResolution.cacheQuery,
+                            eventTitle: event.title || resolvedCacheTitle,
                             payload: { ...result, model: activePyModel },
                             ttlSec: 1800
                         }).catch(() => {})
@@ -594,10 +621,11 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                 if (nodeRagResult) {
                     const { _telemetry, ...clientPayload } = nodeRagResult
                     clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
-                    if (!useFollowUpContext) {
+                    if (canUseCache) {
                         await setCachedRagAnswer({
                             eventId: String(event._id || eventId),
-                            query: cleanQuery,
+                            query: contextualResolution.cacheQuery,
+                            eventTitle: event.title || resolvedCacheTitle,
                             payload: { ...clientPayload, model: _telemetry?.model || "" },
                             ttlSec: 1800
                         }).catch(() => {})
@@ -648,7 +676,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
 
     if (outcome?._rpmLimited) {
         const { rpmCheck } = outcome
-        const limitMsg = `AI assistant is experiencing high traffic (${rpmCheck.limit} requests/min limit reached). Please wait ${rpmCheck.retryAfterSec}s and try again.`
+        const limitMsg = "We're facing high traffic right now. Please wait a few minutes and try again."
         logRag({
             answer: limitMsg,
             status: "blocked",

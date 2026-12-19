@@ -2,7 +2,10 @@ import { Router } from "express"
 import QRCode from "qrcode"
 import { getPublicSystemStatus } from "../controllers/adminOps.controllers.js"
 import { submitPublicInquiryHandler } from "../controllers/contactBooking.controllers.js"
+import { submitIssueReport, submitAutoErrorReport } from "../controllers/issueReport.controllers.js"
 import { apiRateLimiter, inquiryRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
+import { blockRestrictedIfLoggedIn } from "../middlewares/auth.middleware.js"
+import { uploadImage } from "../middlewares/multer.middlewares.js"
 import { verifyQrPayload } from "../utils/qr.js"
 import { ApiError } from "../utils/apiHandler.js"
 
@@ -12,6 +15,8 @@ router.get("/status", apiRateLimiter, getPublicSystemStatus)
 router.post("/inquiries", inquiryRateLimiter, submitPublicInquiryHandler)
 router.post("/bookings", inquiryRateLimiter, submitPublicInquiryHandler)
 router.post("/book-call", inquiryRateLimiter, submitPublicInquiryHandler)
+router.post("/issues", blockRestrictedIfLoggedIn, inquiryRateLimiter, uploadImage.single("screenshot"), submitIssueReport)
+router.post("/issues/auto", blockRestrictedIfLoggedIn, apiRateLimiter, submitAutoErrorReport)
 
 router.get("/qr-pass.png", apiRateLimiter, async (req, res, next) => {
     try {
