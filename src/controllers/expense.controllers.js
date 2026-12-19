@@ -11,6 +11,7 @@ import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { isSameCollege } from "../utils/accessControl.js"
 import { deleteCache, deleteCachePattern } from "../utils/redis.helpers.js"
+import { invalidateCollegeAnalyticsCaches } from "./analytics.controllers.js"
 
 export const submitExpenseClaim = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -153,7 +154,10 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         console.error("OCR queue dispatch skipped:", queueErr?.message)
     }
 
-    await deleteCache(`analytics:event:${eventId}`).catch(() => {})
+    await Promise.all([
+        deleteCache(`analytics:event:${eventId}`),
+        invalidateCollegeAnalyticsCaches(event.collegename, eventId)
+    ]).catch(() => {})
 
     return res.status(201).json(
         new ApiResponse(201, expense, "Expense claim submitted and queued for OCR processing")
@@ -434,7 +438,7 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
     await Promise.all([
         deleteCache(`event:${event._id}`),
         deleteCache(`events:${event.collegename}`),
-        deleteCache(`analytics:event:${event._id}`),
+        invalidateCollegeAnalyticsCaches(event.collegename, event._id),
         deleteCachePattern("events:*")
     ]).catch(() => {})
 

@@ -38,14 +38,14 @@ router.route("/")
 
 router.route("/:id")
     .get(getEventById)
-    .put(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, eventUploadFields, updateEvent)
-    .delete(verifyJWT, blockRestricted, deleteEvent)
+    .put(verifyJWT, blockRestricted, authorizeRoles("faculty", "admin"), checkUploadSwitch, uploadRateLimiter, eventUploadFields, updateEvent)
+    .delete(verifyJWT, blockRestricted, authorizeRoles("faculty", "admin"), deleteEvent)
 
 router.route("/:id/export")
     .get(verifyJWT, analyticsRateLimiter, exportEventData)
 
 router.route("/:id/load-event-data")
-    .post(verifyJWT, authorizeRoles("faculty", "principal", "admin", "student"), analyticsRateLimiter, loadEventDataToRedis)
+    .post(verifyJWT, authorizeRoles("faculty", "admin", "student"), analyticsRateLimiter, loadEventDataToRedis)
 
 router.route("/:id/event-day-data")
     .get(verifyJWT, getEventDayData)

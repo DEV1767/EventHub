@@ -13,6 +13,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from langchain_groq import ChatGroq
+from groq_keys import build_chat_groq_with_key_fallbacks
 from langchain_core.messages import SystemMessage, HumanMessage
 
 try:
@@ -61,7 +62,7 @@ class GuardrailEngine:
     }
 
     def __init__(self, model_name: str = "openai/gpt-oss-safeguard-20b", max_tokens: int = 150):
-        self.judge_llm = ChatGroq(
+        self.judge_llm = build_chat_groq_with_key_fallbacks(
             model=model_name,
             temperature=0.0,
             max_tokens=max_tokens,

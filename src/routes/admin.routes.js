@@ -229,7 +229,7 @@ router.post("/:type/:id/restore", adminAuth, adminSessionRateLimiter, restoreAdm
 router.delete("/:type/:id/purge", adminAuth, adminSessionRateLimiter, requireStepUpForRecordOp("purge"), purgeAdminRecord)
 
 // Dev-only self-test routes
-if (process.env.NODE_ENV !== "production") {
+if (process.env.NODE_ENV === "development" && !process.env.RENDER && !process.env.VERCEL) {
     router.post(
         "/_selftest/dangerous",
         adminAuth,

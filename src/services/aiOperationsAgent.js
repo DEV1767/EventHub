@@ -2,6 +2,7 @@ import Event from "../models/event.models.js"
 import Team from "../models/team.models.js"
 import Expense from "../models/expense.models.js"
 import mongoose from "mongoose"
+import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 
 /**
  * Deterministic Mongoose Query Tools for Operations Agent (PRD 3.2, 7.2, FR-10)
@@ -12,13 +13,15 @@ async function toSafeObjectId(eventId) {
     if (mongoose.isValidObjectId(eventId)) {
         return new mongoose.Types.ObjectId(eventId)
     }
-    const clean = String(eventId || "").replace(/[-_]/g, " ").trim()
-    const found = await Event.findOne({
-        $or: [
-            { title: { $regex: new RegExp(clean, "i") } },
-            { title: { $regex: /hack/i } }
-        ]
-    }) || await Event.findOne()
+    const clean = escapeRegex(String(eventId || "").replace(/[-_]/g, " ").trim())
+    const found = clean
+        ? (await Event.findOne({
+            $or: [
+                { title: { $regex: new RegExp(clean, "i") } },
+                { title: { $regex: /hack/i } }
+            ]
+        }) || await Event.findOne())
+        : await Event.findOne()
     return found ? found._id : null
 }
 

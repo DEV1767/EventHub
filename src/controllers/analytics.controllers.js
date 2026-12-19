@@ -5,8 +5,31 @@ import Expense from "../models/expense.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
-import { getCache, setCache } from "../utils/redis.helpers.js"
+import { getCache, setCache, deleteCache, deleteCachePattern } from "../utils/redis.helpers.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
+
+export const invalidateCollegeAnalyticsCaches = async (collegename, eventId = null) => {
+    try {
+        const college = String(collegename || "").toLowerCase().trim()
+        const ops = []
+        if (college) {
+            ops.push(
+                deleteCache(`analytics:overview:${college}`),
+                deleteCache(`analytics:departments:${college}`),
+                deleteCachePattern(`analytics:ledger:${college}:*`)
+            )
+        }
+        if (eventId) {
+            ops.push(
+                deleteCache(`analytics:event:${eventId}`),
+                deleteCache(`analytics:event:meta:${eventId}`)
+            )
+        }
+        await Promise.all(ops)
+    } catch {
+        // Non-fatal cache invalidation
+    }
+}
 
 export const getFestOverviewStats = asyncHandler(async (req, res) => {
     const collegename = req.user.collegename?.toLowerCase().trim()

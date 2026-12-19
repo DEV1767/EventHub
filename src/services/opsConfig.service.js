@@ -27,6 +27,7 @@ export const DEFAULT_RATE_LIMITS = {
 export const DEFAULT_SWITCHES = {
     maintenance: false,
     maintenanceMessage: "",
+    maintenanceUntil: null,
     razorpayEnabled: true,
     aiEnabled: true,
     uploadsEnabled: true,
@@ -153,9 +154,13 @@ export const getOpsSnapshot = async (forceRefresh = false) => {
         const activeServerLoad =
             rawSwitches.serverLoadEnabled === "true" && (!validLoadUntil || validLoadUntil > now)
 
+        const rawMaintUntil = rawSwitches.maintenanceUntil ? Number(rawSwitches.maintenanceUntil) : null
+        const validMaintUntil = Number.isFinite(rawMaintUntil) && rawMaintUntil > 0 ? rawMaintUntil : null
+
         const switches = {
             maintenance: rawSwitches.maintenance === "true",
             maintenanceMessage: rawSwitches.maintenanceMessage || "",
+            maintenanceUntil: validMaintUntil,
             razorpayEnabled: rawSwitches.razorpayEnabled !== "false",
             aiEnabled: rawSwitches.aiEnabled !== "false",
             uploadsEnabled: rawSwitches.uploadsEnabled !== "false",

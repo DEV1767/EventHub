@@ -22,6 +22,7 @@ import { invalidateAuthUserCache } from "../middlewares/auth.middleware.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
+import { invalidateCollegeAnalyticsCaches } from "./analytics.controllers.js"
 import { isSameCollege, assertPptReviewAccess, assertEventAccess } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl, sanitizeOptionalGoogleDriveUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
@@ -669,7 +670,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
     if (redisClient.isOpen) {
         Promise.all([
             redisClient.incr(`teams:ver:${eventId}`),
-            redisClient.del([`analytics:event:${eventId}`, `analytics:event:meta:${eventId}`])
+            invalidateCollegeAnalyticsCaches(event.collegename, eventId)
         ]).catch(() => {})
     }
 
@@ -989,7 +990,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     if (redisClient.isOpen) {
         Promise.all([
             redisClient.incr(`teams:ver:${event._id}`),
-            redisClient.del([`analytics:event:${event._id}`, `analytics:event:meta:${event._id}`])
+            invalidateCollegeAnalyticsCaches(event.collegename, event._id)
         ]).catch(() => {})
     }
 
@@ -1486,7 +1487,7 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
     if (redisClient.isOpen) {
         Promise.all([
             redisClient.incr(`teams:ver:${event._id}`),
-            redisClient.del([`analytics:event:${event._id}`, `analytics:event:meta:${event._id}`])
+            invalidateCollegeAnalyticsCaches(event.collegename, event._id)
         ]).catch(() => {})
     }
 

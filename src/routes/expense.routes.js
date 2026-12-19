@@ -24,16 +24,16 @@ router.route("/events/:eventId/expenses")
     .get(verifyJWT, getEventExpenses)
 
 router.route("/approver-queue")
-    .get(verifyJWT, authorizeRoles("faculty", "principal", "admin"), getApproverQueue)
+    .get(verifyJWT, authorizeRoles("faculty", "admin"), getApproverQueue)
 
 router.route("/:expenseId")
     .get(verifyJWT, getExpenseById)
 
 router.route("/:expenseId/decision")
-    .patch(verifyJWT, blockRestricted, authorizeRoles("faculty", "principal", "admin"), approveOrRejectExpense)
+    .patch(verifyJWT, blockRestricted, authorizeRoles("faculty", "admin"), approveOrRejectExpense)
 
 router.route("/:expenseId/settle")
-    .patch(verifyJWT, blockRestricted, authorizeRoles("faculty", "principal", "admin"), paymentRateLimiter, settleExpensePayment)
+    .patch(verifyJWT, blockRestricted, authorizeRoles("faculty", "admin"), paymentRateLimiter, settleExpensePayment)
 
 router.route("/:expenseId/ocr")
     .patch(verifyInternalSignatureOrAdmin, updateExpenseOcrData)

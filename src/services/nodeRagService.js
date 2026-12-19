@@ -6,6 +6,7 @@ import { recordGroqRateLimitHeaders } from "./aiTelemetry.service.js"
 import { normalizeAiBaseUrl } from "../utils/aiClient.js"
 import { dedupeKnowledgeDocuments, dedupeKnowledgeNotices } from "../utils/knowledgeDedupe.js"
 import {
+    cleanupOutdatedQdrantSemanticVectors,
     findSemanticCachedAnswer,
     getSemanticCacheStats,
     invalidateLocalSemanticCache,
@@ -158,6 +159,24 @@ const L1_RAG_MAX_ENTRIES = 500
 const l1RagCache = new Map()
 const inFlightRagQueries = new Map()
 
+const ragCacheMetrics = {
+    l1Hits: 0,
+    redisNormalizedHits: 0,
+    conceptSemanticHits: 0,
+    qdrantSemanticHits: 0,
+    misses: 0,
+    llmCalls: 0,
+    rateLimited429: 0,
+    lookupErrors: 0
+}
+
+export const recordRagObservabilityEvent = (event) => {
+    if (event === "miss") ragCacheMetrics.misses += 1
+    else if (event === "llm") ragCacheMetrics.llmCalls += 1
+    else if (event === "429") ragCacheMetrics.rateLimited429 += 1
+    else if (event === "error") ragCacheMetrics.lookupErrors += 1
+}
+
 const setL1Entry = (key, payload) => {
     if (l1RagCache.size >= L1_RAG_MAX_ENTRIES) {
         const oldestKey = l1RagCache.keys().next().value
@@ -233,7 +252,10 @@ export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => 
         }
         const key = await getRagCacheKey(scopeId, query)
         const l1Hit = getL1Entry(key)
-        if (l1Hit) return { payload: l1Hit, tier: "l1" }
+        if (l1Hit) {
+            ragCacheMetrics.l1Hits += 1
+            return { payload: l1Hit, tier: "l1" }
+        }
         if (redisClient.isOpen) {
             const raw = await redisClient.get(key)
             if (raw) {
@@ -241,6 +263,7 @@ export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => 
                 if (parsed?.answer) {
                     setL1Entry(key, parsed)
                 }
+                ragCacheMetrics.redisNormalizedHits += 1
                 return { payload: parsed, tier: "redis" }
             }
         }
@@ -248,6 +271,8 @@ export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => 
         const semanticHit = await findSemanticCachedAnswer({ eventId: scopeId, version: ver, query })
         if (semanticHit?.payload?.answer) {
             setL1Entry(key, semanticHit.payload)
+            if (semanticHit.backend === "qdrant-vector") ragCacheMetrics.qdrantSemanticHits += 1
+            else ragCacheMetrics.conceptSemanticHits += 1
             return {
                 payload: semanticHit.payload,
                 tier: "semantic",
@@ -257,6 +282,7 @@ export const getCachedRagAnswerWithMeta = async ({ eventId = "all", query }) => 
         }
         return null
     } catch {
+        ragCacheMetrics.lookupErrors += 1
         return null
     }
 }
@@ -277,7 +303,21 @@ export const getRagCacheStats = async () => {
         }
     }
 
+    const totalHits =
+        ragCacheMetrics.l1Hits +
+        ragCacheMetrics.redisNormalizedHits +
+        ragCacheMetrics.conceptSemanticHits +
+        ragCacheMetrics.qdrantSemanticHits
+    const cacheDenominator = totalHits + ragCacheMetrics.misses
+    const totalAttemptsWith429 = cacheDenominator + ragCacheMetrics.rateLimited429
+
     const stats = {
+        observability: {
+            ...ragCacheMetrics,
+            totalHits,
+            hitRateOnCacheLookups: cacheDenominator > 0 ? Number(((totalHits / cacheDenominator) * 100).toFixed(2)) : 0,
+            hitRateIncluding429: totalAttemptsWith429 > 0 ? Number(((totalHits / totalAttemptsWith429) * 100).toFixed(2)) : 0
+        },
         l1: {
             entries: l1ActiveCount,
             maxEntries: L1_RAG_MAX_ENTRIES,
@@ -411,12 +451,23 @@ export const invalidateEventRagCache = async (eventId) => {
         invalidateLocalSemanticCache(eventId)
         await ConnectRedis().catch(() => {})
         if (!redisClient.isOpen) return
+        const hasEventScope = Boolean(eventId && String(eventId) !== "all")
         const multi = redisClient.multi()
-        if (eventId && String(eventId) !== "all") {
+        if (hasEventScope) {
             multi.incr(`${RAG_VERSION_PREFIX}${String(eventId)}`)
         }
         multi.incr(`${RAG_VERSION_PREFIX}all`)
-        await multi.exec()
+        const results = await multi.exec()
+
+        if (Array.isArray(results)) {
+            if (hasEventScope && results[0] !== undefined) {
+                cleanupOutdatedQdrantSemanticVectors({ eventId: String(eventId), currentVersion: results[0] }).catch(() => {})
+            }
+            const allVer = hasEventScope ? results[1] : results[0]
+            if (allVer !== undefined) {
+                cleanupOutdatedQdrantSemanticVectors({ eventId: "all", currentVersion: allVer }).catch(() => {})
+            }
+        }
     } catch {
         // Cache invalidation is best-effort
     }
@@ -428,7 +479,7 @@ export const checkRagInfrastructureHealth = async () => {
         redisConnected: cacheStats.redis.connected,
         cachedAnswerCount: cacheStats.redis.entries,
         cache: cacheStats,
-        groqConfigured: Boolean((process.env.GROQ_API_KEY || "").trim()),
+        groqConfigured: getGroqApiKeys().length > 0,
         primaryModel: (process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b").trim(),
         fallbackModels: [
             (process.env.GROQ_FALLBACK_MODEL || "openai/gpt-oss-120b").trim(),
@@ -694,6 +745,25 @@ const fetchQdrantChunks = async (eventId, query) => {
     }
 }
 
+export const getGroqApiKeys = () => {
+    const keys = []
+    const seen = new Set()
+    const add = (raw) => {
+        const clean = String(raw || "").trim()
+        if (!clean || seen.has(clean)) return
+        seen.add(clean)
+        keys.push(clean)
+    }
+    add(process.env.GROQ_API_KEY)
+    for (let i = 2; i <= 5; i++) {
+        add(process.env[`GROQ_API_KEY_${i}`])
+    }
+    for (const extra of String(process.env.GROQ_API_KEYS || "").split(",")) {
+        add(extra)
+    }
+    return keys
+}
+
 /**
  * Generates an LLM-backed RAG response directly from Node using MongoDB + Qdrant REST + Groq API
  * when the separate Python AI service is not running (e.g. single-service Render Free hosting).
@@ -742,8 +812,8 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db,
             }
         }
     }
-    const groqKey = (process.env.GROQ_API_KEY || "").trim()
-    if (!groqKey) {
+    const groqKeys = getGroqApiKeys()
+    if (groqKeys.length === 0) {
         return null
     }
 
@@ -876,60 +946,69 @@ export const generateNodeRagAnswer = async ({ event, eventsList = [], query, db,
 
         for (const candidateModel of candidateModels) {
             activeModel = candidateModel
-            const llmSpan = trace.startChild({
-                name: candidateModel,
-                runType: "llm",
-                inputs: { messages: llmMessages },
-                metadata: { ls_provider: "groq", ls_model_name: candidateModel, isFallback: candidateModel !== primaryModel }
-            })
-
-            try {
-                const payloadBody = {
-                    model: candidateModel,
-                    temperature: 0.1,
-                    max_tokens: 1024,
-                    messages: llmMessages
-                }
-                if (/gpt-oss|qwen|deepseek/i.test(candidateModel)) {
-                    payloadBody.reasoning_effort = "low"
-                }
-
-                const response = await timed("gemini", () => fetch("https://api.groq.com/openai/v1/chat/completions", {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        Authorization: `Bearer ${groqKey}`
-                    },
-                    body: JSON.stringify(payloadBody),
-                    signal: AbortSignal.timeout(12000)
-                }))
-
-                if (!response.ok) {
-                    const errBody = await response.text()
-                    throw new Error(`Groq API error (${response.status}): ${errBody}`)
-                }
-
-                recordGroqRateLimitHeaders(response.headers, candidateModel).catch(() => {})
-                const completion = await response.json()
-                const answerText = completion?.choices?.[0]?.message?.content?.trim() || ""
-                const tokenUsage = completion?.usage || {}
-                llmSpan.finish({
-                    outputs: { answer: answerText },
-                    extra: completion?.usage ? { metadata: { token_usage: completion.usage } } : null
+            for (let keyIdx = 0; keyIdx < groqKeys.length; keyIdx++) {
+                const currentGroqKey = groqKeys[keyIdx]
+                const llmSpan = trace.startChild({
+                    name: candidateModel,
+                    runType: "llm",
+                    inputs: { messages: llmMessages },
+                    metadata: {
+                        ls_provider: "groq",
+                        ls_model_name: candidateModel,
+                        isFallback: candidateModel !== primaryModel || keyIdx > 0,
+                        keySlot: keyIdx + 1
+                    }
                 })
 
-                if (!answerText) {
-                    throw new Error(`Empty response from Groq model '${candidateModel}'`)
-                }
+                try {
+                    const payloadBody = {
+                        model: candidateModel,
+                        temperature: 0.1,
+                        max_tokens: 1024,
+                        messages: llmMessages
+                    }
+                    if (/gpt-oss|qwen|deepseek/i.test(candidateModel)) {
+                        payloadBody.reasoning_effort = "low"
+                    }
 
-                rawAnswer = answerText
-                usage = tokenUsage
-                break
-            } catch (candidateErr) {
-                lastModelError = candidateErr
-                llmSpan.finish({ error: candidateErr?.message || "Groq call failed" })
-                console.warn(`[RAG_LLM] Model '${candidateModel}' failed: ${candidateErr?.message}`)
+                    const response = await timed("gemini", () => fetch("https://api.groq.com/openai/v1/chat/completions", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            Authorization: `Bearer ${currentGroqKey}`
+                        },
+                        body: JSON.stringify(payloadBody),
+                        signal: AbortSignal.timeout(12000)
+                    }))
+
+                    if (!response.ok) {
+                        const errBody = await response.text()
+                        throw new Error(`Groq API error (${response.status}): ${errBody}`)
+                    }
+
+                    recordGroqRateLimitHeaders(response.headers, candidateModel).catch(() => {})
+                    const completion = await response.json()
+                    const answerText = completion?.choices?.[0]?.message?.content?.trim() || ""
+                    const tokenUsage = completion?.usage || {}
+                    llmSpan.finish({
+                        outputs: { answer: answerText },
+                        extra: completion?.usage ? { metadata: { token_usage: completion.usage } } : null
+                    })
+
+                    if (!answerText) {
+                        throw new Error(`Empty response from Groq model '${candidateModel}'`)
+                    }
+
+                    rawAnswer = answerText
+                    usage = tokenUsage
+                    break
+                } catch (candidateErr) {
+                    lastModelError = candidateErr
+                    llmSpan.finish({ error: candidateErr?.message || "Groq call failed" })
+                    console.warn(`[RAG_LLM] Model '${candidateModel}' (key #${keyIdx + 1}) failed: ${candidateErr?.message}`)
+                }
             }
+            if (rawAnswer) break
         }
 
         if (!rawAnswer) {

@@ -274,6 +274,15 @@ const ensureQdrantSemanticCollection = async () => {
 }
 
 const setL1SemanticScope = (idxKey, list) => {
+    const verMarker = idxKey.indexOf(":v")
+    if (verMarker > 0) {
+        const scopePrefix = idxKey.slice(0, verMarker + 2)
+        for (const k of l1SemanticIndex.keys()) {
+            if (k.startsWith(scopePrefix) && k !== idxKey) {
+                l1SemanticIndex.delete(k)
+            }
+        }
+    }
     if (!l1SemanticIndex.has(idxKey) && l1SemanticIndex.size >= MAX_SEMANTIC_SCOPES) {
         const oldestKey = l1SemanticIndex.keys().next().value
         if (oldestKey) l1SemanticIndex.delete(oldestKey)
@@ -459,6 +468,28 @@ export const storeSemanticCachedAnswer = async ({ eventId = "all", version = "0"
                 signal: AbortSignal.timeout(2500)
             }).catch(() => {})
         }).catch(() => {})
+    }
+}
+
+export const cleanupOutdatedQdrantSemanticVectors = async ({ eventId = "all", currentVersion }) => {
+    if (currentVersion === undefined || currentVersion === null) return false
+    const qd = getQdrantEnv()
+    if (!qd.configured) return false
+    try {
+        const res = await fetch(`${qd.url}/collections/${SEMANTIC_QDRANT_COLLECTION}/points/delete?wait=false`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "api-key": qd.apiKey },
+            body: JSON.stringify({
+                filter: {
+                    must: [{ key: "event_id", match: { value: String(eventId || "all") } }],
+                    must_not: [{ key: "cache_version", match: { value: String(currentVersion) } }]
+                }
+            }),
+            signal: AbortSignal.timeout(3000)
+        })
+        return res.ok
+    } catch {
+        return false
     }
 }
 

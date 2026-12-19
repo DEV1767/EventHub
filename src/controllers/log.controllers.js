@@ -3,6 +3,7 @@ import AuditLog from "../models/auditLog.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { getCache, setCache } from "../utils/redis.helpers.js"
+import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 
 export const getLogDashboardStats = asyncHandler(async (req, res) => {
     const cacheKey = "admin:logs:dashboard"
@@ -266,7 +267,7 @@ export const getSystemLogs = asyncHandler(async (req, res) => {
     }
 
     if (search) {
-        const searchRegex = { $regex: search.trim(), $options: "i" }
+        const searchRegex = { $regex: escapeRegex(search.trim()), $options: "i" }
         filter.$or = [
             { url: searchRegex },
             { errorMessage: searchRegex },

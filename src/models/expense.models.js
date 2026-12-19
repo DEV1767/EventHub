@@ -33,7 +33,7 @@ const ExpenseSchema = new mongoose.Schema({
     },
     assignedApproverRole: {
         type: String,
-        enum: ["faculty", "principal"],
+        enum: ["faculty"],
         default: "faculty",
         required: true
     },

@@ -8,12 +8,12 @@ const objectIdRegex = /^[0-9a-fA-F]{24}$/
 
 export const SendOtpSchema = joi.object({
     email: joi.string().trim().lowercase().email().required()
-})
+}).unknown(false)
 
 export const VerifyOtpSchema = joi.object({
     email: joi.string().trim().lowercase().email().required(),
     otp: joi.string().trim().length(6).pattern(/^[0-9]{6}$/).required()
-})
+}).unknown(false)
 
 export const RegisterUserSchema = joi.object({
     name: joi.string().trim().min(2).max(50).required(),
@@ -24,7 +24,7 @@ export const RegisterUserSchema = joi.object({
     role: joi.string().valid("student", "faculty").default("student"),
     department: joi.string().trim().max(50).allow("").optional(),
     otp: joi.string().trim().length(6).pattern(/^[0-9]{6}$/).required()
-})
+}).unknown(false)
 
 export const CreateStaffUserSchema = joi.object({
     name: joi.string().trim().min(2).max(50).required(),
@@ -32,39 +32,39 @@ export const CreateStaffUserSchema = joi.object({
     phonenumber: joi.string().trim().pattern(phoneRegex).required(),
     collegename: joi.string().min(2).max(100).trim().lowercase().required(),
     password: joi.string().trim().min(6).max(64).required(),
-    role: joi.string().valid("faculty", "principal", "admin").required(),
+    role: joi.string().valid("faculty").default("faculty"),
     department: joi.string().trim().max(50).allow("").optional()
-})
+}).unknown(false)
 
 export const LoginUserSchema = joi.object({
     email: joi.string().trim().lowercase().email().required(),
     password: joi.string().required()
-})
+}).unknown(false)
 
 export const UpdateUserProfileSchema = joi.object({
     name: joi.string().trim().min(2).max(50),
     department: joi.string().trim().max(50).allow(""),
     phonenumber: joi.string().trim().pattern(phoneRegex)
-}).min(1)
+}).min(1).unknown(false)
 
 export const changePasswordSchema = joi.object({
     oldPassword: joi.string().required(),
     newPassword: joi.string().trim().min(6).max(64).invalid(joi.ref("oldPassword")).required()
-})
+}).unknown(false)
 
 export const forgotPasswordSchema = joi.object({
     email: joi.string().trim().lowercase().email().required()
-})
+}).unknown(false)
 
 export const resetPasswordSchema = joi.object({
     password: joi.string().min(6).max(64).required()
-})
+}).unknown(false)
 
 export const resetPasswordOtpSchema = joi.object({
     email: joi.string().trim().lowercase().email().required(),
     otp: joi.string().trim().length(6).pattern(/^\d{6}$/).required(),
     password: joi.string().min(6).max(64).required()
-})
+}).unknown(false)
 
 export const coordinatorOnboardSchema = joi.object({
     eventId: joi.string().trim().pattern(objectIdRegex).required(),
@@ -75,8 +75,8 @@ export const coordinatorOnboardSchema = joi.object({
         ifscCode: joi.string().trim().uppercase().pattern(ifscRegex).required(),
         bankName: joi.string().trim().min(2).max(100).required(),
         upiId: joi.string().trim().lowercase().pattern(upiRegex).allow("").optional()
-    }).required()
-})
+    }).unknown(false).required()
+}).unknown(false)
 
 export const createEventSchema = joi.object({
     title: joi.string().trim().min(3).max(100).required(),
@@ -117,7 +117,7 @@ export const createEventSchema = joi.object({
 
     minTeamSize: joi.when("participationType", {
         is: "Team",
-        then: joi.number().integer().min(2).required(),
+        then: joi.number().integer().min(2).max(50).required(),
         otherwise: joi.forbidden()
     }),
 
@@ -125,6 +125,7 @@ export const createEventSchema = joi.object({
         is: "Team",
         then: joi.number().integer()
             .min(joi.ref("minTeamSize"))
+            .max(50)
             .required(),
         otherwise: joi.forbidden()
     }),

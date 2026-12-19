@@ -42,7 +42,7 @@ const Userschema = new mongoose.Schema({
 
     role: {
         type: String,
-        enum: ["student", "faculty", "principal", "admin"],
+        enum: ["student", "faculty", "admin"],
         default: "student",
         required: true
     },
@@ -244,6 +244,10 @@ const Userschema = new mongoose.Schema({
     },
     reviewedBy: {
         type: mongoose.Schema.Types.ObjectId,
+        default: null
+    },
+    tokensValidAfter: {
+        type: Date,
         default: null
     },
     refreshToken: {

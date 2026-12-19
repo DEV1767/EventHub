@@ -14,6 +14,7 @@ import { createEventSchema } from "../validators/joi.validators.js"
 import { uploadPdfToVectorStore, syncEventToVectorStore } from "../utils/aiClient.js"
 import { findEventSafely } from "./ai.controllers.js"
 import { invalidateEventRagCache } from "../services/nodeRagService.js"
+import { invalidateCollegeAnalyticsCaches } from "./analytics.controllers.js"
 import { invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
 import { assertEventAccess, isSameCollege } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
@@ -553,6 +554,7 @@ export const createEvent = asyncHandler(async (req, res) => {
     await deleteCache(`events:${req.user.collegename}`)
     await deleteCachePattern("events:*")
     invalidateEventRagCache(event._id).catch(() => {})
+    invalidateCollegeAnalyticsCaches(event.collegename, event._id).catch(() => {})
     syncEventToVectorStore(event).catch(err => console.error("AI Sync Error on createEvent:", err.message))
 
     return res.status(201).json(
@@ -1008,6 +1010,7 @@ export const updateEvent = asyncHandler(async (req, res) => {
     await deleteCache(`events:${event.collegename}`)
     await deleteCachePattern("events:*")
     invalidateEventRagCache(event._id).catch(() => {})
+    invalidateCollegeAnalyticsCaches(event.collegename, event._id).catch(() => {})
     syncEventToVectorStore(event).catch(err => console.error("AI Sync Error on updateEvent:", err.message))
 
     let responseMessage = "Event updated successfully"
@@ -1583,6 +1586,7 @@ export const deleteEvent = asyncHandler(async (req, res) => {
         invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     ])
     invalidateEventRagCache(id).catch(() => {})
+    invalidateCollegeAnalyticsCaches(event.collegename, id).catch(() => {})
 
     return res.status(200).json(
         new ApiResponse(

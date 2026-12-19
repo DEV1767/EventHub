@@ -194,6 +194,39 @@ export const verifyWalletRecharge = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid recharge amount on Razorpay order")
     }
 
+    // Claim the unique razorpayPaymentId BEFORE incrementing walletBalance to block concurrent double-credit races
+    let tx
+    try {
+        tx = await WalletTransaction.create({
+            userId: req.user._id,
+            type: "credit",
+            amount: creditedAmount,
+            balanceAfter: 0,
+            paymentMethod: "razorpay",
+            razorpayOrderId: String(razorpayOrderId).trim(),
+            razorpayPaymentId: cleanPaymentId,
+            description: `Wallet recharge of ₹${creditedAmount} via Razorpay`,
+            status: "pending"
+        })
+    } catch (dupErr) {
+        if (dupErr?.code === 11000) {
+            const existing = await WalletTransaction.findOne({ razorpayPaymentId: cleanPaymentId }).lean()
+            const currentUser = await User.findById(req.user._id).select("walletBalance").lean()
+            return res.status(200).json(
+                new ApiResponse(
+                    200,
+                    {
+                        walletBalance: roundCurrency(currentUser?.walletBalance || 0),
+                        transaction: existing || null,
+                        alreadyProcessed: true
+                    },
+                    "Wallet recharge already credited"
+                )
+            )
+        }
+        throw dupErr
+    }
+
     const updatedUser = await User.findByIdAndUpdate(
         req.user._id,
         { $inc: { walletBalance: creditedAmount } },
@@ -201,21 +234,14 @@ export const verifyWalletRecharge = asyncHandler(async (req, res) => {
     ).select("walletBalance")
 
     if (!updatedUser) {
+        await WalletTransaction.deleteOne({ _id: tx._id }).catch(() => {})
         throw new ApiError(404, "User account not found")
     }
 
     const newBalance = roundCurrency(updatedUser.walletBalance)
-    const tx = await WalletTransaction.create({
-        userId: req.user._id,
-        type: "credit",
-        amount: creditedAmount,
-        balanceAfter: newBalance,
-        paymentMethod: "razorpay",
-        razorpayOrderId: String(razorpayOrderId).trim(),
-        razorpayPaymentId: cleanPaymentId,
-        description: `Wallet recharge of ₹${creditedAmount} via Razorpay`,
-        status: "completed"
-    })
+    tx.balanceAfter = newBalance
+    tx.status = "completed"
+    await tx.save()
 
     return res.status(200).json(
         new ApiResponse(

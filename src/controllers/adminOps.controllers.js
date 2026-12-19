@@ -25,7 +25,7 @@ import {
 } from "../services/opsConfig.service.js"
 import { clearUserCache, generateStatusRef, setUserBlockInRedis } from "../services/adminManagement.service.js"
 import { getAdminCache, setAdminCache, invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
-import { clearServerLoadMetrics, getServerLoadOverview } from "../services/serverLoad.service.js"
+import { clearServerLoadMetrics, getPublicOverloadSignal, getServerLoadOverview } from "../services/serverLoad.service.js"
 
 const getUtcDayKey = (d = new Date()) =>
     `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`
@@ -46,7 +46,9 @@ export const getPublicSystemStatus = asyncHandler(async (req, res) => {
                 aiEnabled: snapshot.switches.aiEnabled,
                 uploadsEnabled: snapshot.switches.uploadsEnabled,
                 pausedEventIds: snapshot.switches.pausedEventIds,
-                message: snapshot.switches.maintenanceMessage || ""
+                message: snapshot.switches.maintenanceMessage || "",
+                maintenanceUntil: snapshot.switches.maintenanceUntil || null,
+                highTraffic: getPublicOverloadSignal().highTraffic
             },
             "System status fetched"
         )
@@ -387,6 +389,7 @@ export const toggleSwitchesHandler = asyncHandler(async (req, res) => {
     const {
         maintenance,
         maintenanceMessage,
+        maintenanceUntil,
         razorpayEnabled,
         aiEnabled,
         uploadsEnabled,
@@ -411,6 +414,16 @@ export const toggleSwitchesHandler = asyncHandler(async (req, res) => {
             const updates = {}
             if (typeof maintenance === "boolean") updates.maintenance = String(maintenance)
             if (typeof maintenanceMessage === "string") updates.maintenanceMessage = maintenanceMessage
+            if (maintenanceUntil === null || maintenanceUntil === "") {
+                updates.maintenanceUntil = ""
+            } else if (maintenanceUntil !== undefined) {
+                const ts = typeof maintenanceUntil === "number"
+                    ? maintenanceUntil
+                    : Date.parse(String(maintenanceUntil))
+                if (Number.isFinite(ts) && ts > 0) {
+                    updates.maintenanceUntil = String(ts)
+                }
+            }
             if (typeof razorpayEnabled === "boolean") updates.razorpayEnabled = String(razorpayEnabled)
             if (typeof aiEnabled === "boolean") updates.aiEnabled = String(aiEnabled)
             if (typeof uploadsEnabled === "boolean") updates.uploadsEnabled = String(uploadsEnabled)

@@ -40,7 +40,7 @@ router.get("/qr-pass.png", apiRateLimiter, async (req, res, next) => {
     }
 })
 
-if (process.env.NODE_ENV !== "production") {
+if (process.env.NODE_ENV === "development" && !process.env.RENDER && !process.env.VERCEL) {
     router.get("/_test-500", () => {
         throw new ApiError(500, "Intentional dev 500 error for alert testing")
     })

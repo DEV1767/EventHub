@@ -81,7 +81,7 @@ const PATCH_SCHEMAS = {
         name: Joi.string().trim().min(2).max(120),
         collegename: Joi.string().trim().min(2).max(120),
         department: Joi.string().trim().allow("").max(100),
-        role: Joi.string().valid("student", "faculty", "principal", "admin"),
+        role: Joi.string().valid("student", "faculty", "admin"),
         isVerified: Joi.boolean(),
         updatedAt: Joi.date().required(),
         reason: Joi.string().trim().allow("")
@@ -364,21 +364,12 @@ export const getAdminRecordImpact = asyncHandler(async (req, res) => {
 })
 
 export const patchAdminRecord = asyncHandler(async (req, res) => {
-    const typeKey = String(req.params.type || "").toLowerCase()
+    const { type, id } = req.params
+    const typeKey = String(type || "").toLowerCase()
     const { Model, targetType } = resolveTypeMeta(typeKey)
-    const { id } = req.params
 
     if (!mongoose.isValidObjectId(id)) {
         throw new ApiError(400, "Invalid record ID")
-    }
-
-    const forceRefresh = req.query.refresh === "true"
-    const cacheKey = `admin:cache:mgmt:detail:${typeKey}:${id}`
-    if (!forceRefresh) {
-        const cached = await getAdminCache(cacheKey)
-        if (cached) {
-            return res.status(200).json(new ApiResponse(200, cached, "Record detail fetched"))
-        }
     }
 
     const { error, value } = PATCH_SCHEMAS[typeKey].validate(req.body)
@@ -831,6 +822,7 @@ const changeUserStatusHandler = (targetStatus) =>
                 user.statusRef = ref
                 if (targetStatus === "suspended") {
                     user.refreshToken = undefined
+                    user.tokensValidAfter = new Date()
                 }
 
                 await user.save({ validateBeforeSave: false })
@@ -865,7 +857,7 @@ export const forceLogoutUser = asyncHandler(async (req, res) => {
         perform: async () => {
             const updated = await User.findByIdAndUpdate(
                 id,
-                { $unset: { refreshToken: 1 } },
+                { $unset: { refreshToken: 1 }, $set: { tokensValidAfter: new Date() } },
                 { new: true }
             ).lean()
             if (!updated) throw new ApiError(404, "User not found")
@@ -1382,7 +1374,7 @@ export const getWalletRazorpayMonitorHandler = asyncHandler(async (req, res) => 
                 : {
                     $or: [
                         { walletBalance: { $gt: 0 } },
-                        { role: { $in: ["faculty", "principal"] } },
+                        { role: "faculty" },
                         { "subscription.isFreeOverride": true },
                         { "subscription.plan": { $in: ["free_forever", "pro_monthly", "campus_annual"] } }
                     ]

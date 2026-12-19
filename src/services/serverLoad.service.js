@@ -18,6 +18,62 @@ const RPM_TTL_SEC = 15 * 60
 
 let activeRequests = 0
 
+// Lightweight fixed-size ring buffer for rolling 60s latency & 5xx detection (zero Redis overhead)
+const RECENT_SAMPLE_LIMIT = 200
+const recentSamples = new Array(RECENT_SAMPLE_LIMIT)
+let recentSampleIdx = 0
+let recentSampleCount = 0
+
+const getOverloadThresholds = () => ({
+    activeRequests: Math.max(10, Number(process.env.HIGH_TRAFFIC_ACTIVE_REQUESTS) || 80),
+    p95Ms: Math.max(200, Number(process.env.HIGH_TRAFFIC_P95_MS) || 1500),
+    eventLoopP95Ms: Math.max(20, Number(process.env.HIGH_TRAFFIC_EVENT_LOOP_P95_MS) || 100),
+    errorRatePercent: Math.max(1, Number(process.env.HIGH_TRAFFIC_ERROR_RATE_PERCENT) || 10),
+    rssMb: Math.max(128, Number(process.env.HIGH_TRAFFIC_RSS_MB) || 430),
+    minSamples: Math.max(5, Number(process.env.HIGH_TRAFFIC_MIN_SAMPLES) || 20),
+    windowMs: Math.max(10000, Number(process.env.HIGH_TRAFFIC_WINDOW_MS) || 60000)
+})
+
+export const getPublicOverloadSignal = () => {
+    const thresholds = getOverloadThresholds()
+    const now = Date.now()
+    const cutoff = now - thresholds.windowMs
+
+    const durations = []
+    let error5xxCount = 0
+    for (let i = 0; i < recentSampleCount; i++) {
+        const s = recentSamples[i]
+        if (s && s.ts >= cutoff) {
+            durations.push(s.durationMs)
+            if (s.status >= 500) error5xxCount += 1
+        }
+    }
+
+    let p95Ms = 0
+    if (durations.length > 0) {
+        durations.sort((a, b) => a - b)
+        p95Ms = durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))]
+    }
+    const error5xxRate =
+        durations.length >= thresholds.minSamples
+            ? (error5xxCount / durations.length) * 100
+            : 0
+    const elP95Ms = Math.round((Number(elMonitor.percentile(95) || 0) / 1e6) * 100) / 100
+    const rssMb = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10
+
+    const reasons = []
+    if (activeRequests >= thresholds.activeRequests) reasons.push("active_requests")
+    if (durations.length >= thresholds.minSamples && p95Ms >= thresholds.p95Ms) reasons.push("p95_latency")
+    if (durations.length >= thresholds.minSamples && error5xxRate >= thresholds.errorRatePercent) reasons.push("server_errors")
+    if (elP95Ms >= thresholds.eventLoopP95Ms) reasons.push("event_loop_delay")
+    if (rssMb >= thresholds.rssMb) reasons.push("memory_rss")
+
+    return {
+        highTraffic: reasons.length > 0,
+        reasons
+    }
+}
+
 export const incrementActiveRequests = () => {
     activeRequests += 1
 }
@@ -28,14 +84,20 @@ export const decrementActiveRequests = () => {
 
 export const recordServerRequestMetric = ({ status = 200, durationMs = 0 }) => {
     try {
+        const statusNum = Number(status) || 200
+        const dur = Math.max(0, Number(durationMs) || 0)
+        recentSamples[recentSampleIdx] = { ts: Date.now(), status: statusNum, durationMs: dur }
+        recentSampleIdx = (recentSampleIdx + 1) % RECENT_SAMPLE_LIMIT
+        if (recentSampleCount < RECENT_SAMPLE_LIMIT) {
+            recentSampleCount += 1
+        }
+
         const { enabled } = getEffectiveServerLoadState()
         if (!enabled || !redisClient.isOpen) return
 
         const minuteBucket = Math.floor(Date.now() / 60000)
         const statsKey = `${SERVER_STATS_PREFIX}${INSTANCE_NAME}`
         const rpmKey = `${SERVER_RPM_PREFIX}${INSTANCE_NAME}:${minuteBucket}`
-        const statusNum = Number(status) || 200
-        const dur = Math.max(0, Number(durationMs) || 0)
         const mem = process.memoryUsage()
         const rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10
         const heapMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10

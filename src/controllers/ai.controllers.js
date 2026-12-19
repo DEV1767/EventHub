@@ -4,6 +4,7 @@ import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
+import User from "../models/user.models.js"
 import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
 import {
@@ -17,6 +18,7 @@ import {
     guardRagInput,
     invalidateEventRagCache,
     isFollowUpQuery,
+    recordRagObservabilityEvent,
     resolveConversationalSmallTalk,
     runWithRagCoalescing,
     sanitizeRagThreadId,
@@ -69,6 +71,24 @@ export const findEventSafely = async (eventId) => {
     const ev = await Event.findById(eventId)
     if (!ev || ev.status === "Deleted") return null
     return ev
+}
+
+const buildAiDisabledError = async (event) => {
+    let organizerName = ""
+    if (event?.createdBy) {
+        try {
+            const creator = await User.findById(event.createdBy).select("name").lean()
+            organizerName = String(creator?.name || "").trim()
+        } catch {
+            organizerName = ""
+        }
+    }
+    const actor = organizerName || "The event organiser"
+    const title = event?.title ? `"${event.title}"` : "this event"
+    return new ApiError(
+        403,
+        `${actor} has not currently allowed me to share any details about ${title}.`
+    )
 }
 
 // Strict default-deny permission checker for event AI operations
@@ -309,7 +329,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         }
         if (scopedEventForSmallTalk && scopedEventForSmallTalk.isAiChatEnabled === false) {
             logger.warn("RAG_BLOCKED", `Chat attempt rejected: AI Assistant is disabled for event '${scopedEventForSmallTalk.title}' [${eventId}]`)
-            throw new ApiError(403, "AI Assistant is currently disabled by coordinators for this event")
+            throw await buildAiDisabledError(scopedEventForSmallTalk)
         }
 
         const smallTalkAnswer = resolveConversationalSmallTalk(
@@ -358,6 +378,17 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                 "Response generated successfully"
             )
         )
+    }
+
+    // Enforce event existence and isAiChatEnabled BEFORE any cache lookup
+    const scopedEvent =
+        eventId && eventId !== "all" ? await findEventSafely(eventId) : null
+    if (eventId && eventId !== "all" && !scopedEvent) {
+        throw new ApiError(404, "Event not found")
+    }
+    if (scopedEvent && scopedEvent.isAiChatEnabled === false) {
+        logger.warn("RAG_BLOCKED", `Chat attempt rejected: AI Assistant is disabled for event '${scopedEvent.title}' [${eventId}]`)
+        throw await buildAiDisabledError(scopedEvent)
     }
 
     const threadHistory = threadId ? await getRagThreadHistory({ threadId, eventId: cacheScopeId }) : []
@@ -419,8 +450,10 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     const { shared, result: outcome } = await runWithRagCoalescing(
         { eventId: cacheScopeId, query: cleanQuery, enabled: !useFollowUpContext },
         async () => {
+            recordRagObservabilityEvent("miss")
             const rpmCheck = await checkAndConsumeLlmRpmSlot()
             if (!rpmCheck.allowed) {
+                recordRagObservabilityEvent("429")
                 return { _rpmLimited: true, rpmCheck }
             }
 
@@ -505,15 +538,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                 }
             }
 
-            const event = await findEventSafely(eventId)
-            if (!event) {
-                throw new ApiError(404, "Event not found")
-            }
-
-            if (event.isAiChatEnabled === false) {
-                logger.warn("RAG_BLOCKED", `Chat attempt rejected: AI Assistant is disabled for event '${event.title}' [${eventId}]`)
-                throw new ApiError(403, "AI Assistant is currently disabled by coordinators for this event")
-            }
+            const event = scopedEvent
 
             logger.ai("RAG_QUERY_INCOMING", `Event: '${event.title}' [${eventId}] | Query: "${cleanQuery}"`)
 
@@ -642,6 +667,10 @@ export const handleRagChat = asyncHandler(async (req, res) => {
             rpmLimit: rpmCheck.limit,
             message: limitMsg
         })
+    }
+
+    if (!shared && outcome?.telemetry?.llmCalled) {
+        recordRagObservabilityEvent("llm")
     }
 
     const finalPayload = { ...outcome.clientPayload }
@@ -1031,6 +1060,7 @@ export const handleToggleAiChat = asyncHandler(async (req, res) => {
 
     event.isAiChatEnabled = !event.isAiChatEnabled
     await event.save()
+    await invalidateEventRagCache(event._id).catch(() => {})
 
     return res.status(200).json(
         new ApiResponse(

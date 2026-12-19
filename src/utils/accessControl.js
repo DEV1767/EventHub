@@ -22,7 +22,7 @@ export const isSameCollege = (collegeA, collegeB) => {
 export const assertEventAccess = async (
     event,
     user,
-    { allowCollegeStaff = false, staffRoles = ["faculty", "principal"], errorMessage = "Access denied: Insufficient permissions" } = {}
+    { allowCollegeStaff = false, staffRoles = [], errorMessage = "Access denied: Insufficient permissions" } = {}
 ) => {
     if (!event || !user || !user._id) {
         throw new ApiError(403, errorMessage)
