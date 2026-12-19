@@ -11,6 +11,7 @@ import {
     appendRagThreadTurn,
     buildRagFollowUpSuggestions,
     checkRagInfrastructureHealth,
+    computeEventCacheTtlSec,
     generateNodeRagAnswer,
     getCachedRagAnswer,
     getCachedRagAnswerWithMeta,
@@ -584,7 +585,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                             query: contextualResolution.cacheQuery,
                             eventTitle: event.title || resolvedCacheTitle,
                             payload: { ...result, model: activePyModel },
-                            ttlSec: 1800
+                            ttlSec: computeEventCacheTtlSec(event)
                         }).catch(() => {})
                     }
                     logger.ai("RAG_QUERY_ANSWERED", `Answer generated from Python RAG microservice for query: "${cleanQuery}"`)
@@ -627,7 +628,7 @@ export const handleRagChat = asyncHandler(async (req, res) => {
                             query: contextualResolution.cacheQuery,
                             eventTitle: event.title || resolvedCacheTitle,
                             payload: { ...clientPayload, model: _telemetry?.model || "" },
-                            ttlSec: 1800
+                            ttlSec: computeEventCacheTtlSec(event)
                         }).catch(() => {})
                     }
                     logger.ai("RAG_NODE_ANSWERED", `Answer generated via Node RAG engine for query: "${cleanQuery}"`)

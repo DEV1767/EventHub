@@ -488,6 +488,18 @@ export const getRagCacheStats = async () => {
     return stats
 }
 
+export const computeEventCacheTtlSec = (event = null) => {
+    const fallbackSec = 1800
+    const maxCapSec = Math.max(86400, Number(process.env.RAG_EVENT_CACHE_MAX_TTL_SEC) || 30 * 24 * 60 * 60)
+    const targetRaw = event?.endDate || event?.startDate
+    if (!targetRaw) return fallbackSec
+    const targetMs = new Date(targetRaw).getTime()
+    if (!Number.isFinite(targetMs)) return fallbackSec
+    const remainingSec = Math.floor((targetMs - Date.now()) / 1000)
+    if (remainingSec <= 0) return fallbackSec
+    return Math.min(maxCapSec, Math.max(fallbackSec, remainingSec))
+}
+
 export const setCachedRagAnswer = async ({ eventId = "all", query, eventTitle = "", payload, ttlSec }) => {
     try {
         if (
