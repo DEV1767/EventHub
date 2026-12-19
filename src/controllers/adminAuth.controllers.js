@@ -18,8 +18,15 @@ import { connectLogDb } from "../config/logDb.js"
 import { getAdminAuditModel } from "../models/log/adminAudit.model.js"
 import { getAdminCache, setAdminCache } from "../services/adminCache.service.js"
 
-const adminCookieOptions = () => {
-    const isProd = process.env.NODE_ENV === "production" || process.env.ADMIN_COOKIE_SECURE === "true"
+const isSecureHttpsRequest = (req) =>
+    process.env.NODE_ENV === "production" ||
+    process.env.ADMIN_COOKIE_SECURE === "true" ||
+    Boolean(process.env.RENDER) ||
+    Boolean(req?.secure) ||
+    String(req?.headers?.["x-forwarded-proto"] || "").toLowerCase().includes("https")
+
+const adminCookieOptions = (req) => {
+    const isProd = isSecureHttpsRequest(req)
     return {
         httpOnly: true,
         secure: isProd,
@@ -128,7 +135,7 @@ export const adminLogin = asyncHandler(async (req, res) => {
         status: "done"
     })
 
-    res.cookie(ADMIN_SESSION_COOKIE, jwtToken, adminCookieOptions())
+    res.cookie(ADMIN_SESSION_COOKIE, jwtToken, adminCookieOptions(req))
 
     return res.status(200).json(
         new ApiResponse(
@@ -141,6 +148,7 @@ export const adminLogin = asyncHandler(async (req, res) => {
                     isActive: admin.isActive,
                     lastLoginAt: new Date()
                 },
+                sessionToken: jwtToken,
                 csrfToken,
                 expiresAt
             },
@@ -162,7 +170,7 @@ export const adminLogout = asyncHandler(async (req, res) => {
         status: "done"
     })
 
-    const isProd = process.env.NODE_ENV === "production" || process.env.ADMIN_COOKIE_SECURE === "true"
+    const isProd = isSecureHttpsRequest(req)
     res.clearCookie(ADMIN_SESSION_COOKIE, {
         httpOnly: true,
         secure: isProd,

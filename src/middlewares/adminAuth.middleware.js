@@ -126,7 +126,12 @@ export const adminSessionRateLimiter = createRedisFixedWindowLimiter({
 
 export const adminAuth = async (req, res, next) => {
     try {
-        const token = req.cookies?.[ADMIN_SESSION_COOKIE]
+        const authHeader = req.header("Authorization")
+        const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : ""
+        const cookieToken = req.cookies?.[ADMIN_SESSION_COOKIE]
+        const token =
+            (cookieToken && cookieToken !== "undefined" && cookieToken !== "null" ? cookieToken : "") ||
+            bearerToken
         if (!token) {
             throw new ApiError(401, "Admin authentication required")
         }

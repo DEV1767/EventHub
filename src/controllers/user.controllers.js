@@ -40,6 +40,33 @@ const buildCookieOptions = (req, maxAge) => {
     }
 }
 
+const sanitizePublicUser = (doc) => {
+    if (!doc) return null
+    const plain = typeof doc.toObject === "function" ? doc.toObject() : { ...doc }
+    delete plain.password
+    delete plain.refreshToken
+    delete plain.__v
+    delete plain.needsReview
+    delete plain.reviewedAt
+    delete plain.reviewedBy
+    delete plain.statusChangedBy
+    delete plain.statusSource
+    delete plain.statusChangedAt
+    delete plain.isDeleted
+    delete plain.deletedAt
+    delete plain.deletedBy
+    delete plain.deleteReason
+    delete plain.purgeAt
+    if (!plain.statusReason) delete plain.statusReason
+    if (!plain.statusUntil) delete plain.statusUntil
+    if (!plain.statusRef) delete plain.statusRef
+    if (plain.subscription && typeof plain.subscription === "object") {
+        plain.subscription = { ...plain.subscription }
+        delete plain.subscription.notes
+    }
+    return plain
+}
+
 const MAX_OTP_ATTEMPTS = 5
 const MAX_OTP_SENDS_PER_WINDOW = 3
 const MAX_LOGIN_ATTEMPTS = 5
@@ -233,7 +260,9 @@ export const registerUser = asyncHandler(async (req, res) => {
         ).catch(() => {})
     }
 
-    const createdUser = await User.findById(user._id).select("-password -refreshToken")
+    const createdUser = sanitizePublicUser(
+        await User.findById(user._id).select("-password -refreshToken")
+    )
 
     return res.status(201).json(
         new ApiResponse(201, createdUser, "User registered successfully")
@@ -293,7 +322,9 @@ export const loginUser = asyncHandler(async (req, res) => {
     user.refreshToken = refreshToken
     await user.save({ validateBeforeSave: false })
 
-    const loggedInUser = await User.findById(user._id).select("-password -refreshToken")
+    const loggedInUser = sanitizePublicUser(
+        await User.findById(user._id).select("-password -refreshToken")
+    )
 
     const accessOpts = buildCookieOptions(req, 60 * 60 * 1000)
     const refreshOpts = buildCookieOptions(req, 7 * 24 * 60 * 60 * 1000)
@@ -383,7 +414,7 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
 
 export const getCurrentUser = asyncHandler(async (req, res) => {
     return res.status(200).json(
-        new ApiResponse(200, req.user, "Current user fetched successfully")
+        new ApiResponse(200, sanitizePublicUser(req.user), "Current user fetched successfully")
     )
 })
 
@@ -421,13 +452,15 @@ export const updateUserProfile=asyncHandler(async(req,res)=>{
         updateFields.phonenumber = phonenumber
     }
 
-    const updatedUser=await User.findByIdAndUpdate(
-        req.user._id,
-        {
-            $set: updateFields
-        },
-        { returnDocument: 'after', runValidators: true }
-    ).select("-password -refreshToken")
+    const updatedUser = sanitizePublicUser(
+        await User.findByIdAndUpdate(
+            req.user._id,
+            {
+                $set: updateFields
+            },
+            { returnDocument: 'after', runValidators: true }
+        ).select("-password -refreshToken")
+    )
 
     return res.status(200).json(
         new ApiResponse(200,updatedUser,"Profile updated successfully")
@@ -472,7 +505,9 @@ export const updateProfilePicture=asyncHandler(async(req,res)=>{
 
     await user.save({validateBeforeSave:false})
 
-    const updateUser=await User.findById(user._id).select("-password -refreshToken")
+    const updateUser = sanitizePublicUser(
+        await User.findById(user._id).select("-password -refreshToken")
+    )
     return res.status(200).json(
         new ApiResponse(200,updateUser,"Profile picture updated successfully")
     )
@@ -505,7 +540,9 @@ export const updateIdCard = asyncHandler(async (req, res) => {
 
     await user.save({ validateBeforeSave: false })
 
-    const updatedUser = await User.findById(user._id).select("-password -refreshToken")
+    const updatedUser = sanitizePublicUser(
+        await User.findById(user._id).select("-password -refreshToken")
+    )
     return res.status(200).json(
         new ApiResponse(200, updatedUser, "College ID card uploaded and verified successfully")
     )
