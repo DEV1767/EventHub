@@ -18,7 +18,7 @@ export const DEFAULT_RATE_LIMITS = {
     register: { limit: 30, windowSec: 900, keyMode: "user_or_ip" },
     upload: { limit: 30, windowSec: 900, keyMode: "user_or_ip" },
     ai: { limit: 30, windowSec: 900, keyMode: "user_or_ip" },
-    "ai.rag": { limit: 60, windowSec: 300, keyMode: "session_or_user_or_ip", ipCeiling: 600 },
+    "ai.rag": { limit: 7, windowSec: 60, keyMode: "session_or_user_or_ip", ipCeiling: 600 },
     analytics: { limit: 60, windowSec: 900, keyMode: "user_or_ip" },
     otp: { limit: 3, windowSec: 900, keyMode: "email_ip", ipCeiling: 120 },
     default: { limit: 5000, windowSec: 900, keyMode: "user_or_ip" }

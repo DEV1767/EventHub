@@ -293,7 +293,7 @@ export const uploadRateLimiter = createDynamicRateLimiter("upload", {
 })
 
 export const ragChatRateLimiter = createDynamicRateLimiter("ai.rag", {
-    message: "Too many RAG chatbot queries. Please wait a few minutes before asking again."
+    message: "Too many questions right now. Please wait a minute before asking again."
 })
 
 export const aiOpsRateLimiter = createDynamicRateLimiter("ai", {
