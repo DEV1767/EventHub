@@ -1,24 +1,35 @@
-services:
-  - type: web
-    name: eventhub-backend
-    runtime: node
-    plan: free
-    region: oregon
-    buildCommand: npm install
-    startCommand: npm start
-    healthCheckPath: /
+envVarGroups:
+  - name: eventhub-shared-env
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
-        value: 10000
+        value: "10000"
+      - key: TRUST_PROXY_HOPS
+        value: "2"
+      - key: TRUST_EDGE_IP
+        value: "true"
+      - key: MONGO_MAX_POOL_SIZE
+        value: "15"
+      - key: LOG_MONGO_MAX_POOL_SIZE
+        value: "8"
+      - key: LOG_IGNORE_ROUTES
+        value: /,/health,/healthz,/favicon.ico,/robots.txt,/api/v1/webhooks/log-flush,/api/v1/public/status
       - key: CORS_ORIGIN
         value: https://eventhub-eight-delta.vercel.app
       - key: FRONTEND_URL
         value: https://eventhub-eight-delta.vercel.app
+      - key: CLIENT_ORIGIN
+        value: https://eventhubadmin.vercel.app
+      - key: ADMIN_DASHBOARD_URL
+        value: https://eventhubadmin.vercel.app
       - key: MONGO_URL
         sync: false
+      - key: LOG_MONGODB_URI
+        sync: false
       - key: REDIS_URL
+        sync: false
+      - key: ADMIN_REDIS_URL
         sync: false
       - key: ACCESS_TOKEN_SECRET
         sync: false
@@ -33,6 +44,20 @@ services:
       - key: QR_HMAC_SECRET
         sync: false
       - key: INTERNAL_API_KEY
+        sync: false
+      - key: ADMIN_JWT_SECRET
+        sync: false
+      - key: ADMIN_OTP_PEPPER
+        sync: false
+      - key: ADMIN_OTP_EMAIL
+        sync: false
+      - key: ADMIN_ALERT_EMAIL
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
         sync: false
       - key: GROQ_API_KEY
         sync: false
@@ -91,9 +116,36 @@ services:
       - key: QSTASH_NEXT_SIGNING_KEY
         sync: false
       - key: APP_URL
-        sync: false
+        value: https://eventhub-lb.eventhub-campus.workers.dev
       - key: PYTHON_AI_URL
         sync: false
+
+services:
+  - type: web
+    name: eventhub-backend
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - fromGroup: eventhub-shared-env
+      - key: SERVER_NAME
+        value: render-server-1
+
+  - type: web
+    name: eventhub-backend-2
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - fromGroup: eventhub-shared-env
+      - key: SERVER_NAME
+        value: render-server-2
 
   - type: pserv
     name: eventhub-ai
@@ -104,31 +156,6 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port 10000
     envVars:
-      - key: INTERNAL_API_KEY
-        sync: false
+      - fromGroup: eventhub-shared-env
       - key: ALLOWED_BACKEND_ORIGIN
-        sync: false
-      - key: MONGO_URL
-        sync: false
-      - key: REDIS_URL
-        sync: false
-      - key: GROQ_API_KEY
-        sync: false
-      - key: GROQ_RAG_MODEL
-        value: openai/gpt-oss-20b
-      - key: QDRANT_URL
-        sync: false
-      - key: QDRANT_API_KEY
-        sync: false
-      - key: LANGSMITH_TRACING
-        value: "true"
-      - key: LANGSMITH_API_KEY
-        sync: false
-      - key: LANGSMITH_PROJECT
-        value: eventhub
-      - key: LANGSMITH_ENDPOINT
-        value: https://api.smith.langchain.com
-      - key: LANGSMITH_AGENT_ID
-        value: eventhub
-      - key: LANGSMITH_AGENT_ENVIRONMENT
-        value: production
+        value: https://eventhub-47wh.onrender.com,https://eventhub-zwpd.onrender.com

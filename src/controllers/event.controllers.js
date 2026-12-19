@@ -20,6 +20,7 @@ import { sanitizeOptionalHttpUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 import { resolveCommissionPercent } from "../utils/commission.js"
 import { getOpsSnapshot } from "../services/opsConfig.service.js"
+import { backfillMissingEventHallPasses } from "../services/hallPassEmail.service.js"
 
 // Ensure Mongoose accepts all domain event categories in memory without modifying model files
 Event.schema.path("category").enum("Technical", "Cultural", "Sports", "Workshop", "Hackathon", "Seminar", "Other");
@@ -455,6 +456,7 @@ export const createEvent = asyncHandler(async (req, res) => {
     }
 
     const isAiChatEnabled = req.body.isAiChatEnabled === true || req.body.isAiChatEnabled === "true" || req.body.isAiChatEnabled === 1
+    const isPassGenerationEnabled = req.body.isPassGenerationEnabled !== false && req.body.isPassGenerationEnabled !== "false" && req.body.isPassGenerationEnabled !== 0
     const isMealDistributionEnabled = req.body.isMealDistributionEnabled !== false && req.body.isMealDistributionEnabled !== "false" && req.body.isMealDistributionEnabled !== 0
     const parsedPrizes = normalizePrizes(req.body.prizes)
     const hasMonetaryPrize = (parsedPrizes.totalPool || 0) > 0 || (parsedPrizes.tiers || []).some(t => Number(t.amount) > 0)
@@ -512,6 +514,7 @@ export const createEvent = asyncHandler(async (req, res) => {
         banner,
         advertisementBanner,
         isAiChatEnabled,
+        isPassGenerationEnabled,
         isMealDistributionEnabled,
         foodSlots: parsedFoodSlots,
         customQuestions: parsedCustomQuestions,
@@ -925,6 +928,11 @@ export const updateEvent = asyncHandler(async (req, res) => {
         event.isAiChatEnabled = req.body.isAiChatEnabled === true || req.body.isAiChatEnabled === "true" || req.body.isAiChatEnabled === 1
     }
 
+    const wasPassGenerationEnabled = event.isPassGenerationEnabled !== false
+    if (req.body.isPassGenerationEnabled !== undefined) {
+        event.isPassGenerationEnabled = req.body.isPassGenerationEnabled === true || req.body.isPassGenerationEnabled === "true" || req.body.isPassGenerationEnabled === 1
+    }
+
     if (req.body.isMealDistributionEnabled !== undefined) {
         event.isMealDistributionEnabled = req.body.isMealDistributionEnabled === true || req.body.isMealDistributionEnabled === "true" || req.body.isMealDistributionEnabled === 1
     }
@@ -974,8 +982,19 @@ export const updateEvent = asyncHandler(async (req, res) => {
     invalidateEventRagCache(event._id).catch(() => {})
     syncEventToVectorStore(event).catch(err => console.error("AI Sync Error on updateEvent:", err.message))
 
+    let responseMessage = "Event updated successfully"
+    if (!wasPassGenerationEnabled && event.isPassGenerationEnabled === true) {
+        const backfill = await backfillMissingEventHallPasses(event, {
+            sendEmails: true,
+            trigger: "reg-pass-enabled"
+        }).catch(() => ({ totalEligible: 0, qrGeneratedCount: 0, emailedCount: 0 }))
+        if (backfill.totalEligible > 0) {
+            responseMessage = `Event updated successfully. QR Hall Passes generated & emailed for ${backfill.totalEligible} confirmed team${backfill.totalEligible === 1 ? "" : "s"}.`
+        }
+    }
+
     return res.status(200).json(
-        new ApiResponse(200, event, "Event updated successfully")
+        new ApiResponse(200, event, responseMessage)
     )
 })
 

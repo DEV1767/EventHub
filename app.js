@@ -2,12 +2,14 @@ import "./src/config/loadEnv.js"
 import validateRequiredSecrets from "./src/config/validateEnv.js"
 validateRequiredSecrets()
 
+import os from "os"
 import express from "express"
+import mongoose from "mongoose"
 import cors from "cors"
 import cookieParser from "cookie-parser"
 import helmet from "helmet"
 import { connect_db } from "./src/models/db.js"
-import { ConnectRedis } from "./src/config/redis.js"
+import redisClient, { ConnectRedis } from "./src/config/redis.js"
 import Event from "./src/models/event.models.js"
 
 // Expand Event category enum in memory to accept all domain event categories
@@ -32,7 +34,15 @@ import { apiRateLimiter } from "./src/middlewares/rateLimiter.middlewares.js"
 import { sanitizeNoSqlInputs } from "./src/middlewares/sanitize.middleware.js"
 
 const app = express()
-app.set("trust proxy", 1)
+const trustProxyRaw = process.env.TRUST_PROXY_HOPS
+const trustProxyValue =
+    trustProxyRaw !== undefined && trustProxyRaw !== "" && Number.isFinite(Number(trustProxyRaw))
+        ? Math.max(0, Number(trustProxyRaw))
+        : 1
+app.set("trust proxy", trustProxyValue)
+
+const INSTANCE_NAME =
+    (process.env.SERVER_NAME || process.env.RENDER_SERVICE_NAME || process.env.RENDER_INSTANCE_ID || os.hostname()).trim()
 
 const envOrigins = (process.env.CORS_ORIGIN || "")
     .split(",")
@@ -55,6 +65,10 @@ const allowedOrigins = [
 ].filter(Boolean)
 
 app.use(helmet())
+app.use((_req, res, next) => {
+    res.setHeader("X-Served-By", INSTANCE_NAME)
+    next()
+})
 const globalCors = cors({
     origin: (origin, callback) => {
         const isLocalOrigin = !isProd && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin || "")
@@ -90,6 +104,37 @@ app.use(express.urlencoded({ extended: true, limit: "50mb" }))
 app.use(sanitizeNoSqlInputs)
 
 app.use(requestIdMiddleware)
+
+const buildHealthPayload = () => {
+    const mongoReady = mongoose.connection.readyState === 1
+    const redisReady = Boolean(redisClient.isReady || redisClient.isOpen)
+    return {
+        ok: mongoReady,
+        status: mongoReady ? "healthy" : "degraded",
+        service: "eventhub-backend",
+        server: INSTANCE_NAME,
+        uptimeSec: Math.round(process.uptime()),
+        mongoReady,
+        redisReady,
+        timestamp: new Date().toISOString()
+    }
+}
+
+app.get(["/health", "/healthz"], async (_req, res) => {
+    try {
+        if (mongoose.connection.readyState !== 1) {
+            await connect_db()
+        }
+        if (!redisClient.isOpen) {
+            await ConnectRedis().catch(() => {})
+        }
+    } catch {
+        // Health status below reflects degraded readiness cleanly
+    }
+    const payload = buildHealthPayload()
+    res.setHeader("Cache-Control", "no-store")
+    return res.status(payload.ok ? 200 : 503).json(payload)
+})
 
 app.use(async (req, res, next) => {
     try {

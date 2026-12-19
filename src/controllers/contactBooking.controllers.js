@@ -27,7 +27,12 @@ const updateInquirySchema = Joi.object({
 }).unknown(false)
 
 export const submitPublicInquiryHandler = asyncHandler(async (req, res) => {
-    const { error, value } = createInquirySchema.validate(req.body || {})
+    const rawBody = { ...(req.body || {}) }
+    if (!rawBody.requestType && (req.path || "").toLowerCase().includes("book-call")) {
+        rawBody.requestType = "book_call"
+    }
+
+    const { error, value } = createInquirySchema.validate(rawBody)
     if (error) {
         throw new ApiError(400, error.details[0].message)
     }

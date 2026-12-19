@@ -13,8 +13,12 @@ export const connect_db = async () => {
 
     if (cached.conn) return cached.conn
     if (!cached.promise) {
+        const maxPool = Math.max(5, Number(process.env.MONGO_MAX_POOL_SIZE) || 15)
+        const minPool = Math.max(1, Math.min(maxPool, Number(process.env.MONGO_MIN_POOL_SIZE) || 1))
         cached.promise = mongoose.connect(MONGO_URL, {
             serverSelectionTimeoutMS: 10000,
+            maxPoolSize: maxPool,
+            minPoolSize: minPool,
             bufferCommands: false
         })
     }

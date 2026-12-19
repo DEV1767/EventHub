@@ -14,8 +14,10 @@ export const connectLogDb = async () => {
     }
 
     if (!cachedLog.promise) {
+        const maxPool = Math.max(3, Number(process.env.LOG_MONGO_MAX_POOL_SIZE) || 8)
         const conn = mongoose.createConnection(LOG_MONGODB_URI, {
             serverSelectionTimeoutMS: 10000,
+            maxPoolSize: maxPool,
             bufferCommands: false
         })
         cachedLog.promise = conn.asPromise()
@@ -38,8 +40,10 @@ export const getLogDbConnection = () => {
         if (!LOG_MONGODB_URI) {
             throw new Error("LOG_MONGODB_URI is missing")
         }
+        const maxPool = Math.max(3, Number(process.env.LOG_MONGO_MAX_POOL_SIZE) || 8)
         const conn = mongoose.createConnection(LOG_MONGODB_URI, {
             serverSelectionTimeoutMS: 10000,
+            maxPoolSize: maxPool,
             bufferCommands: false
         })
         cachedLog.conn = conn

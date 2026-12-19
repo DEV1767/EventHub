@@ -405,6 +405,11 @@ const EventSchema = new mongoose.Schema({
         default: false
     },
 
+    isPassGenerationEnabled: {
+        type: Boolean,
+        default: true
+    },
+
     isMealDistributionEnabled: {
         type: Boolean,
         default: true

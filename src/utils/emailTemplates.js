@@ -319,7 +319,9 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
     members = [],
     teamId = "",
     eventId = "",
-    qrPassUrl = ""
+    qrPassUrl = "",
+    passEnabled = true,
+    isPptRequired = false
 }) => {
     const isConfirmed = registrationStatus === "confirmed"
     const portalUrl = getFrontendBaseUrl()
@@ -327,8 +329,8 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
     const rosterHtml = formatTeamRosterRows(members)
 
     return renderEmailLayout({
-        badge: isConfirmed ? "Hall Pass Confirmed" : "Registration Received",
-        heading: isConfirmed ? "Registration Confirmed — Your Hall Pass" : "Registration Submitted!",
+        badge: isConfirmed ? (passEnabled ? "Hall Pass Confirmed" : "Registration Confirmed") : "Registration Received",
+        heading: isConfirmed ? (passEnabled ? "Registration Confirmed — Your Hall Pass" : "Registration Confirmed!") : "Registration Submitted!",
         preheader: `${teamName} (${registrationNumber}) registered for ${eventTitle}.`,
         portalUrl,
         bodyHtml: `
@@ -339,13 +341,24 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
                     : `We have received your registration for <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> in <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>.`}
             </p>
 
-            <!-- Highlighted Registration ID & Official QR Hall Pass -->
-            ${renderHallPassBoxHtml({
+            <!-- Highlighted Registration ID & Optional Official QR Hall Pass -->
+            ${passEnabled ? renderHallPassBoxHtml({
                 isConfirmed,
                 registrationNumber,
                 teamId,
                 eventId,
-                qrPassUrl
+                qrPassUrl,
+                pendingSubtitle: isPptRequired
+                    ? "Pending shortlisting — your QR Hall Pass will be emailed automatically once your team is shortlisted and confirmed."
+                    : "Pending verification — your QR Hall Pass will be emailed automatically once approved."
+            }) : renderHallPassBoxHtml({
+                isConfirmed: false,
+                registrationNumber,
+                pendingSubtitle: isConfirmed
+                    ? "Your registration is confirmed. Keep your Registration ID handy for check-in at the venue."
+                    : isPptRequired
+                        ? "Pending shortlisting — your Registration ID will be confirmed once your team is shortlisted."
+                        : "Pending verification — your Registration ID will be confirmed once approved."
             })}
 
             <!-- Event & Payment Summary -->
@@ -396,11 +409,12 @@ export const buildSubmissionShortlistedEmailHtml = ({
     teamId = "",
     eventId = "",
     isConfirmed = false,
-    qrPassUrl = ""
+    qrPassUrl = "",
+    passEnabled = true
 }) =>
     renderEmailLayout({
         badge: isConfirmed ? "Shortlisted & Confirmed" : "Shortlisted",
-        heading: isConfirmed ? "Shortlisted! Here Is Your Hall Pass" : "Congratulations! You're in the Final Round",
+        heading: isConfirmed ? (passEnabled ? "Shortlisted! Here Is Your Hall Pass" : "Shortlisted & Confirmed!") : "Congratulations! You're in the Final Round",
         preheader: `Team ${teamName} has been shortlisted for ${eventTitle}.`,
         bodyHtml: `
             <p style="margin: 0 0 16px 0; font-size: 15px; line-height: 1.65; color: #475569;">
@@ -408,11 +422,12 @@ export const buildSubmissionShortlistedEmailHtml = ({
                 Great news! Your team <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> has been selected in the screening round for <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>.
             </p>
             ${isConfirmed && registrationNumber ? renderHallPassBoxHtml({
-                isConfirmed: true,
+                isConfirmed: passEnabled,
                 registrationNumber,
                 teamId,
                 eventId,
-                qrPassUrl
+                qrPassUrl,
+                pendingSubtitle: "Your participation is confirmed! Keep your Registration ID handy for venue check-in."
             }) : ""}
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border: 1px solid #FED7AA; border-radius: 14px; overflow: hidden; margin: 18px 0;">
                 ${formatDetailRows([

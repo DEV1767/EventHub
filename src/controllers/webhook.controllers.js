@@ -61,8 +61,9 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
     let handledEmail = true
     if (type === "REGISTRATION_CONFIRMED") {
         const isConfirmed = data?.registrationStatus === "confirmed"
+        const passEnabled = data?.passEnabled !== false
         const hallPassAttachments =
-            isConfirmed && data?.teamId && data?.eventId && data?.registrationNumber
+            isConfirmed && passEnabled && data?.teamId && data?.eventId && data?.registrationNumber
                 ? await buildHallPassAttachments({
                     teamId: data.teamId,
                     eventId: data.eventId,
@@ -73,7 +74,9 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
             to: data.userEmail,
             telemetry: { skip: true },
             subject: isConfirmed
-                ? `Your Hall Pass is Ready: ${data.eventTitle}${data.registrationNumber ? ` (${data.registrationNumber})` : ""}`
+                ? (passEnabled
+                    ? `Your Hall Pass is Ready: ${data.eventTitle}${data.registrationNumber ? ` (${data.registrationNumber})` : ""}`
+                    : `Registration Confirmed: ${data.eventTitle}${data.registrationNumber ? ` (${data.registrationNumber})` : ""}`)
                 : `Registration Received: ${data.eventTitle}`,
             html: buildTeamRegistrationSuccessEmailHtml({
                 userName: data.userName,
@@ -87,7 +90,9 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
                 members: data.members,
                 teamId: data.teamId || "",
                 eventId: data.eventId || "",
-                qrPassUrl: data.qrPassUrl || ""
+                qrPassUrl: isConfirmed && passEnabled ? (data.qrPassUrl || "") : "",
+                passEnabled,
+                isPptRequired: Boolean(data?.isPptRequired)
             }),
             attachments: hallPassAttachments
         })

@@ -11,6 +11,7 @@ const router = Router()
 router.get("/status", apiRateLimiter, getPublicSystemStatus)
 router.post("/inquiries", inquiryRateLimiter, submitPublicInquiryHandler)
 router.post("/bookings", inquiryRateLimiter, submitPublicInquiryHandler)
+router.post("/book-call", inquiryRateLimiter, submitPublicInquiryHandler)
 
 router.get("/qr-pass.png", apiRateLimiter, async (req, res, next) => {
     try {

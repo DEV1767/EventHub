@@ -1,0 +1,8 @@
+name = "eventhub-lb"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+BACKEND_ORIGINS = "https://eventhub-47wh.onrender.com,https://eventhub-zwpd.onrender.com"
+ALLOWED_ORIGINS = "https://eventhub-eight-delta.vercel.app,https://eventhubadmin.vercel.app"
+FAILOVER_TIMEOUT_MS = "25000"

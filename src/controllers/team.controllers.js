@@ -10,7 +10,12 @@ import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
 import { buildSubmissionShortlistedEmailHtml } from "../utils/emailTemplates.js"
-import { dispatchTeamRegistrationEmail, buildHallPassAttachments, sendTeamHallPassDirect } from "../services/hallPassEmail.service.js"
+import {
+    dispatchTeamRegistrationEmail,
+    buildHallPassAttachments,
+    sendTeamHallPassDirect,
+    isTeamEligibleForHallPass
+} from "../services/hallPassEmail.service.js"
 import { warmEventCheckInCache } from "./event.controllers.js"
 import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
@@ -509,7 +514,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
     let team
     let qrCode = ""
     try {
-        if (registrationStatus === "confirmed") {
+        if (isTeamEligibleForHallPass({ registrationStatus, submissionStatus, finalPayment: { status: "not_required" } }, event)) {
             qrCode = await generateRegistrationQR(teamId, regNumber, eventId)
         }
         team = await Team.create({
@@ -621,7 +626,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
         throw createErr
     }
 
-    await team.populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status")
+    await team.populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status isPassGenerationEnabled isMealDistributionEnabled")
 
     await dispatchTeamRegistrationEmail({
         team,
@@ -645,7 +650,7 @@ export const getMyRegistrations = asyncHandler(async (req, res) => {
             ...(cleanEmail ? [{ "members.email": cleanEmail }] : [])
         ]
     })
-        .populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status")
+        .populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status isPassGenerationEnabled isMealDistributionEnabled")
         .sort({ createdAt: -1 })
 
     const orphanedIds = []
@@ -663,7 +668,7 @@ export const getMyRegistrations = asyncHandler(async (req, res) => {
                     }
                 }
             }
-            if (reg.registrationStatus === "confirmed" && !reg.qrCode) {
+            if (isTeamEligibleForHallPass(reg, reg.eventId) && !reg.qrCode) {
                 const regNo = reg.registrationNumber || reg._id.toString()
                 reg.qrCode = await generateRegistrationQR(reg._id, regNo, reg.eventId._id || reg.eventId)
                 needsSave = true
@@ -806,7 +811,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
                 team.registrationStatus = "pending"
             } else if (team.submissionStatus === "shortlisted" && (Number(event.submissionSettings?.finalParticipationFee) || 0) === 0) {
                 team.registrationStatus = "confirmed"
-                if (!team.qrCode) {
+                if (!team.qrCode && isTeamEligibleForHallPass(team, event)) {
                     team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, event._id)
                 }
             } else {
@@ -814,7 +819,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
             }
         } else {
             team.registrationStatus = "confirmed"
-            if (!team.qrCode) {
+            if (!team.qrCode && isTeamEligibleForHallPass(team, event)) {
                 team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, event._id)
             }
         }
@@ -953,14 +958,14 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
                 team.registrationStatus = "pending"
             } else {
                 team.registrationStatus = "confirmed"
-                if (!team.qrCode) {
+                if (!team.qrCode && isTeamEligibleForHallPass(team, event)) {
                     const regNo = team.registrationNumber || team._id.toString()
                     team.qrCode = await generateRegistrationQR(team._id, regNo, event._id)
                 }
             }
         } else if (team.paymentStatus === "not_required" || team.paymentStatus === "verified") {
             team.registrationStatus = "confirmed"
-            if (!team.qrCode) {
+            if (!team.qrCode && isTeamEligibleForHallPass(team, event)) {
                 const regNo = team.registrationNumber || team._id.toString()
                 team.qrCode = await generateRegistrationQR(team._id, regNo, event._id)
             }
@@ -968,8 +973,9 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
 
         if (sendEmail && team.leaderId?.email) {
             const isConfirmedPass = team.registrationStatus === "confirmed"
+            const passEnabled = isTeamEligibleForHallPass(team, event)
             const regNo = team.registrationNumber || team._id.toString()
-            const attachments = isConfirmedPass
+            const attachments = passEnabled
                 ? await buildHallPassAttachments({
                     teamId: String(team._id),
                     eventId: String(event._id),
@@ -980,7 +986,9 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
             const emailRes = await sendDirectEmail({
                 to: team.leaderId.email,
                 subject: isConfirmedPass
-                    ? `Shortlisted & Confirmed — Hall Pass: ${event.title} (${regNo})`
+                    ? (passEnabled
+                        ? `Shortlisted & Confirmed — Hall Pass: ${event.title} (${regNo})`
+                        : `Shortlisted & Confirmed: ${event.title} (${regNo})`)
                     : `Shortlisted for Final Round: ${event.title}`,
                 telemetry: {
                     type: "SUBMISSION_SHORTLISTED",
@@ -997,7 +1005,8 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
                     registrationNumber: regNo,
                     teamId: String(team._id),
                     eventId: String(event._id),
-                    isConfirmed: isConfirmedPass
+                    isConfirmed: isConfirmedPass,
+                    passEnabled
                 }),
                 attachments
             })
@@ -1089,8 +1098,12 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
 
         const effectiveFeedback = trimmedCustomMsg || team.submissionReview?.feedback || ""
         const isConfirmedPass = team.registrationStatus === "confirmed"
+        const passEnabled = isTeamEligibleForHallPass(team, event)
         const regNo = team.registrationNumber || team._id.toString()
-        const attachments = isConfirmedPass
+        if (passEnabled && !team.qrCode) {
+            team.qrCode = await generateRegistrationQR(team._id, regNo, event._id)
+        }
+        const attachments = passEnabled
             ? await buildHallPassAttachments({
                 teamId: String(team._id),
                 eventId: String(event._id),
@@ -1101,7 +1114,9 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
         const emailResult = await sendDirectEmail({
             to: leaderEmail,
             subject: isConfirmedPass
-                ? `Shortlisted & Confirmed — Hall Pass: ${event.title} (${regNo})`
+                ? (passEnabled
+                    ? `Shortlisted & Confirmed — Hall Pass: ${event.title} (${regNo})`
+                    : `Shortlisted & Confirmed: ${event.title} (${regNo})`)
                 : `Shortlisted for Final Round: ${event.title}`,
             telemetry: {
                 type: "SUBMISSION_SHORTLISTED",
@@ -1118,7 +1133,8 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
                 registrationNumber: regNo,
                 teamId: String(team._id),
                 eventId: String(event._id),
-                isConfirmed: isConfirmedPass
+                isConfirmed: isConfirmedPass,
+                passEnabled
             }),
             attachments
         })
@@ -1296,7 +1312,7 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
 
     if (status === "verified") {
         team.registrationStatus = "confirmed"
-        if (!team.qrCode) {
+        if (!team.qrCode && isTeamEligibleForHallPass(team, event)) {
             team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, team.eventId._id || team.eventId)
         }
     }
@@ -1322,7 +1338,7 @@ export const getTeamQrPass = asyncHandler(async (req, res) => {
     const { teamId } = req.params
 
     const team = await Team.findById(teamId)
-        .populate("eventId", "title venue startDate endDate banner collegename")
+        .populate("eventId", "title venue startDate endDate banner collegename isPassGenerationEnabled submissionSettings")
         .populate("leaderId", "name email phonenumber department")
 
     if (!team) {
@@ -1339,6 +1355,14 @@ export const getTeamQrPass = asyncHandler(async (req, res) => {
 
     if (!isLeader && !isMember && !isSameCollegeStaff && !isAdmin) {
         throw new ApiError(403, "Access denied: You are not a member of this team")
+    }
+
+    if (team.eventId?.isPassGenerationEnabled === false) {
+        throw new ApiError(400, "QR Hall Pass generation is disabled for this event by the organizer")
+    }
+
+    if (team.eventId?.submissionSettings?.isRequired && team.submissionStatus !== "shortlisted") {
+        throw new ApiError(400, "QR Hall Pass is only available after the team is shortlisted and confirmed")
     }
 
     if (team.registrationStatus !== "confirmed") {
@@ -2122,8 +2146,16 @@ export const resendTeamHallPass = asyncHandler(async (req, res) => {
         errorMessage: "Only event coordinators or faculty in-charge can resend hall passes"
     })
 
-    if (team.registrationStatus !== "confirmed") {
-        throw new ApiError(400, "Hall pass can only be emailed for confirmed registrations")
+    if (event.isPassGenerationEnabled === false) {
+        throw new ApiError(400, "Hall pass QR generation is disabled for this event")
+    }
+
+    if (event.submissionSettings?.isRequired && team.submissionStatus !== "shortlisted") {
+        throw new ApiError(400, "Hall pass is only available after the team is shortlisted and confirmed")
+    }
+
+    if (!isTeamEligibleForHallPass(team, event)) {
+        throw new ApiError(400, "Hall pass can only be emailed for confirmed and shortlisted registrations")
     }
 
     const leaderEmail = String(team.leaderId?.email || team.members?.[0]?.email || "").trim()

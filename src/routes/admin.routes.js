@@ -165,6 +165,9 @@ router.get("/wallet-monitor", adminAuth, adminSessionRateLimiter, getWalletRazor
 router.get("/inquiries", adminAuth, adminSessionRateLimiter, getAdminInquiriesHandler)
 router.patch("/inquiries/:id", adminAuth, adminSessionRateLimiter, updateAdminInquiryHandler)
 router.delete("/inquiries/:id", adminAuth, adminSessionRateLimiter, deleteAdminInquiryHandler)
+router.get("/book-calls", adminAuth, adminSessionRateLimiter, getAdminInquiriesHandler)
+router.patch("/book-calls/:id", adminAuth, adminSessionRateLimiter, updateAdminInquiryHandler)
+router.delete("/book-calls/:id", adminAuth, adminSessionRateLimiter, deleteAdminInquiryHandler)
 
 router.post("/users/:id/suspend", adminAuth, adminSessionRateLimiter, suspendUser)
 router.post("/users/:id/restrict", adminAuth, adminSessionRateLimiter, restrictUser)

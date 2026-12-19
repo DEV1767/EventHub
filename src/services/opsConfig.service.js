@@ -62,6 +62,12 @@ export const getReliableClientIp = (req) => {
     if (typeof vercelIp === "string" && vercelIp.trim()) {
         return vercelIp.split(",")[0].trim().replace(/^::ffff:/, "")
     }
+    if (process.env.TRUST_EDGE_IP === "true") {
+        const edgeIp = req.headers?.["cf-connecting-ip"] || req.headers?.["true-client-ip"]
+        if (typeof edgeIp === "string" && edgeIp.trim()) {
+            return edgeIp.split(",")[0].trim().replace(/^::ffff:/, "")
+        }
+    }
     const raw =
         req.ip ||
         req.headers?.["x-forwarded-for"]?.split(",")[0]?.trim() ||

@@ -26,7 +26,7 @@ export const getSuccessSampleRate = () => {
 export const getIgnoredRoutes = () => {
     const raw =
         process.env.LOG_IGNORE_ROUTES ??
-        "/,/favicon.ico,/robots.txt,/api/v1/webhooks/log-flush,/api/v1/public/status"
+        "/,/health,/healthz,/favicon.ico,/robots.txt,/api/v1/webhooks/log-flush,/api/v1/public/status"
     return raw
         .split(",")
         .map((item) => item.trim())

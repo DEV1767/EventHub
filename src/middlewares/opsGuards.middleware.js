@@ -10,7 +10,7 @@ const PAYMENT_VERIFY_PATHS = [
 ]
 
 const isBypassPath = (pathStr) => {
-    if (pathStr === "/" || pathStr === "/favicon.ico") return true
+    if (pathStr === "/" || pathStr === "/favicon.ico" || pathStr === "/health" || pathStr === "/healthz") return true
     return BYPASS_BAN_PREFIXES.some((prefix) => pathStr.startsWith(prefix))
 }
 

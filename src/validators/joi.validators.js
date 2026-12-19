@@ -195,6 +195,7 @@ export const createEventSchema = joi.object({
     foodSlots: joi.alternatives().try(joi.array(), joi.string()).optional(),
     customQuestions: joi.alternatives().try(joi.array(), joi.string()).optional(),
     isAiChatEnabled: joi.alternatives().try(joi.boolean(), joi.string(), joi.number().valid(0, 1)).optional(),
+    isPassGenerationEnabled: joi.alternatives().try(joi.boolean(), joi.string(), joi.number().valid(0, 1)).optional(),
     isMealDistributionEnabled: joi.alternatives().try(joi.boolean(), joi.string(), joi.number().valid(0, 1)).optional(),
     prizes: joi.alternatives().try(joi.object(), joi.string()).optional(),
     collectWinnerBankDetails: joi.alternatives().try(joi.boolean(), joi.string(), joi.number().valid(0, 1)).optional()
