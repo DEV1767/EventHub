@@ -261,6 +261,17 @@ const fetchQueryEmbedding = async (text) => {
     }
 }
 
+const ensureQdrantPayloadIndexes = async (qd) => {
+    for (const fieldName of ["event_id", "cache_version"]) {
+        await fetch(`${qd.url}/collections/${SEMANTIC_QDRANT_COLLECTION}/index`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", "api-key": qd.apiKey },
+            body: JSON.stringify({ field_name: fieldName, field_schema: "keyword" }),
+            signal: AbortSignal.timeout(3000)
+        }).catch(() => {})
+    }
+}
+
 const ensureQdrantSemanticCollection = async () => {
     if (qdrantCollectionReady) return true
     const qd = getQdrantEnv()
@@ -271,6 +282,11 @@ const ensureQdrantSemanticCollection = async () => {
             signal: AbortSignal.timeout(2500)
         })
         if (check.ok) {
+            const checkData = await check.json().catch(() => ({}))
+            const schema = checkData?.result?.payload_schema || {}
+            if (!schema.event_id || !schema.cache_version) {
+                await ensureQdrantPayloadIndexes(qd)
+            }
             qdrantCollectionReady = true
             return true
         }
@@ -283,6 +299,7 @@ const ensureQdrantSemanticCollection = async () => {
             signal: AbortSignal.timeout(3000)
         })
         if (createRes.ok) {
+            await ensureQdrantPayloadIndexes(qd)
             qdrantCollectionReady = true
             return true
         }
