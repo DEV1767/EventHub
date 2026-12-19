@@ -1,4 +1,5 @@
 import { ApiError } from "../utils/apiHandler.js"
+import INSTANCE_NAME from "../utils/serverIdentity.js"
 
 const errorHandler = (err, req, res, next) => {
     let error = err
@@ -38,7 +39,9 @@ const errorHandler = (err, req, res, next) => {
     res.locals.errorMessage = error.message
     res.locals.errorStack = error.stack
 
-    const isProd = process.env.NODE_ENV === "production"
+    const isHostedRuntime = Boolean(process.env.RENDER || process.env.VERCEL)
+    const isProd = process.env.NODE_ENV === "production" || isHostedRuntime
+    const showDebugStack = !isProd && process.env.EXPOSE_ERROR_STACK === "true"
     const isServerError = error.statusCode >= 500
     const requestId = req.requestId || res.locals.requestId || null
 
@@ -46,11 +49,12 @@ const errorHandler = (err, req, res, next) => {
         success: false,
         statusCode: error.statusCode,
         requestId,
+        server: INSTANCE_NAME,
         ...(error.code ? { code: error.code } : {}),
         ...(error.ref ? { ref: error.ref } : {}),
         message: isProd && isServerError ? "Internal Server Error" : error.message,
         ...(isProd && isServerError ? {} : { errors: error.errors }),
-        ...(process.env.NODE_ENV === "development" && { stack: error.stack })
+        ...(showDebugStack ? { stack: error.stack } : {})
     }
 
     return res.status(error.statusCode).json(response)

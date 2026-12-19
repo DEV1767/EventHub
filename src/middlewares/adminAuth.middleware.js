@@ -14,32 +14,45 @@ import { consumeStepUpToken } from "../services/stepUp.service.js"
 export const ADMIN_SESSION_COOKIE = "admin_session"
 
 const getAdminAllowedOrigins = () => {
-    const raw = (process.env.CLIENT_ORIGIN || "").trim()
-    if (raw) {
-        return raw
-            .split(",")
-            .map((o) => o.trim().replace(/\/$/, ""))
-            .filter((o) => o && o !== "*")
-    }
-    if (process.env.NODE_ENV !== "production") {
-        const devOrigin = (process.env.FRONTEND_URL || "http://localhost:5173").trim().replace(/\/$/, "")
-        return devOrigin ? [devOrigin] : []
-    }
-    return []
+    const rawList = [
+        process.env.CLIENT_ORIGIN || "",
+        process.env.ADMIN_DASHBOARD_URL || ""
+    ]
+        .join(",")
+        .split(",")
+        .map((o) => o.trim().replace(/\/$/, ""))
+        .filter((o) => o && o !== "*")
+
+    const defaults = [
+        "https://eventhubadmin.vercel.app",
+        ...(process.env.NODE_ENV !== "production"
+            ? [
+                  "http://localhost:5173",
+                  "http://127.0.0.1:5173",
+                  "http://localhost:5174",
+                  "http://127.0.0.1:5174",
+                  (process.env.FRONTEND_URL || "").trim().replace(/\/$/, "")
+              ]
+            : [])
+    ].filter(Boolean)
+
+    return Array.from(new Set([...rawList, ...defaults]))
 }
 
 export const adminCors = cors({
     origin: (origin, callback) => {
         if (!origin) return callback(null, true)
+        const cleanOrigin = origin.replace(/\/$/, "")
         const allowed = getAdminAllowedOrigins()
-        if (allowed.includes(origin.replace(/\/$/, ""))) {
+        const isLocalDev = process.env.NODE_ENV !== "production" && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(cleanOrigin)
+        if (allowed.includes(cleanOrigin) || isLocalDev) {
             return callback(null, true)
         }
         return callback(null, false)
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "X-CSRF-Token", "X-StepUp-Token"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-CSRF-Token", "X-StepUp-Token"],
     optionsSuccessStatus: 204
 })
 

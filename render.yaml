@@ -132,7 +132,7 @@ services:
     envVars:
       - fromGroup: eventhub-shared-env
       - key: SERVER_NAME
-        value: render-server-1
+        value: server-1
 
   - type: web
     name: eventhub-backend-2
@@ -145,7 +145,7 @@ services:
     envVars:
       - fromGroup: eventhub-shared-env
       - key: SERVER_NAME
-        value: render-server-2
+        value: server-2
 
   - type: pserv
     name: eventhub-ai
