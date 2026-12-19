@@ -9,7 +9,8 @@ import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
-import { buildTeamRegistrationSuccessEmailHtml, buildSubmissionShortlistedEmailHtml } from "../utils/emailTemplates.js"
+import { buildSubmissionShortlistedEmailHtml } from "../utils/emailTemplates.js"
+import { dispatchTeamRegistrationEmail, buildHallPassAttachments } from "../services/hallPassEmail.service.js"
 import { warmEventCheckInCache } from "./event.controllers.js"
 import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
@@ -622,39 +623,12 @@ export const registerTeam = asyncHandler(async (req, res) => {
 
     await team.populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status")
 
-    dispatchNotificationWithFallback({
-        to: req.user.email,
-        subject: registrationStatus === "confirmed"
-            ? `Team Registration Successful: ${event.title}`
-            : `Team Registration Received: ${event.title}`,
-        html: buildTeamRegistrationSuccessEmailHtml({
-            userName: req.user.name,
-            eventTitle: event.title,
-            registrationNumber: regNumber,
-            teamName: team.teamName,
-            paymentStatus,
-            registrationStatus,
-            venue: event.venue,
-            startDate: event.startDate,
-            members: team.members
-        }),
-        qstashPayload: {
-            type: "REGISTRATION_CONFIRMED",
-            refType: "registration",
-            refId: String(team._id),
-            data: {
-                userEmail: req.user.email,
-                userName: req.user.name,
-                eventTitle: event.title,
-                registrationNumber: regNumber,
-                teamName: team.teamName,
-                paymentStatus,
-                registrationStatus,
-                venue: event.venue,
-                startDate: event.startDate,
-                members: team.members
-            }
-        }
+    await dispatchTeamRegistrationEmail({
+        team,
+        event,
+        leaderEmail: req.user.email,
+        leaderName: req.user.name,
+        deduplicationPrefix: "reg-create"
     })
 
     return res.status(201).json(
@@ -797,7 +771,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Status must be either 'verified' or 'rejected'")
     }
 
-    const team = await Team.findById(teamId).populate("eventId")
+    const team = await Team.findById(teamId).populate("eventId").populate("leaderId", "name email")
     if (!team) {
         throw new ApiError(404, "Team registration not found")
     }
@@ -857,6 +831,16 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 
     await team.save()
 
+    if (team.registrationStatus === "confirmed" && team.leaderId?.email) {
+        await dispatchTeamRegistrationEmail({
+            team,
+            event,
+            leaderEmail: team.leaderId.email,
+            leaderName: team.leaderId.name,
+            deduplicationPrefix: "reg-verify-pay"
+        }).catch(() => {})
+    }
+
     return res.status(200).json(
         new ApiResponse(200, team, `Payment successfully ${status}`)
     )
@@ -865,7 +849,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 export const checkInTeam = asyncHandler(async (req, res) => {
     const { teamId } = req.params
 
-    const team = await Team.findById(teamId).populate("eventId")
+    const team = await Team.findById(teamId).populate("eventId").populate("leaderId", "name email")
     if (!team) {
         throw new ApiError(404, "Team registration not found")
     }
@@ -983,9 +967,21 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
         }
 
         if (sendEmail && team.leaderId?.email) {
+            const isConfirmedPass = team.registrationStatus === "confirmed"
+            const regNo = team.registrationNumber || team._id.toString()
+            const attachments = isConfirmedPass
+                ? await buildHallPassAttachments({
+                    teamId: String(team._id),
+                    eventId: String(event._id),
+                    registrationNumber: regNo,
+                    qrDataUrl: team.qrCode || ""
+                })
+                : []
             const emailRes = await sendDirectEmail({
                 to: team.leaderId.email,
-                subject: `Shortlisted for Final Round: ${event.title}`,
+                subject: isConfirmedPass
+                    ? `Shortlisted & Confirmed — Hall Pass: ${event.title} (${regNo})`
+                    : `Shortlisted for Final Round: ${event.title}`,
                 telemetry: {
                     type: "SUBMISSION_SHORTLISTED",
                     requestId: req.requestId || "",
@@ -997,8 +993,13 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
                     eventTitle: event.title,
                     teamName: team.teamName,
                     feedback: feedback?.trim() || "",
-                    finalFee
-                })
+                    finalFee,
+                    registrationNumber: regNo,
+                    teamId: String(team._id),
+                    eventId: String(event._id),
+                    isConfirmed: isConfirmedPass
+                }),
+                attachments
             })
             if (emailRes?.success) {
                 team.submissionReview.emailSentAt = new Date()
@@ -1012,6 +1013,16 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
     }
 
     await team.save()
+
+    if (!sendEmail && team.registrationStatus === "confirmed" && team.leaderId?.email) {
+        await dispatchTeamRegistrationEmail({
+            team,
+            event,
+            leaderEmail: team.leaderId.email,
+            leaderName: team.leaderId.name,
+            deduplicationPrefix: "reg-shortlist-confirm"
+        }).catch(() => {})
+    }
 
     return res.status(200).json(
         new ApiResponse(200, team, `Team submission marked as ${status}`)
@@ -1077,9 +1088,21 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
         }
 
         const effectiveFeedback = trimmedCustomMsg || team.submissionReview?.feedback || ""
+        const isConfirmedPass = team.registrationStatus === "confirmed"
+        const regNo = team.registrationNumber || team._id.toString()
+        const attachments = isConfirmedPass
+            ? await buildHallPassAttachments({
+                teamId: String(team._id),
+                eventId: String(event._id),
+                registrationNumber: regNo,
+                qrDataUrl: team.qrCode || ""
+            })
+            : []
         const emailResult = await sendDirectEmail({
             to: leaderEmail,
-            subject: `Shortlisted for Final Round: ${event.title}`,
+            subject: isConfirmedPass
+                ? `Shortlisted & Confirmed — Hall Pass: ${event.title} (${regNo})`
+                : `Shortlisted for Final Round: ${event.title}`,
             telemetry: {
                 type: "SUBMISSION_SHORTLISTED",
                 requestId: req.requestId || "",
@@ -1091,8 +1114,13 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
                 eventTitle: event.title,
                 teamName: team.teamName,
                 feedback: effectiveFeedback,
-                finalFee
-            })
+                finalFee,
+                registrationNumber: regNo,
+                teamId: String(team._id),
+                eventId: String(event._id),
+                isConfirmed: isConfirmedPass
+            }),
+            attachments
         })
 
         if (emailResult?.success) {
@@ -1192,7 +1220,7 @@ export const submitFinalPayment = asyncHandler(async (req, res) => {
     const { teamId } = req.params
     const { transactionId } = req.body
 
-    const team = await Team.findById(teamId).populate("eventId")
+    const team = await Team.findById(teamId).populate("eventId").populate("leaderId", "name email")
     if (!team) {
         throw new ApiError(404, "Team registration not found")
     }
@@ -1241,7 +1269,7 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Status must be either 'verified' or 'rejected'")
     }
 
-    const team = await Team.findById(teamId).populate("eventId")
+    const team = await Team.findById(teamId).populate("eventId").populate("leaderId", "name email")
     if (!team) {
         throw new ApiError(404, "Team registration not found")
     }
@@ -1274,6 +1302,16 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
     }
 
     await team.save()
+
+    if (team.registrationStatus === "confirmed" && team.leaderId?.email) {
+        await dispatchTeamRegistrationEmail({
+            team,
+            event,
+            leaderEmail: team.leaderId.email,
+            leaderName: team.leaderId.name,
+            deduplicationPrefix: "reg-final-pay"
+        }).catch(() => {})
+    }
 
     return res.status(200).json(
         new ApiResponse(200, team, `Final payment has been ${status}`)

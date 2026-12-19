@@ -23,7 +23,18 @@ export const transporter = nodemailer.createTransport({
 const getSenderAddress = () =>
     process.env.EMAIL_FROM || (process.env.APP_EMAIL ? `EventHub Notifications <${process.env.APP_EMAIL}>` : "")
 
-const sendViaResend = async ({ to, subject, html }) => {
+const normalizeEmailAttachments = (attachments = []) =>
+    (Array.isArray(attachments) ? attachments : [])
+        .filter((att) => att && att.filename && att.contentBase64)
+        .map((att) => ({
+            filename: String(att.filename),
+            contentBase64: String(att.contentBase64),
+            contentType: String(att.contentType || "application/octet-stream"),
+            cid: att.cid ? String(att.cid) : ""
+        }))
+
+const sendViaResend = async ({ to, subject, html, attachments = [] }) => {
+    const cleanAttachments = normalizeEmailAttachments(attachments)
     const response = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
@@ -34,7 +45,15 @@ const sendViaResend = async ({ to, subject, html }) => {
             from: getSenderAddress() || "EventHub <onboarding@resend.dev>",
             to: Array.isArray(to) ? to : [to],
             subject,
-            html
+            html,
+            ...(cleanAttachments.length > 0
+                ? {
+                    attachments: cleanAttachments.map((att) => ({
+                        filename: att.filename,
+                        content: att.contentBase64
+                    }))
+                }
+                : {})
         }),
         signal: AbortSignal.timeout(10000)
     })
@@ -94,7 +113,7 @@ const getBrevoAccounts = () => {
     return accounts
 }
 
-const sendViaBrevo = async ({ to, subject, html }, account = null) => {
+const sendViaBrevo = async ({ to, subject, html, attachments = [] }, account = null) => {
     const target = account || getBrevoAccounts()[0]
     if (!target) {
         throw new Error("No Brevo API key configured")
@@ -103,6 +122,7 @@ const sendViaBrevo = async ({ to, subject, html }, account = null) => {
         throw new Error("APP_EMAIL or BREVO_SENDER_EMAIL is required for Brevo delivery")
     }
 
+    const cleanAttachments = normalizeEmailAttachments(attachments)
     const response = await fetch("https://api.brevo.com/v3/smtp/email", {
         method: "POST",
         headers: {
@@ -116,7 +136,15 @@ const sendViaBrevo = async ({ to, subject, html }, account = null) => {
             },
             to: (Array.isArray(to) ? to : [to]).map(email => ({ email })),
             subject,
-            htmlContent: html
+            htmlContent: html,
+            ...(cleanAttachments.length > 0
+                ? {
+                    attachment: cleanAttachments.map((att) => ({
+                        name: att.filename,
+                        content: att.contentBase64
+                    }))
+                }
+                : {})
         }),
         signal: AbortSignal.timeout(10000)
     })
@@ -167,7 +195,7 @@ const activeEmailProvider = getResendApiKey()
             : "SMTP fallback (blocked on Render Free)"
 console.log(`[EMAIL] Active delivery provider: ${activeEmailProvider}`)
 
-export const sendDirectEmail = async ({ to, subject, html, telemetry = null }) => {
+export const sendDirectEmail = async ({ to, subject, html, attachments = [], telemetry = null }) => {
     const recordIfEnabled = async (mailResult) => {
         if (telemetry?.skip) return mailResult
         await recordEmailDelivery({
@@ -183,10 +211,11 @@ export const sendDirectEmail = async ({ to, subject, html, telemetry = null }) =
 
     const errors = []
     const now = Date.now()
+    const cleanAttachments = normalizeEmailAttachments(attachments)
 
     if (getResendApiKey()) {
         try {
-            return await recordIfEnabled(await sendViaResend({ to, subject, html }))
+            return await recordIfEnabled(await sendViaResend({ to, subject, html, attachments: cleanAttachments }))
         } catch (err) {
             errors.push(`Resend: ${err?.message || "Failed"}`)
             console.warn(`[EMAIL_FALLBACK] Resend failed; trying next provider: ${err?.message}`)
@@ -199,7 +228,7 @@ export const sendDirectEmail = async ({ to, subject, html, telemetry = null }) =
 
     for (const account of [...readyBrevo, ...cooledBrevo]) {
         try {
-            const res = await sendViaBrevo({ to, subject, html }, account)
+            const res = await sendViaBrevo({ to, subject, html, attachments: cleanAttachments }, account)
             brevoCooldownUntil.delete(account.label)
             return await recordIfEnabled(res)
         } catch (err) {
@@ -226,7 +255,17 @@ export const sendDirectEmail = async ({ to, subject, html, telemetry = null }) =
                 from: getSenderAddress(),
                 to,
                 subject,
-                html
+                html,
+                ...(cleanAttachments.length > 0
+                    ? {
+                        attachments: cleanAttachments.map((att) => ({
+                            filename: att.filename,
+                            content: Buffer.from(att.contentBase64, "base64"),
+                            contentType: att.contentType,
+                            ...(att.cid ? { cid: att.cid } : {})
+                        }))
+                    }
+                    : {})
             })
             return await recordIfEnabled({ success: true, provider: "smtp", messageId: info.messageId })
         } catch (error) {
@@ -243,7 +282,7 @@ export const sendDirectEmail = async ({ to, subject, html, telemetry = null }) =
     return await recordIfEnabled({ success: false, error: combinedError })
 }
 
-export const dispatchNotificationWithFallback = async ({ to, subject, html, qstashPayload, deduplicationId }) => {
+export const dispatchNotificationWithFallback = async ({ to, subject, html, attachments = [], qstashPayload, deduplicationId }) => {
     let queued = false
     if (process.env.QSTASH_TOKEN && process.env.APP_URL) {
         try {
@@ -270,6 +309,7 @@ export const dispatchNotificationWithFallback = async ({ to, subject, html, qsta
             to,
             subject,
             html,
+            attachments,
             telemetry: {
                 type: qstashPayload?.type || "GENERIC",
                 requestId: getRequestId() || "",

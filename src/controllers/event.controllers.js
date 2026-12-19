@@ -1352,11 +1352,11 @@ export const exportEventData = asyncHandler(async (req, res) => {
 
     const [teams, expenses] = await Promise.all([
         Team.find({ eventId: id })
-            .populate("leaderId", "name firstname lastname email phonenumber department collegename usn")
+            .populate("leaderId", "name firstname lastname email phonenumber department collegename usn collegeId")
             .sort({ createdAt: 1 })
             .lean(),
         Expense.find({ eventId: id })
-            .populate("submittedBy", "name email role")
+            .populate("coordinatorId", "name email role")
             .sort({ createdAt: 1 })
             .lean()
     ])
@@ -1368,10 +1368,10 @@ export const exportEventData = asyncHandler(async (req, res) => {
         (acc, t) => acc + (Array.isArray(t.members) && t.members.length > 0 ? t.members.length : 1),
         0
     )
-    const totalExpenses = expenses.reduce((sum, ex) => sum + (Number(ex.amount) || 0), 0)
+    const totalExpenses = expenses.reduce((sum, ex) => sum + (Number(ex.requestedAmount ?? ex.amount) || 0), 0)
     const approvedExpenses = expenses
-        .filter((ex) => ex.status === "approved")
-        .reduce((sum, ex) => sum + (Number(ex.amount) || 0), 0)
+        .filter((ex) => (ex.approvalStatus || ex.status) === "approved")
+        .reduce((sum, ex) => sum + (Number(ex.approvedAmount ?? ex.requestedAmount ?? ex.amount) || 0), 0)
 
     const formattedTeams = teams.map((t) => {
         const isLocked = t.detailsUnlocked === false
@@ -1381,6 +1381,8 @@ export const exportEventData = asyncHandler(async (req, res) => {
             registrationNumber: t.registrationNumber || "",
             registrationStatus: t.registrationStatus || "",
             paymentStatus: t.paymentStatus || "",
+            submissionStatus: t.submissionStatus || "not_required",
+            domainTrack: t.domainTrack || "",
             transactionId: t.transactionId || "",
             amountPaid: Number(t.amountPaid || event.registrationFee || 0),
             detailsUnlocked: !isLocked,
@@ -1392,9 +1394,15 @@ export const exportEventData = asyncHandler(async (req, res) => {
                   `${t.leaderId?.firstname || ""} ${t.leaderId?.lastname || ""}`.trim() ||
                   t.members?.[0]?.name ||
                   "",
+            leaderUsn: isLocked
+                ? ""
+                : (t.leaderId?.usn || t.leaderId?.collegeId || t.members?.[0]?.collegeId || t.members?.[0]?.usn || ""),
             leaderEmail: isLocked ? "" : (t.leaderId?.email || t.members?.[0]?.email || ""),
-            leaderPhone: isLocked ? "" : (t.leaderId?.phonenumber || t.members?.[0]?.phone || ""),
+            leaderPhone: isLocked
+                ? ""
+                : (t.leaderId?.phonenumber || t.members?.[0]?.phonenumber || t.members?.[0]?.phone || ""),
             department: isLocked ? "" : (t.leaderId?.department || t.members?.[0]?.department || ""),
+            customAnswers: isLocked ? [] : (Array.isArray(t.customAnswers) ? t.customAnswers : []),
             members: isLocked
                 ? []
                 : Array.isArray(t.members)
@@ -1403,7 +1411,7 @@ export const exportEventData = asyncHandler(async (req, res) => {
                         email: m.email || "",
                         usn: m.usn || m.collegeId || "",
                         department: m.department || "",
-                        phone: m.phone || ""
+                        phone: m.phonenumber || m.phone || ""
                     }))
                     : [],
             createdAt: t.createdAt || null
@@ -1414,10 +1422,12 @@ export const exportEventData = asyncHandler(async (req, res) => {
         expenseId: String(ex._id),
         title: ex.title || ex.description || ex.category || "Expense",
         category: ex.category || "Other",
-        amount: Number(ex.amount || 0),
-        status: ex.status || "pending",
-        submittedBy: ex.submittedBy?.name || ex.submittedBy?.email || "",
-        notes: ex.notes || ex.remarks || "",
+        amount: Number(ex.requestedAmount ?? ex.amount ?? 0),
+        approvedAmount: Number(ex.approvedAmount ?? 0),
+        status: ex.approvalStatus || ex.status || "pending",
+        paymentStatus: ex.paymentStatus || "pending",
+        submittedBy: ex.coordinatorId?.name || ex.coordinatorId?.email || "",
+        notes: ex.rejectionReason || ex.notes || ex.remarks || "",
         createdAt: ex.createdAt || null
     }))
 

@@ -977,7 +977,9 @@ export const confirmStuckRegistration = asyncHandler(async (req, res) => {
                         registrationStatus: team.registrationStatus,
                         venue: team.eventId?.venue || "",
                         startDate: team.eventId?.startDate,
-                        members: team.members || []
+                        members: team.members || [],
+                        teamId: String(team._id),
+                        eventId: String(team.eventId?._id || team.eventId || "")
                     }
                 }
                 const pub = await qstashClient.publishJSON({

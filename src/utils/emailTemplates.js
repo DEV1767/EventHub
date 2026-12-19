@@ -1,3 +1,5 @@
+import { buildQrPassHtmlTable, createQrPassImageUrl } from "./qr.js"
+
 const escapeHtml = (value) =>
     String(value ?? "")
         .replace(/&/g, "&amp;")
@@ -259,6 +261,52 @@ const formatTeamRosterRows = (members = []) =>
         })
         .join("")
 
+const renderHallPassBoxHtml = ({
+    isConfirmed,
+    registrationNumber,
+    teamId = "",
+    eventId = "",
+    qrPassUrl = "",
+    pendingSubtitle = "Pending verification — your QR Hall Pass will be emailed automatically once approved."
+}) => {
+    const resolvedQrUrl =
+        qrPassUrl ||
+        (isConfirmed && teamId && eventId && registrationNumber
+            ? createQrPassImageUrl({ teamId, registrationNumber, eventId })
+            : "")
+    const inlineQrHtml =
+        isConfirmed && !resolvedQrUrl && teamId && eventId && registrationNumber
+            ? buildQrPassHtmlTable(teamId, registrationNumber, eventId, 5)
+            : ""
+
+    return `
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 18px 0;">
+            <tr>
+                <td align="center" style="background-color: #FFF7ED; border: 2px dashed #FB923C; border-radius: 14px; padding: 18px 14px;">
+                    <div style="font-size: 11px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; color: #EA580C; margin-bottom: 6px;">
+                        ${isConfirmed ? "Official Gate &amp; Meal Hall Pass" : "Registration ID"}
+                    </div>
+                    <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 19px; font-weight: 800; letter-spacing: 1px; color: #0F172A; line-height: 1.25; white-space: nowrap;">
+                        ${escapeHtml(registrationNumber)}
+                    </div>
+                    ${isConfirmed && resolvedQrUrl ? `
+                    <div style="margin: 14px auto 10px auto; display: inline-block; background-color: #FFFFFF; padding: 10px; border-radius: 12px; border: 1px solid #FED7AA;">
+                        <img src="${escapeHtml(resolvedQrUrl)}" alt="QR Hall Pass ${escapeHtml(registrationNumber)}" width="190" height="190" style="display: block; width: 190px; height: 190px; border: 0;" />
+                    </div>` : isConfirmed && inlineQrHtml ? `
+                    <div style="margin: 14px auto 10px auto; display: inline-block; background-color: #FFFFFF; padding: 8px; border-radius: 12px; border: 1px solid #FED7AA;">
+                        ${inlineQrHtml}
+                    </div>` : ""}
+                    <div style="font-size: 12px; font-weight: 600; color: #C2410C; margin-top: 6px; line-height: 1.5;">
+                        ${isConfirmed
+                            ? "Your Hall Pass QR PNG is also attached to this email. Save it on your phone and show it at the venue gate &amp; meal counter (no login required!)."
+                            : escapeHtml(pendingSubtitle)}
+                    </div>
+                </td>
+            </tr>
+        </table>
+    `
+}
+
 export const buildTeamRegistrationSuccessEmailHtml = ({
     userName,
     eventTitle,
@@ -268,7 +316,10 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
     registrationStatus = "confirmed",
     venue = "",
     startDate = "",
-    members = []
+    members = [],
+    teamId = "",
+    eventId = "",
+    qrPassUrl = ""
 }) => {
     const isConfirmed = registrationStatus === "confirmed"
     const portalUrl = getFrontendBaseUrl()
@@ -276,42 +327,33 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
     const rosterHtml = formatTeamRosterRows(members)
 
     return renderEmailLayout({
-        badge: isConfirmed ? "Team Registered" : "Registration Received",
-        heading: isConfirmed ? "Team Registration Successful!" : "Team Registration Submitted!",
-        preheader: `Team ${teamName} (${registrationNumber}) registered for ${eventTitle}.`,
+        badge: isConfirmed ? "Hall Pass Confirmed" : "Registration Received",
+        heading: isConfirmed ? "Registration Confirmed — Your Hall Pass" : "Registration Submitted!",
+        preheader: `${teamName} (${registrationNumber}) registered for ${eventTitle}.`,
         portalUrl,
         bodyHtml: `
             <p style="margin: 0 0 18px 0; font-size: 15px; line-height: 1.65; color: #475569;">
                 Hello <strong style="color: #0F172A;">${escapeHtml(userName)}</strong>,<br />
                 ${isConfirmed
-                    ? `Your team <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> is officially registered for <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>!`
-                    : `We have received your registration for team <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> in <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>.`}
+                    ? `Your registration for <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> in <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong> is confirmed!`
+                    : `We have received your registration for <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> in <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>.`}
             </p>
 
-            <!-- Highlighted Registration Pass Banner -->
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 18px 0;">
-                <tr>
-                    <td align="center" style="background-color: #FFF7ED; border: 2px dashed #FB923C; border-radius: 14px; padding: 16px 12px;">
-                        <div style="font-size: 11px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; color: #EA580C; margin-bottom: 6px;">
-                            Team Registration ID
-                        </div>
-                        <div style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 19px; font-weight: 800; letter-spacing: 1px; color: #0F172A; line-height: 1.25; white-space: nowrap;">
-                            ${escapeHtml(registrationNumber)}
-                        </div>
-                        <div style="font-size: 12px; font-weight: 600; color: #C2410C; margin-top: 6px;">
-                            ${isConfirmed
-                                ? "Your QR Gate Pass is active in your EventHub dashboard"
-                                : "Pending coordinator verification — QR pass unlocks after approval"}
-                        </div>
-                    </td>
-                </tr>
-            </table>
+            <!-- Highlighted Registration ID & Official QR Hall Pass -->
+            ${renderHallPassBoxHtml({
+                isConfirmed,
+                registrationNumber,
+                teamId,
+                eventId,
+                qrPassUrl
+            })}
 
             <!-- Event & Payment Summary -->
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border: 1px solid #FED7AA; border-radius: 14px; overflow: hidden; margin: 18px 0;">
                 ${formatDetailRows([
                     { label: "Event", value: eventTitle },
-                    { label: "Team Name", value: teamName },
+                    { label: "Registration ID", value: registrationNumber },
+                    { label: "Team / Entry", value: teamName },
                     ...(members.length > 0 ? [{ label: "Team Size", value: `${members.length} Member${members.length === 1 ? "" : "s"}` }] : []),
                     ...(venue ? [{ label: "Venue", value: venue }] : []),
                     ...(formattedStart ? [{ label: "Starts", value: formattedStart }] : []),
@@ -322,7 +364,7 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
             ${rosterHtml ? `
             <!-- Team Roster -->
             <div style="font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.7px; color: #EA580C; margin: 18px 0 8px 0;">
-                Registered Team Roster
+                Registered Roster
             </div>
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFFFF; border: 1px solid #FED7AA; border-radius: 14px; overflow: hidden; margin-bottom: 20px;">
                 ${rosterHtml}
@@ -332,7 +374,7 @@ export const buildTeamRegistrationSuccessEmailHtml = ({
                 <tr>
                     <td align="center">
                         <a href="${escapeHtml(portalUrl)}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #FF6B00; background-image: linear-gradient(135deg, #FF7A1A 0%, #EA580C 100%); padding: 13px 28px; font-size: 14.5px; font-weight: 700; color: #FFFFFF; text-decoration: none; border-radius: 12px; white-space: nowrap;">
-                            View Team &amp; QR Pass &rarr;
+                            Open EventHub Portal &rarr;
                         </a>
                     </td>
                 </tr>
@@ -349,22 +391,35 @@ export const buildSubmissionShortlistedEmailHtml = ({
     eventTitle,
     teamName,
     feedback,
-    finalFee = 0
+    finalFee = 0,
+    registrationNumber = "",
+    teamId = "",
+    eventId = "",
+    isConfirmed = false,
+    qrPassUrl = ""
 }) =>
     renderEmailLayout({
-        badge: "Shortlisted",
-        heading: "Congratulations! You're in the Final Round",
+        badge: isConfirmed ? "Shortlisted & Confirmed" : "Shortlisted",
+        heading: isConfirmed ? "Shortlisted! Here Is Your Hall Pass" : "Congratulations! You're in the Final Round",
         preheader: `Team ${teamName} has been shortlisted for ${eventTitle}.`,
         bodyHtml: `
             <p style="margin: 0 0 16px 0; font-size: 15px; line-height: 1.65; color: #475569;">
                 Dear <strong style="color: #0F172A;">${escapeHtml(userName)}</strong>,<br />
                 Great news! Your team <strong style="color: #EA580C;">${escapeHtml(teamName)}</strong> has been selected in the screening round for <strong style="color: #0F172A;">${escapeHtml(eventTitle)}</strong>.
             </p>
+            ${isConfirmed && registrationNumber ? renderHallPassBoxHtml({
+                isConfirmed: true,
+                registrationNumber,
+                teamId,
+                eventId,
+                qrPassUrl
+            }) : ""}
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #FFFBF7; border: 1px solid #FED7AA; border-radius: 14px; overflow: hidden; margin: 18px 0;">
                 ${formatDetailRows([
                     { label: "Event", value: eventTitle },
+                    ...(registrationNumber ? [{ label: "Registration ID", value: registrationNumber }] : []),
                     { label: "Team Name", value: teamName },
-                    { label: "Status", value: "SHORTLISTED" },
+                    { label: "Status", value: isConfirmed ? "SHORTLISTED & CONFIRMED" : "SHORTLISTED" },
                     ...(finalFee > 0 ? [{ label: "Final Participation Fee", value: `₹${finalFee}` }] : [])
                 ])}
             </table>
@@ -378,8 +433,10 @@ export const buildSubmissionShortlistedEmailHtml = ({
             </table>` : ""}
             <p style="margin: 0; font-size: 14px; line-height: 1.6; color: #475569;">
                 ${finalFee > 0
-                    ? `<strong>Next Step:</strong> Log in to EventHub and complete the final participation fee of <strong style="color: #EA580C;">₹${escapeHtml(finalFee)}</strong> to unlock your final gate pass.`
-                    : `Your final participation spot is confirmed! Check your dashboard for event-day check-in instructions.`}
+                    ? `<strong>Next Step:</strong> Log in to EventHub and complete the final participation fee of <strong style="color: #EA580C;">₹${escapeHtml(finalFee)}</strong> to unlock your Hall Pass.`
+                    : isConfirmed
+                        ? `Your final participation spot is confirmed! Save the attached Hall Pass PNG for quick check-in on event day.`
+                        : `Your final participation spot is confirmed!`}
             </p>
         `
     })

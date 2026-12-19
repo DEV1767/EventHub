@@ -10,6 +10,7 @@ import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { flushLogBuffer } from "../services/logFlush.service.js"
 import { recordEmailDelivery, resolveNotificationRecipient } from "../services/emailLog.service.js"
+import { buildHallPassAttachments } from "../services/hallPassEmail.service.js"
 
 const verifyQStashRequest = async (req) => {
     const signature = req.headers["upstash-signature"]
@@ -59,12 +60,21 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
     let mailResult = { success: true }
     let handledEmail = true
     if (type === "REGISTRATION_CONFIRMED") {
+        const isConfirmed = data?.registrationStatus === "confirmed"
+        const hallPassAttachments =
+            isConfirmed && data?.teamId && data?.eventId && data?.registrationNumber
+                ? await buildHallPassAttachments({
+                    teamId: data.teamId,
+                    eventId: data.eventId,
+                    registrationNumber: data.registrationNumber
+                })
+                : []
         mailResult = await sendDirectEmail({
             to: data.userEmail,
             telemetry: { skip: true },
-            subject: data.registrationStatus === "pending"
-                ? `Team Registration Received: ${data.eventTitle}`
-                : `Team Registration Successful: ${data.eventTitle}`,
+            subject: isConfirmed
+                ? `Your Hall Pass is Ready: ${data.eventTitle}${data.registrationNumber ? ` (${data.registrationNumber})` : ""}`
+                : `Registration Received: ${data.eventTitle}`,
             html: buildTeamRegistrationSuccessEmailHtml({
                 userName: data.userName,
                 eventTitle: data.eventTitle,
@@ -74,8 +84,12 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
                 registrationStatus: data.registrationStatus,
                 venue: data.venue,
                 startDate: data.startDate,
-                members: data.members
-            })
+                members: data.members,
+                teamId: data.teamId || "",
+                eventId: data.eventId || "",
+                qrPassUrl: data.qrPassUrl || ""
+            }),
+            attachments: hallPassAttachments
         })
     } else if (type === "SUBMISSION_SHORTLISTED") {
         mailResult = await sendDirectEmail({

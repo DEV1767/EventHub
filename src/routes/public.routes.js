@@ -1,7 +1,9 @@
 import { Router } from "express"
+import QRCode from "qrcode"
 import { getPublicSystemStatus } from "../controllers/adminOps.controllers.js"
 import { submitPublicInquiryHandler } from "../controllers/contactBooking.controllers.js"
 import { apiRateLimiter, inquiryRateLimiter } from "../middlewares/rateLimiter.middlewares.js"
+import { verifyQrPayload } from "../utils/qr.js"
 import { ApiError } from "../utils/apiHandler.js"
 
 const router = Router()
@@ -9,6 +11,33 @@ const router = Router()
 router.get("/status", apiRateLimiter, getPublicSystemStatus)
 router.post("/inquiries", inquiryRateLimiter, submitPublicInquiryHandler)
 router.post("/bookings", inquiryRateLimiter, submitPublicInquiryHandler)
+
+router.get("/qr-pass.png", apiRateLimiter, async (req, res, next) => {
+    try {
+        const { tid, reg, eid, sig } = req.query || {}
+        const verification = verifyQrPayload({
+            tid: String(tid || ""),
+            reg: String(reg || ""),
+            eid: String(eid || ""),
+            sig: String(sig || "")
+        })
+        if (!verification.isValid) {
+            return res.status(403).json({ success: false, message: "Invalid QR pass signature" })
+        }
+        const pngBuffer = await QRCode.toBuffer(JSON.stringify(verification.data), {
+            type: "png",
+            errorCorrectionLevel: "M",
+            margin: 2,
+            width: 360,
+            color: { dark: "#000000", light: "#ffffff" }
+        })
+        res.setHeader("Content-Type", "image/png")
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable")
+        return res.status(200).send(pngBuffer)
+    } catch (err) {
+        return next(new ApiError(500, "Failed to render QR pass"))
+    }
+})
 
 if (process.env.NODE_ENV !== "production") {
     router.get("/_test-500", () => {
