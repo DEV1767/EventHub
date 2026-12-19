@@ -11,6 +11,9 @@ export const BANS_IPS_KEY = "bans:ips"
 export const DEFAULT_RATE_LIMITS = {
     "auth.login": { limit: 15, windowSec: 900, keyMode: "email_ip", ipCeiling: 1000 },
     "auth.other": { limit: 15, windowSec: 900, keyMode: "user_or_ip" },
+    "public.inquiry": { limit: 8, windowSec: 900, keyMode: "user_or_ip" },
+    "email.bulk": { limit: 10, windowSec: 900, keyMode: "user_or_ip" },
+    scanner: { limit: 600, windowSec: 300, keyMode: "user_or_ip" },
     payment: { limit: 30, windowSec: 900, keyMode: "user_or_ip" },
     register: { limit: 30, windowSec: 900, keyMode: "user_or_ip" },
     upload: { limit: 30, windowSec: 900, keyMode: "user_or_ip" },

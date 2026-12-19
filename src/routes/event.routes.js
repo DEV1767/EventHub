@@ -21,7 +21,7 @@ import {
 } from "../controllers/event.controllers.js"
 import { verifyJWT, authorizeRoles, blockRestricted } from "../middlewares/auth.middleware.js";
 import { upload, uploadPdf } from "../middlewares/multer.middlewares.js"
-import { uploadRateLimiter, aiOpsRateLimiter, analyticsRateLimiter } from "../middlewares/rateLimiter.middlewares.js";
+import { uploadRateLimiter, aiOpsRateLimiter, analyticsRateLimiter, authRateLimiter } from "../middlewares/rateLimiter.middlewares.js";
 import { checkUploadSwitch } from "../middlewares/opsGuards.middleware.js";
 
 const router = Router()
@@ -39,10 +39,10 @@ router.route("/")
 router.route("/:id")
     .get(getEventById)
     .put(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, eventUploadFields, updateEvent)
-    .delete(verifyJWT, deleteEvent)
+    .delete(verifyJWT, blockRestricted, deleteEvent)
 
 router.route("/:id/export")
-    .get(verifyJWT, exportEventData)
+    .get(verifyJWT, analyticsRateLimiter, exportEventData)
 
 router.route("/:id/load-event-data")
     .post(verifyJWT, authorizeRoles("faculty", "principal", "admin", "student"), analyticsRateLimiter, loadEventDataToRedis)
@@ -51,24 +51,24 @@ router.route("/:id/event-day-data")
     .get(verifyJWT, getEventDayData)
 
 router.route("/:id/toggle-rules")
-    .patch(verifyJWT, toggleRulesVisibility)
+    .patch(verifyJWT, blockRestricted, toggleRulesVisibility)
 
 router.route("/:id/coordinators")
-    .post(verifyJWT, inviteCoordinator)
+    .post(verifyJWT, blockRestricted, authRateLimiter, inviteCoordinator)
     .get(verifyJWT, getEventCoordinators)
 
 router.route("/:id/coordinators/:coordinatorId")
-    .delete(verifyJWT, removeCoordinator)
+    .delete(verifyJWT, blockRestricted, authRateLimiter, removeCoordinator)
 
 router.route("/:id/coordinators/:coordinatorId/permissions")
-    .patch(verifyJWT, updateCoordinatorPermissions)
+    .patch(verifyJWT, blockRestricted, authRateLimiter, updateCoordinatorPermissions)
 
 router.route("/:id/mentors")
     .get(getEventMentors)
-    .post(verifyJWT, assignMentor)
+    .post(verifyJWT, blockRestricted, authRateLimiter, assignMentor)
 
 router.route("/:id/mentors/:mentorId")
-    .delete(verifyJWT, removeMentor)
+    .delete(verifyJWT, blockRestricted, authRateLimiter, removeMentor)
 
 router.route("/:id/ai-documents")
     .post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadPdf.single("document"), uploadEventDocument)

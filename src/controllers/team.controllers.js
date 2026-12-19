@@ -15,7 +15,7 @@ import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
-import { isSameCollege, assertPptReviewAccess } from "../utils/accessControl.js"
+import { isSameCollege, assertPptReviewAccess, assertEventAccess } from "../utils/accessControl.js"
 import { sanitizeOptionalHttpUrl, sanitizeOptionalGoogleDriveUrl } from "../utils/safeUrl.js"
 import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 import {
@@ -803,7 +803,10 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     }
 
     const event = team.eventId
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
+    if (!event) {
+        throw new ApiError(404, "Associated event not found")
+    }
+    const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isCoordinator = await Coordinator.exists({
         eventId: event._id,
         userId: req.user._id,
@@ -872,7 +875,10 @@ export const checkInTeam = asyncHandler(async (req, res) => {
     }
 
     const event = team.eventId
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
+    if (!event) {
+        throw new ApiError(404, "Associated event not found")
+    }
+    const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isCoordinator = await Coordinator.exists({
         eventId: event._id,
         userId: req.user._id,
@@ -1241,7 +1247,10 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
     }
 
     const event = team.eventId
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
+    if (!event) {
+        throw new ApiError(404, "Associated event not found")
+    }
+    const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isCoordinator = await Coordinator.exists({
         eventId: event._id,
         userId: req.user._id,
@@ -1883,7 +1892,10 @@ export const claimMealPass = asyncHandler(async (req, res) => {
     }
 
     const event = team.eventId
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
+    if (!event) {
+        throw new ApiError(404, "Associated event not found")
+    }
+    const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isCoordinator =
         isCreator || isStaffOrAdmin
             ? false
@@ -1942,14 +1954,11 @@ export const getMealStats = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = event.coordinators?.some(c => c.toString() === req.user._id.toString()) ||
-                          await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: "accepted" })
-    const isStaffOrAdmin = ["faculty", "principal", "admin", "organiser"].includes(req.user.role?.toLowerCase())
-
-    if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
-        throw new ApiError(403, "You do not have permission to view meal statistics")
-    }
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        staffRoles: ["faculty", "principal", "organiser"],
+        errorMessage: "You do not have permission to view meal statistics"
+    })
 
     const redisKey = `event:${eventId}:meal:${slotId}:claimed`
     let claimedCount = 0
@@ -1985,15 +1994,11 @@ export const toggleMealSlot = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    // Both Faculty in-charge and appointed Coordinators have equal access to enable/disable
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = event.coordinators?.some(c => c.toString() === req.user._id.toString()) ||
-                          await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: "accepted" })
-    const isStaffOrAdmin = ["faculty", "principal", "admin", "organiser"].includes(req.user.role?.toLowerCase())
-
-    if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can enable/disable meal distribution")
-    }
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        staffRoles: ["faculty", "principal", "organiser"],
+        errorMessage: "Only the event faculty in-charge or authorized coordinator can enable/disable meal distribution"
+    })
 
     if (!event.foodSlots || event.foodSlots.length === 0) {
         throw new ApiError(400, "No food slots configured for this event")
@@ -2032,15 +2037,11 @@ export const toggleEventMealDistribution = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    // Both Faculty in-charge and appointed Coordinators have equal access
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = event.coordinators?.some(c => c.toString() === req.user._id.toString()) ||
-                          await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: "accepted" })
-    const isStaffOrAdmin = ["faculty", "principal", "admin", "organiser"].includes(req.user.role?.toLowerCase())
-
-    if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can toggle meal distribution")
-    }
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        staffRoles: ["faculty", "principal", "organiser"],
+        errorMessage: "Only the event faculty in-charge or authorized coordinator can toggle meal distribution"
+    })
 
     event.isMealDistributionEnabled = !event.isMealDistributionEnabled
     await event.save()

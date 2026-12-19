@@ -1345,20 +1345,10 @@ export const exportEventData = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy?._id
-        ? event.createdBy._id.toString() === req.user._id?.toString()
-        : event.createdBy?.toString() === req.user._id?.toString()
-    const isAdmin = req.user.role === "admin"
-    const isFacultyOrPrincipal =
-        ["faculty", "principal"].includes(req.user.role) &&
-        (!event.collegename || !req.user.collegename || isSameCollege(event.collegename, req.user.collegename))
-
-    if (!isCreator && !isAdmin && !isFacultyOrPrincipal) {
-        await assertEventAccess(event, req.user, {
-            allowCollegeStaff: true,
-            errorMessage: "You do not have permission to export this event's data"
-        })
-    }
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        errorMessage: "You do not have permission to export this event's data"
+    })
 
     const [teams, expenses] = await Promise.all([
         Team.find({ eventId: id })
@@ -1486,7 +1476,7 @@ export const deleteEvent = asyncHandler(async (req, res) => {
     const isAdmin = req.user.role === "admin"
     const isFacultyOrPrincipal =
         ["faculty", "principal"].includes(req.user.role) &&
-        (!event.collegename || !req.user.collegename || isSameCollege(event.collegename, req.user.collegename))
+        isSameCollege(event.collegename, req.user.collegename)
 
     if (!isCreator && !isAdmin && !isFacultyOrPrincipal) {
         throw new ApiError(403, "You do not have permission to delete this event")
@@ -1802,14 +1792,10 @@ export const uploadEventDocument = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
-    const isFaculty = req.user.role === "faculty" || req.user.role === "admin"
-    const isCoordinator = (event.coordinators && event.coordinators.some(c => c && c.toString() === req.user._id?.toString())) ||
-        await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: { $in: ["accepted", "pending"] } })
-
-    if (!isCreator && !isFaculty && !isCoordinator) {
-        throw new ApiError(403, "Only event coordinators or faculty can upload AI documents")
-    }
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        errorMessage: "Only event coordinators or authorized faculty can upload AI documents"
+    })
 
     const file = req.file
     if (!file) {
@@ -1835,14 +1821,10 @@ export const syncEventToAi = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
-    const isFaculty = req.user.role === "faculty" || req.user.role === "admin"
-    const isCoordinator = (event.coordinators && event.coordinators.some(c => c && c.toString() === req.user._id?.toString())) ||
-        await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: { $in: ["accepted", "pending"] } })
-
-    if (!isCreator && !isFaculty && !isCoordinator) {
-        throw new ApiError(403, "Only event coordinators or faculty can sync AI data")
-    }
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        errorMessage: "Only event coordinators or authorized faculty can sync AI data"
+    })
 
     await invalidateEventRagCache(event._id).catch(() => {})
     const result = await syncEventToVectorStore(event)

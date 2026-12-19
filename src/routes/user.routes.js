@@ -37,11 +37,11 @@ router.route("/reset-password-otp").post(authRateLimiter, resetPasswordWithOtp)
 
 router.route("/logout").post(verifyJWT, logoutUser)
 router.route("/me").get(verifyJWT, getCurrentUser)
-router.route("/profile").patch(verifyJWT, updateUserProfile)
+router.route("/profile").patch(verifyJWT, blockRestricted, authRateLimiter, updateUserProfile)
 router.route("/avatar").patch(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImage.single("profilePicture"), updateProfilePicture)
 router.route("/id-card").patch(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImageOrPdf.single("idCard"), updateIdCard)
 router.route("/change-password").post(verifyJWT, authRateLimiter, changeCurrentPassword)
 router.route("/onboard-coordinator").post(verifyJWT, authRateLimiter, onboardCoordinator)
-router.route("/admin/staff").post(verifyJWT, authorizeRoles("admin"), createPrivilegedUser)
+router.route("/admin/staff").post(verifyJWT, blockRestricted, authorizeRoles("admin"), authRateLimiter, createPrivilegedUser)
 
 export default router

@@ -351,7 +351,7 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
 
     const event = expense.eventId
     const userRole = req.user.role
-    const isAssignedFaculty = userRole === "faculty" && expense.facultyId.toString() === req.user._id.toString()
+    const isAssignedFaculty = userRole === "faculty" && expense.facultyId?.toString() === req.user._id.toString()
     const isAssignedPrincipal = userRole === "principal" && isSameCollege(expense.collegename, req.user.collegename)
     const isAdmin = userRole === "admin"
 

@@ -273,6 +273,18 @@ export const paymentRateLimiter = createDynamicRateLimiter("payment", {
     message: "Too many payment attempts. Please try again shortly."
 })
 
+export const inquiryRateLimiter = createDynamicRateLimiter("public.inquiry", {
+    message: "Too many inquiry or call booking submissions. Please wait 15 minutes before trying again."
+})
+
+export const bulkEmailRateLimiter = createDynamicRateLimiter("email.bulk", {
+    message: "Too many bulk email requests. Please wait 15 minutes before sending again."
+})
+
+export const scannerRateLimiter = createDynamicRateLimiter("scanner", {
+    message: "Too many check-in or meal scan requests in a short window. Please slow down slightly."
+})
+
 export default {
     createDynamicRateLimiter,
     apiRateLimiter,
@@ -284,5 +296,8 @@ export default {
     aiOpsRateLimiter,
     analyticsRateLimiter,
     registerRateLimiter,
-    paymentRateLimiter
+    paymentRateLimiter,
+    inquiryRateLimiter,
+    bulkEmailRateLimiter,
+    scannerRateLimiter
 }
