@@ -25,6 +25,7 @@ ALLOW_PATTERNS = [
     "guardrails.py",
     "prompts.py",
     "ai_logger.py",
+    "groq_keys.py",
     "langsmith_config.py",
     "Rag_services/*.py",
     "agent_services/*.py",
