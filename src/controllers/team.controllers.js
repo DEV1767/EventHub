@@ -10,7 +10,7 @@ import asyncHandler from "../utils/asyncHandler.js"
 import { uploadOnCloudinary } from "../utils/cloudinary.js"
 import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
 import { buildSubmissionShortlistedEmailHtml } from "../utils/emailTemplates.js"
-import { dispatchTeamRegistrationEmail, buildHallPassAttachments } from "../services/hallPassEmail.service.js"
+import { dispatchTeamRegistrationEmail, buildHallPassAttachments, sendTeamHallPassDirect } from "../services/hallPassEmail.service.js"
 import { warmEventCheckInCache } from "./event.controllers.js"
 import redisClient from "../config/redis.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
@@ -2095,6 +2095,72 @@ export const toggleEventMealDistribution = asyncHandler(async (req, res) => {
             eventId,
             isMealDistributionEnabled: event.isMealDistributionEnabled
         }, `Event meal distribution has been ${event.isMealDistributionEnabled ? "enabled" : "disabled"} successfully`)
+    )
+})
+
+export const resendTeamHallPass = asyncHandler(async (req, res) => {
+    const { teamId } = req.params
+    if (!mongoose.Types.ObjectId.isValid(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
+
+    const team = await Team.findById(teamId)
+        .populate("eventId")
+        .populate("leaderId", "name email")
+
+    if (!team) {
+        throw new ApiError(404, "Team registration not found")
+    }
+
+    const event = team.eventId
+    if (!event) {
+        throw new ApiError(404, "Associated event not found")
+    }
+
+    await assertEventAccess(event, req.user, {
+        allowCollegeStaff: true,
+        errorMessage: "Only event coordinators or faculty in-charge can resend hall passes"
+    })
+
+    if (team.registrationStatus !== "confirmed") {
+        throw new ApiError(400, "Hall pass can only be emailed for confirmed registrations")
+    }
+
+    const leaderEmail = String(team.leaderId?.email || team.members?.[0]?.email || "").trim()
+    if (!leaderEmail) {
+        throw new ApiError(400, "Team leader email address is missing")
+    }
+
+    const regNo = team.registrationNumber || team._id.toString()
+    if (!team.qrCode) {
+        team.qrCode = await generateRegistrationQR(team._id, regNo, event._id)
+        await team.save()
+    }
+
+    const sendRes = await sendTeamHallPassDirect({
+        team,
+        event,
+        leaderEmail,
+        leaderName: team.leaderId?.name || team.members?.[0]?.name || "Team Leader",
+        requestId: req.requestId || ""
+    })
+
+    if (!sendRes?.success) {
+        throw new ApiError(502, sendRes?.error || "Failed to resend hall pass email")
+    }
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                teamId: team._id,
+                teamName: team.teamName,
+                registrationNumber: regNo,
+                sentTo: leaderEmail,
+                provider: sendRes.provider || "email"
+            },
+            `Hall Pass emailed to ${leaderEmail}`
+        )
     )
 })
 

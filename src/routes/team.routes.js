@@ -17,6 +17,7 @@ import {
     getMealStats,
     toggleMealSlot,
     toggleEventMealDistribution,
+    resendTeamHallPass,
     getTeamWinnerBankDetails
 } from "../controllers/team.controllers.js"
 import { verifyJWT, blockRestricted } from "../middlewares/auth.middleware.js"
@@ -73,6 +74,9 @@ router.route("/:teamId/verify-final-payment")
 
 router.route("/:teamId/qr-pass")
     .get(verifyJWT, getTeamQrPass)
+
+router.route("/:teamId/resend-hall-pass")
+    .post(verifyJWT, blockRestricted, registerRateLimiter, resendTeamHallPass)
 
 router.route("/:teamId/winner-bank")
     .get(verifyJWT, getTeamWinnerBankDetails)
