@@ -25,6 +25,7 @@ import {
 } from "../services/opsConfig.service.js"
 import { clearUserCache, generateStatusRef, setUserBlockInRedis } from "../services/adminManagement.service.js"
 import { getAdminCache, setAdminCache, invalidateAdminCacheByPrefix } from "../services/adminCache.service.js"
+import { clearServerLoadMetrics, getServerLoadOverview } from "../services/serverLoad.service.js"
 
 const getUtcDayKey = (d = new Date()) =>
     `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`
@@ -392,6 +393,8 @@ export const toggleSwitchesHandler = asyncHandler(async (req, res) => {
         pausedEventIds,
         loggingMode,
         loggingDurationMinutes,
+        serverLoadEnabled,
+        serverLoadDurationMinutes,
         reason = ""
     } = req.body || {}
 
@@ -421,6 +424,17 @@ export const toggleSwitchesHandler = asyncHandler(async (req, res) => {
                 } else {
                     const mins = Number(loggingDurationMinutes)
                     updates.loggingUntil = Number.isFinite(mins) && mins > 0
+                        ? String(Date.now() + mins * 60 * 1000)
+                        : ""
+                }
+            }
+            if (typeof serverLoadEnabled === "boolean") {
+                updates.serverLoadEnabled = String(serverLoadEnabled)
+                if (!serverLoadEnabled) {
+                    updates.serverLoadUntil = ""
+                } else {
+                    const mins = Number(serverLoadDurationMinutes)
+                    updates.serverLoadUntil = Number.isFinite(mins) && mins > 0
                         ? String(Date.now() + mins * 60 * 1000)
                         : ""
                 }
@@ -538,6 +552,25 @@ export const updateBillingConfigHandler = asyncHandler(async (req, res) => {
     )
 })
 
+export const getServerLoadMonitorHandler = asyncHandler(async (_req, res) => {
+    const overview = await getServerLoadOverview()
+    return res.status(200).json(new ApiResponse(200, overview, "Server load overview fetched"))
+})
+
+export const clearServerLoadMonitorHandler = asyncHandler(async (req, res) => {
+    const { result, auditId } = await withAudit({
+        req,
+        action: "ops.server_load.clear",
+        target: { type: "serverLoad", id: "global" },
+        reason: req.body?.reason || "Admin cleared server load counters",
+        stepUp: false,
+        getBefore: async () => await getServerLoadOverview(),
+        perform: async () => await clearServerLoadMetrics(),
+        getAfter: async () => ({ cleared: true })
+    })
+    return res.status(200).json(new ApiResponse(200, { ...result, auditId }, "Server load counters cleared"))
+})
+
 export default {
     getPublicSystemStatus,
     getLiveOpsDashboard,
@@ -553,5 +586,7 @@ export default {
     getAlertsAndThresholds,
     updateAlertThresholds,
     getBillingConfigHandler,
-    updateBillingConfigHandler
+    updateBillingConfigHandler,
+    getServerLoadMonitorHandler,
+    clearServerLoadMonitorHandler
 }

@@ -27,20 +27,17 @@ import {
 
 
 
-const cookiesOptions = {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax"
-}
-
-const accessCookieOptions = {
-    ...cookiesOptions,
-    maxAge: 60 * 60 * 1000
-}
-
-const refreshCookieOptions = {
-    ...cookiesOptions,
-    maxAge: 7 * 24 * 60 * 60 * 1000
+const buildCookieOptions = (req, maxAge) => {
+    const isHttps =
+        process.env.NODE_ENV === "production" ||
+        Boolean(req?.secure) ||
+        String(req?.headers?.["x-forwarded-proto"] || "").toLowerCase().includes("https")
+    return {
+        httpOnly: true,
+        secure: isHttps,
+        sameSite: isHttps ? "none" : "lax",
+        ...(maxAge ? { maxAge } : {})
+    }
 }
 
 const MAX_OTP_ATTEMPTS = 5
@@ -298,11 +295,14 @@ export const loginUser = asyncHandler(async (req, res) => {
 
     const loggedInUser = await User.findById(user._id).select("-password -refreshToken")
 
+    const accessOpts = buildCookieOptions(req, 60 * 60 * 1000)
+    const refreshOpts = buildCookieOptions(req, 7 * 24 * 60 * 60 * 1000)
+
     return res
         .status(200)
-        .cookie("accessToken", accessToken, accessCookieOptions)
-        .cookie("token", accessToken, accessCookieOptions)
-        .cookie("refreshToken", refreshToken, refreshCookieOptions)
+        .cookie("accessToken", accessToken, accessOpts)
+        .cookie("token", accessToken, accessOpts)
+        .cookie("refreshToken", refreshToken, refreshOpts)
         .json(
             new ApiResponse(
                 200,
@@ -325,11 +325,13 @@ export const logoutUser = asyncHandler(async (req, res) => {
         { returnDocument: 'after' }
     )
 
+    const clearOpts = buildCookieOptions(req)
+
     return res
         .status(200)
-        .clearCookie("accessToken", cookiesOptions)
-        .clearCookie("token", cookiesOptions)
-        .clearCookie("refreshToken", cookiesOptions)
+        .clearCookie("accessToken", clearOpts)
+        .clearCookie("token", clearOpts)
+        .clearCookie("refreshToken", clearOpts)
         .json(new ApiResponse(200, {}, "User logged out successfully"))
 })
 
@@ -356,11 +358,14 @@ export const refreshAccessToken = asyncHandler(async (req, res) => {
         user.refreshToken = newRefreshToken
         await user.save({ validateBeforeSave: false })
 
+        const accessOpts = buildCookieOptions(req, 60 * 60 * 1000)
+        const refreshOpts = buildCookieOptions(req, 7 * 24 * 60 * 60 * 1000)
+
         return res
             .status(200)
-            .cookie("accessToken", newAccessToken, accessCookieOptions)
-            .cookie("token", newAccessToken, accessCookieOptions)
-            .cookie("refreshToken", newRefreshToken, refreshCookieOptions)
+            .cookie("accessToken", newAccessToken, accessOpts)
+            .cookie("token", newAccessToken, accessOpts)
+            .cookie("refreshToken", newRefreshToken, refreshOpts)
             .json(
                 new ApiResponse(
                     200,

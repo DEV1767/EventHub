@@ -9,6 +9,12 @@ import {
 } from "../utils/logSanitizer.js"
 import { createInitialTimings } from "../utils/requestContext.js"
 import { getEffectiveLoggingState } from "../services/opsConfig.service.js"
+import INSTANCE_NAME from "../utils/serverIdentity.js"
+import {
+    incrementActiveRequests,
+    decrementActiveRequests,
+    recordServerRequestMetric
+} from "../services/serverLoad.service.js"
 
 export const requestLogger = (req, res, next) => {
     const method = (req.method || "").toUpperCase()
@@ -18,22 +24,43 @@ export const requestLogger = (req, res, next) => {
     }
 
     const startTime = performance.now()
+    let activeCounted = false
+    let closedHandled = false
+    if (rawPath !== "/health" && rawPath !== "/healthz") {
+        incrementActiveRequests()
+        activeCounted = true
+    }
+
+    const releaseActive = () => {
+        if (activeCounted && !closedHandled) {
+            closedHandled = true
+            decrementActiveRequests()
+        }
+    }
+
+    res.on("close", releaseActive)
 
     res.on("finish", () => {
         try {
+            releaseActive()
             const routePattern = extractRoutePattern(req)
+            const status = res.statusCode || 200
+            const durationMs = Math.max(0, Number((performance.now() - startTime).toFixed(2)))
+
+            if (rawPath !== "/health" && rawPath !== "/healthz") {
+                recordServerRequestMetric({ status, durationMs })
+            }
+
             if (shouldIgnoreRoute(rawPath, routePattern)) {
                 return
             }
 
-            const status = res.statusCode || 200
             const isError = status >= 400
             const { mode: loggingMode } = getEffectiveLoggingState()
             if (loggingMode !== "full" && !isError) {
                 return
             }
 
-            const durationMs = Math.max(0, Number((performance.now() - startTime).toFixed(2)))
             const requestId = req.requestId || res.locals.requestId || crypto.randomUUID()
             const timings = req._timings || createInitialTimings()
 
@@ -87,6 +114,7 @@ export const requestLogger = (req, res, next) => {
                 userId: actorId,
                 role: actorRole,
                 ip: extractClientIp(req),
+                serverName: INSTANCE_NAME,
                 eventId: extractedEventId,
                 refs: logRefs,
                 errorMessage,

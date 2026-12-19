@@ -74,7 +74,9 @@ import {
     getAlertsAndThresholds,
     updateAlertThresholds,
     getBillingConfigHandler,
-    updateBillingConfigHandler
+    updateBillingConfigHandler,
+    getServerLoadMonitorHandler,
+    clearServerLoadMonitorHandler
 } from "../controllers/adminOps.controllers.js"
 import {
     adminCors,
@@ -158,6 +160,8 @@ router.get("/ops/alerts", adminAuth, adminSessionRateLimiter, getAlertsAndThresh
 router.put("/ops/alert-thresholds", adminAuth, adminSessionRateLimiter, updateAlertThresholds)
 router.get("/ops/billing", adminAuth, adminSessionRateLimiter, getBillingConfigHandler)
 router.put("/ops/billing", adminAuth, adminSessionRateLimiter, updateBillingConfigHandler)
+router.get("/ops/server-load", adminAuth, adminSessionRateLimiter, getServerLoadMonitorHandler)
+router.post("/ops/server-load/clear", adminAuth, adminSessionRateLimiter, clearServerLoadMonitorHandler)
 
 // Phase 4: Search, Fix Actions, User Status & Management CRUD
 router.get("/search", adminAuth, adminSessionRateLimiter, globalAdminSearch)

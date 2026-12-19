@@ -2,7 +2,6 @@ import "./src/config/loadEnv.js"
 import validateRequiredSecrets from "./src/config/validateEnv.js"
 validateRequiredSecrets()
 
-import os from "os"
 import express from "express"
 import mongoose from "mongoose"
 import cors from "cors"
@@ -10,6 +9,7 @@ import cookieParser from "cookie-parser"
 import helmet from "helmet"
 import { connect_db } from "./src/models/db.js"
 import redisClient, { ConnectRedis } from "./src/config/redis.js"
+import INSTANCE_NAME from "./src/utils/serverIdentity.js"
 import Event from "./src/models/event.models.js"
 
 // Expand Event category enum in memory to accept all domain event categories
@@ -40,9 +40,6 @@ const trustProxyValue =
         ? Math.max(0, Number(trustProxyRaw))
         : 1
 app.set("trust proxy", trustProxyValue)
-
-const INSTANCE_NAME =
-    (process.env.SERVER_NAME || process.env.RENDER_SERVICE_NAME || process.env.RENDER_INSTANCE_ID || os.hostname()).trim()
 
 const envOrigins = (process.env.CORS_ORIGIN || "")
     .split(",")

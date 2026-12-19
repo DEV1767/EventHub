@@ -58,6 +58,11 @@ export const RequestLogSchema = new mongoose.Schema(
             trim: true,
             default: ""
         },
+        serverName: {
+            type: String,
+            trim: true,
+            default: ""
+        },
         eventId: {
             type: mongoose.Schema.Types.ObjectId,
             default: null

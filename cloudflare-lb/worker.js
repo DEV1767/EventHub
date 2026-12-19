@@ -33,10 +33,29 @@ function buildCorsFallbackHeaders(request, env) {
   return headers;
 }
 
-function pickUpstreamOrder(origins) {
-  if (origins.length <= 1) return origins;
-  const startIdx = Math.floor(Math.random() * origins.length);
-  return [...origins.slice(startIdx), ...origins.slice(0, startIdx)];
+const STICKY_COOKIE_NAME = "eh_lb_node";
+
+function getCookieValue(request, name) {
+  const cookieHeader = request.headers.get("Cookie") || "";
+  for (const part of cookieHeader.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return rest.join("=").trim();
+  }
+  return "";
+}
+
+function pickUpstreamOrder(origins, request) {
+  if (origins.length <= 1) return { order: origins, chosenIdx: 0 };
+  const rawIdx = getCookieValue(request, STICKY_COOKIE_NAME);
+  const parsedIdx = rawIdx !== "" ? Number(rawIdx) : NaN;
+  const startIdx =
+    Number.isInteger(parsedIdx) && parsedIdx >= 0 && parsedIdx < origins.length
+      ? parsedIdx
+      : Math.floor(Math.random() * origins.length);
+  return {
+    order: [...origins.slice(startIdx), ...origins.slice(0, startIdx)],
+    chosenIdx: startIdx
+  };
 }
 
 function buildUpstreamRequest(requestClone, targetUrl) {
@@ -69,7 +88,7 @@ async function fetchWithTimeout(req, timeoutMs) {
   }
 }
 
-function cloneResponseWithLbHeaders(upstreamRes, upstreamOrigin, failoverUsed) {
+function cloneResponseWithLbHeaders(upstreamRes, upstreamOrigin, failoverUsed, nodeIndex) {
   const headers = new Headers(upstreamRes.headers);
   headers.set("X-LB-Upstream", upstreamOrigin);
   if (failoverUsed) {
@@ -86,6 +105,13 @@ function cloneResponseWithLbHeaders(upstreamRes, upstreamOrigin, failoverUsed) {
         headers.append("Set-Cookie", cleaned);
       }
     }
+  }
+
+  if (Number.isInteger(nodeIndex) && nodeIndex >= 0) {
+    headers.append(
+      "Set-Cookie",
+      `${STICKY_COOKIE_NAME}=${nodeIndex}; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=None`
+    );
   }
 
   return new Response(upstreamRes.body, {
@@ -166,12 +192,13 @@ export default {
       return handleLbHealth(origins, timeoutMs);
     }
 
-    const orderedOrigins = pickUpstreamOrder(origins);
+    const { order: orderedOrigins } = pickUpstreamOrder(origins, request);
     let lastResponse = null;
     let lastError = null;
 
     for (let i = 0; i < orderedOrigins.length; i++) {
       const origin = orderedOrigins[i];
+      const originIdx = origins.indexOf(origin);
       const hasMoreFallbacks = i < orderedOrigins.length - 1;
       const targetUrl = `${origin}${url.pathname}${url.search}`;
 
@@ -189,7 +216,7 @@ export default {
           continue;
         }
 
-        return cloneResponseWithLbHeaders(res, origin, i > 0);
+        return cloneResponseWithLbHeaders(res, origin, i > 0, originIdx);
       } catch (err) {
         lastError = err;
         if (hasMoreFallbacks) continue;
@@ -197,7 +224,8 @@ export default {
     }
 
     if (lastResponse) {
-      return cloneResponseWithLbHeaders(lastResponse, orderedOrigins[orderedOrigins.length - 1], true);
+      const lastOrigin = orderedOrigins[orderedOrigins.length - 1];
+      return cloneResponseWithLbHeaders(lastResponse, lastOrigin, true, origins.indexOf(lastOrigin));
     }
 
     return new Response(

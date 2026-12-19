@@ -32,7 +32,9 @@ export const DEFAULT_SWITCHES = {
     uploadsEnabled: true,
     pausedEventIds: [],
     loggingMode: "errors_only",
-    loggingUntil: null
+    loggingUntil: null,
+    serverLoadEnabled: false,
+    serverLoadUntil: null
 }
 
 export const DEFAULT_ALERT_CONFIG = {
@@ -146,6 +148,11 @@ export const getOpsSnapshot = async (forceRefresh = false) => {
         const activeFullLogging =
             rawSwitches.loggingMode === "full" && (!validUntil || validUntil > now)
 
+        const rawLoadUntil = rawSwitches.serverLoadUntil ? Number(rawSwitches.serverLoadUntil) : null
+        const validLoadUntil = Number.isFinite(rawLoadUntil) && rawLoadUntil > 0 ? rawLoadUntil : null
+        const activeServerLoad =
+            rawSwitches.serverLoadEnabled === "true" && (!validLoadUntil || validLoadUntil > now)
+
         const switches = {
             maintenance: rawSwitches.maintenance === "true",
             maintenanceMessage: rawSwitches.maintenanceMessage || "",
@@ -154,7 +161,9 @@ export const getOpsSnapshot = async (forceRefresh = false) => {
             uploadsEnabled: rawSwitches.uploadsEnabled !== "false",
             pausedEventIds,
             loggingMode: activeFullLogging ? "full" : "errors_only",
-            loggingUntil: activeFullLogging ? validUntil : null
+            loggingUntil: activeFullLogging ? validUntil : null,
+            serverLoadEnabled: activeServerLoad,
+            serverLoadUntil: activeServerLoad ? validLoadUntil : null
         }
 
         const bans = new Map()
@@ -230,6 +239,17 @@ export const getEffectiveLoggingState = () => {
     }
 }
 
+export const getEffectiveServerLoadState = () => {
+    const switches = cachedSnapshot?.switches || DEFAULT_SWITCHES
+    const now = Date.now()
+    const until = switches.serverLoadUntil ? Number(switches.serverLoadUntil) : null
+    const enabled = Boolean(switches.serverLoadEnabled) && (!until || until > now)
+    return {
+        enabled,
+        until: enabled ? until : null
+    }
+}
+
 export default {
     CONFIG_RATELIMITS_KEY,
     CONFIG_SWITCHES_KEY,
@@ -245,5 +265,6 @@ export default {
     getReliableClientIp,
     invalidateOpsSnapshot,
     getOpsSnapshot,
-    getEffectiveLoggingState
+    getEffectiveLoggingState,
+    getEffectiveServerLoadState
 }

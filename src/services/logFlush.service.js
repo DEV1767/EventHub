@@ -392,6 +392,7 @@ export const flushLogBuffer = async ({ maxBatches = 10, batchSize = DEFAULT_BATC
                         userId: parsed.userId || null,
                         role: parsed.role || "anonymous",
                         ip: parsed.ip || "",
+                        serverName: parsed.serverName || "",
                         eventId: parsed.eventId || null,
                         refs: parsed.refs || {
                             registrationId: "",

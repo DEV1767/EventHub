@@ -1,0 +1,172 @@
+import redisClient, { ConnectRedis } from "../config/redis.js"
+import INSTANCE_NAME from "../utils/serverIdentity.js"
+import { getEffectiveServerLoadState, getOpsSnapshot } from "./opsConfig.service.js"
+
+const SERVERS_SET_KEY = "lb:servers"
+const SERVER_STATS_PREFIX = "lb:stats:"
+const SERVER_RPM_PREFIX = "lb:rpm:"
+const STATS_TTL_SEC = 2 * 60 * 60
+const RPM_TTL_SEC = 15 * 60
+
+let activeRequests = 0
+
+export const incrementActiveRequests = () => {
+    activeRequests += 1
+}
+
+export const decrementActiveRequests = () => {
+    activeRequests = Math.max(0, activeRequests - 1)
+}
+
+export const recordServerRequestMetric = ({ status = 200, durationMs = 0 }) => {
+    try {
+        const { enabled } = getEffectiveServerLoadState()
+        if (!enabled || !redisClient.isOpen) return
+
+        const minuteBucket = Math.floor(Date.now() / 60000)
+        const statsKey = `${SERVER_STATS_PREFIX}${INSTANCE_NAME}`
+        const rpmKey = `${SERVER_RPM_PREFIX}${INSTANCE_NAME}:${minuteBucket}`
+        const statusNum = Number(status) || 200
+        const dur = Math.max(0, Number(durationMs) || 0)
+        const mem = process.memoryUsage()
+        const rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10
+        const heapMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10
+        const uptimeSec = Math.round(process.uptime())
+
+        const multi = redisClient
+            .multi()
+            .sAdd(SERVERS_SET_KEY, INSTANCE_NAME)
+            .expire(SERVERS_SET_KEY, STATS_TTL_SEC)
+            .hIncrBy(statsKey, "requests", 1)
+            .hIncrByFloat(statsKey, "totalDurationMs", dur)
+            .hSet(statsKey, {
+                serverName: INSTANCE_NAME,
+                lastRequestAt: new Date().toISOString(),
+                memoryRssMb: String(rssMb),
+                memoryHeapMb: String(heapMb),
+                uptimeSec: String(uptimeSec),
+                activeRequests: String(activeRequests)
+            })
+            .expire(statsKey, STATS_TTL_SEC)
+            .hIncrBy(rpmKey, "requests", 1)
+            .expire(rpmKey, RPM_TTL_SEC)
+
+        if (statusNum >= 200 && statusNum < 300) {
+            multi.hIncrBy(statsKey, "status2xx", 1)
+        } else if (statusNum >= 400 && statusNum < 500) {
+            multi.hIncrBy(statsKey, "status4xx", 1)
+        } else if (statusNum >= 500) {
+            multi.hIncrBy(statsKey, "status5xx", 1)
+        }
+
+        if (statusNum >= 400) {
+            multi.hIncrBy(statsKey, "errors", 1)
+            multi.hIncrBy(rpmKey, "errors", 1)
+        }
+
+        multi.exec().catch(() => {})
+    } catch {
+        // Never allow telemetry to interfere with request handling
+    }
+}
+
+export const getServerLoadOverview = async () => {
+    const snapshot = await getOpsSnapshot(true)
+    const trackingEnabled = Boolean(snapshot?.switches?.serverLoadEnabled)
+    const trackingUntil = snapshot?.switches?.serverLoadUntil || null
+
+    await ConnectRedis()
+    let registeredServers = []
+    if (redisClient.isOpen) {
+        registeredServers = await redisClient.sMembers(SERVERS_SET_KEY).catch(() => [])
+    }
+
+    const serverNames = Array.from(new Set([INSTANCE_NAME, ...(registeredServers || [])])).sort()
+    const currentBucket = Math.floor(Date.now() / 60000)
+
+    const servers = await Promise.all(
+        serverNames.map(async (name) => {
+            const stats = redisClient.isOpen
+                ? await redisClient.hGetAll(`${SERVER_STATS_PREFIX}${name}`).catch(() => ({}))
+                : {}
+
+            const rpmBuckets = []
+            if (redisClient.isOpen) {
+                for (let i = 0; i < 5; i++) {
+                    rpmBuckets.push(
+                        redisClient.hGetAll(`${SERVER_RPM_PREFIX}${name}:${currentBucket - i}`).catch(() => ({}))
+                    )
+                }
+            }
+            const rpmResults = await Promise.all(rpmBuckets)
+
+            const rpm1m = Number(rpmResults?.[0]?.requests || 0)
+            const rpm5m = rpmResults.reduce((acc, r) => acc + Number(r?.requests || 0), 0)
+            const requests = Number(stats?.requests || 0)
+            const errors = Number(stats?.errors || 0)
+            const totalDurationMs = Number(stats?.totalDurationMs || 0)
+
+            return {
+                serverName: name,
+                isCurrentResponder: name === INSTANCE_NAME,
+                requests,
+                errors,
+                errorRate: requests > 0 ? Number(((errors / requests) * 100).toFixed(2)) : 0,
+                avgLatencyMs: requests > 0 ? Math.round((totalDurationMs / requests) * 10) / 10 : 0,
+                status2xx: Number(stats?.status2xx || 0),
+                status4xx: Number(stats?.status4xx || 0),
+                status5xx: Number(stats?.status5xx || 0),
+                rpm1m,
+                rpm5m,
+                memoryRssMb: Number(stats?.memoryRssMb || (name === INSTANCE_NAME ? Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10 : 0)),
+                memoryHeapMb: Number(stats?.memoryHeapMb || (name === INSTANCE_NAME ? Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10 : 0)),
+                uptimeSec: Number(stats?.uptimeSec || (name === INSTANCE_NAME ? Math.round(process.uptime()) : 0)),
+                activeRequests: Number(stats?.activeRequests || (name === INSTANCE_NAME ? activeRequests : 0)),
+                lastRequestAt: stats?.lastRequestAt || null
+            }
+        })
+    )
+
+    const totalRequests = servers.reduce((acc, s) => acc + s.requests, 0)
+    const totalErrors = servers.reduce((acc, s) => acc + s.errors, 0)
+    const totalRpm1m = servers.reduce((acc, s) => acc + s.rpm1m, 0)
+
+    const withShare = servers.map((s) => ({
+        ...s,
+        loadPercent: totalRequests > 0 ? Number(((s.requests / totalRequests) * 100).toFixed(1)) : 0,
+        recentSharePercent: totalRpm1m > 0 ? Number(((s.rpm1m / totalRpm1m) * 100).toFixed(1)) : 0
+    }))
+
+    return {
+        trackingEnabled,
+        trackingUntil,
+        respondedByServer: INSTANCE_NAME,
+        summary: {
+            serverCount: withShare.length,
+            totalRequests,
+            totalErrors,
+            totalRpm1m
+        },
+        servers: withShare,
+        dataAsOf: new Date().toISOString()
+    }
+}
+
+export const clearServerLoadMetrics = async () => {
+    await ConnectRedis()
+    if (!redisClient.isOpen) return { cleared: 0 }
+
+    const serverNames = await redisClient.sMembers(SERVERS_SET_KEY).catch(() => [])
+    const keysToDelete = [SERVERS_SET_KEY]
+    const currentBucket = Math.floor(Date.now() / 60000)
+
+    for (const name of serverNames || []) {
+        keysToDelete.push(`${SERVER_STATS_PREFIX}${name}`)
+        for (let i = 0; i <= 15; i++) {
+            keysToDelete.push(`${SERVER_RPM_PREFIX}${name}:${currentBucket - i}`)
+        }
+    }
+
+    const deleted = await redisClient.del(keysToDelete).catch(() => 0)
+    return { cleared: deleted }
+}

@@ -424,6 +424,7 @@ export const getAdminLogs = asyncHandler(async (req, res) => {
         userId,
         eventId,
         ip,
+        serverName,
         from,
         to,
         cursor,
@@ -433,7 +434,7 @@ export const getAdminLogs = asyncHandler(async (req, res) => {
     } = req.query
 
     const forceRefresh = refresh === "true"
-    const cacheKey = `admin:cache:monitor:logs:${JSON.stringify({ requestId, route, status, category, userId, eventId, ip, from, to, cursor, limit, scope })}`
+    const cacheKey = `admin:cache:monitor:logs:${JSON.stringify({ requestId, route, status, category, userId, eventId, ip, serverName, from, to, cursor, limit, scope })}`
     if (!forceRefresh) {
         const cached = await getAdminCache(cacheKey)
         if (cached) {
@@ -456,6 +457,7 @@ export const getAdminLogs = asyncHandler(async (req, res) => {
     if (route) filter.route = String(route).trim()
     if (category) filter.errorCategory = String(category).trim()
     if (ip) filter.ip = String(ip).trim()
+    if (serverName) filter.serverName = String(serverName).trim()
     if (userId && mongoose.isValidObjectId(userId)) filter.userId = new mongoose.Types.ObjectId(userId)
     if (eventId && mongoose.isValidObjectId(eventId)) filter.eventId = new mongoose.Types.ObjectId(eventId)
 
