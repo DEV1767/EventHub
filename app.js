@@ -86,9 +86,11 @@ app.use((req, res, next) => {
 })
 app.use(cookieParser())
 const jsonParser = express.json({
-    limit: "50mb",
+    limit: "2mb",
     verify: (req, _res, buf) => {
-        req.rawBody = buf
+        if (req.headers["x-internal-signature"]) {
+            req.rawBody = buf
+        }
     }
 })
 app.use((req, res, next) => {
@@ -97,7 +99,7 @@ app.use((req, res, next) => {
     }
     return jsonParser(req, res, next)
 })
-app.use(express.urlencoded({ extended: true, limit: "50mb" }))
+app.use(express.urlencoded({ extended: true, limit: "2mb" }))
 app.use(sanitizeNoSqlInputs)
 
 app.use(requestIdMiddleware)
@@ -136,16 +138,22 @@ app.get(["/health", "/healthz"], async (_req, res) => {
 app.use(async (req, res, next) => {
     try {
         await connect_db()
-        await ConnectRedis()
-        next()
     } catch (error) {
-        console.error("Database or Redis connection error:", error)
+        console.error("Database connection error:", error)
         return res.status(500).json({
             success: false,
             requestId: req.requestId || res.locals.requestId || null,
-            message: "Database or Redis connection failed"
+            message: "Database connection failed"
         })
     }
+
+    // Redis is non-fatal at the global middleware layer; security-critical routes
+    // (auth, OTP) enforce their own Redis/DB fallbacks.
+    await ConnectRedis().catch((error) => {
+        console.warn("Redis connection warning (non-fatal):", error?.message || error)
+    })
+
+    next()
 })
 
 app.use(requestLogger)

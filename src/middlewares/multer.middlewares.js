@@ -43,8 +43,8 @@ const collectUploadedFiles = (req) => {
 
 const cleanupFiles = (files) => {
     for (const f of files) {
-        if (f?.path && fs.existsSync(f.path)) {
-            try { fs.unlinkSync(f.path) } catch {}
+        if (f?.path) {
+            fs.promises.unlink(f.path).catch(() => {})
         }
     }
 }

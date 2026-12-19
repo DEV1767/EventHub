@@ -80,17 +80,6 @@ export const checkEventPermission = async (event, user) => {
         return true
     }
 
-    const eventCollege = (event.collegename || "").trim().toLowerCase()
-    const userCollege = (user.collegename || "").trim().toLowerCase()
-    if (
-        ["faculty", "principal"].includes(user.role) &&
-        eventCollege &&
-        userCollege &&
-        eventCollege === userCollege
-    ) {
-        return true
-    }
-
     if (mongoose.isValidObjectId(event._id) && mongoose.isValidObjectId(user._id)) {
         try {
             const hasAcceptedCoord = await Coordinator.exists({
@@ -839,21 +828,28 @@ export const handleUploadEventPdf = asyncHandler(async (req, res) => {
         const docTitle = (title && typeof title === "string" ? title.trim() : "") || originalname
         const targetEventId = String(event._id || eventId)
         let pyResult = null
-        const extractedChunks = extractPdfTextChunks(tempFilePath)
+        let extractedChunks = []
 
         if (process.env.PYTHON_AI_URL) {
-            try {
-                logger.ai("QDRANT_FORWARD", `Forwarding '${originalname}' to Python AI Vector Engine...`)
-                pyResult = await uploadPdfToVectorStore(
+            logger.ai("QDRANT_FORWARD", `Forwarding '${originalname}' to Python AI Vector Engine...`)
+            const [extractOutcome, pyOutcome] = await Promise.allSettled([
+                extractPdfTextChunks(tempFilePath),
+                uploadPdfToVectorStore(
                     tempFilePath,
                     event._id || eventId,
                     docTitle,
                     event.collegename || req.user.collegename || ""
                 )
+            ])
+            extractedChunks = extractOutcome.status === "fulfilled" ? extractOutcome.value : []
+            if (pyOutcome.status === "fulfilled") {
+                pyResult = pyOutcome.value
                 logger.ai("QDRANT_SUCCESS", `Qdrant indexed ${pyResult?.chunks_indexed || 0} chunks from '${originalname}'`)
-            } catch (pyErr) {
+            } else {
                 logger.warn("QDRANT_OFFLINE", `Python AI unavailable; saved ${extractedChunks.length} extracted PDF chunks to MongoDB 'event_documents'.`)
             }
+        } else {
+            extractedChunks = await extractPdfTextChunks(tempFilePath)
         }
 
         const docRecord = {

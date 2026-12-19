@@ -5,6 +5,7 @@ import { normalizeAiBaseUrl } from "../utils/aiClient.js"
 const SEMANTIC_IDX_PREFIX = "ai:rag:sem_idx:"
 const SEMANTIC_ENTRY_PREFIX = "ai:rag:sem_ans:"
 const MAX_INDEX_ENTRIES_PER_SCOPE = 120
+const MAX_SEMANTIC_SCOPES = 100
 const SEMANTIC_LOCAL_THRESHOLD = 0.78
 const SEMANTIC_QDRANT_COLLECTION = "rag_semantic_cache"
 const SEMANTIC_QDRANT_THRESHOLD = 0.90
@@ -272,6 +273,14 @@ const ensureQdrantSemanticCollection = async () => {
     }
 }
 
+const setL1SemanticScope = (idxKey, list) => {
+    if (!l1SemanticIndex.has(idxKey) && l1SemanticIndex.size >= MAX_SEMANTIC_SCOPES) {
+        const oldestKey = l1SemanticIndex.keys().next().value
+        if (oldestKey) l1SemanticIndex.delete(oldestKey)
+    }
+    l1SemanticIndex.set(idxKey, list)
+}
+
 export const findSemanticCachedAnswer = async ({ eventId = "all", version = "0", query }) => {
     const scopeId = String(eventId || "all")
     const verStr = String(version || "0")
@@ -290,7 +299,7 @@ export const findSemanticCachedAnswer = async ({ eventId = "all", version = "0",
                     if (rawIdx) {
                         candidates = JSON.parse(rawIdx)
                         if (Array.isArray(candidates)) {
-                            l1SemanticIndex.set(idxKey, candidates)
+                            setL1SemanticScope(idxKey, candidates)
                         }
                     }
                 }
@@ -402,7 +411,7 @@ export const storeSemanticCachedAnswer = async ({ eventId = "all", version = "0"
 
     const existing = Array.isArray(l1SemanticIndex.get(idxKey)) ? l1SemanticIndex.get(idxKey) : []
     const nextList = [entry, ...existing.filter((x) => x.id !== entry.id)].slice(0, MAX_INDEX_ENTRIES_PER_SCOPE)
-    l1SemanticIndex.set(idxKey, nextList)
+    setL1SemanticScope(idxKey, nextList)
 
     try {
         await ConnectRedis().catch(() => {})

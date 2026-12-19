@@ -115,6 +115,13 @@ export const clearUserCache = async (userId) => {
     } catch {
         // ignore
     }
+    try {
+        if (redisClient.isOpen) {
+            await redisClient.del(`auth:user:${userId}`)
+        }
+    } catch {
+        // ignore
+    }
 }
 
 export const getRecordImpactSummary = async (type, id) => {

@@ -7,7 +7,7 @@ import Coordinator from "../models/coordinator.models.js"
 import WalletTransaction from "../models/walletTransaction.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
-import { uploadOnCloudinary } from "../utils/cloudinary.js"
+import { uploadOnCloudinary, deletFromCloudinary } from "../utils/cloudinary.js"
 import { dispatchNotificationWithFallback, sendDirectEmail } from "../utils/email.js"
 import { buildSubmissionShortlistedEmailHtml } from "../utils/emailTemplates.js"
 import {
@@ -18,6 +18,7 @@ import {
 } from "../services/hallPassEmail.service.js"
 import { warmEventCheckInCache } from "./event.controllers.js"
 import redisClient from "../config/redis.js"
+import { invalidateAuthUserCache } from "../middlewares/auth.middleware.js"
 import { generateRegistrationQR, verifyQrPayload } from "../utils/qr.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
 import { findEventSafely } from "./ai.controllers.js"
@@ -63,6 +64,17 @@ export const createTeamRazorpayOrder = asyncHandler(async (req, res) => {
     const existingTeam = await Team.findOne({ eventId, leaderId: req.user._id })
     if (existingTeam) {
         throw new ApiError(409, "You have already registered for this event")
+    }
+
+    const isCoordinatorBlocked =
+        (Array.isArray(event.coordinators) && event.coordinators.some(c => c && c.toString() === req.user._id.toString())) ||
+        await Coordinator.exists({
+            eventId: event._id,
+            userId: req.user._id,
+            invitationStatus: { $in: ["accepted", "pending"] }
+        })
+    if (isCoordinatorBlocked) {
+        throw new ApiError(403, "Coordinators assigned to this event cannot participate or create a registration order for it.")
     }
 
     const effectiveFee = Number(event.registrationFee) > 0
@@ -169,10 +181,26 @@ export const registerTeam = asyncHandler(async (req, res) => {
         })
     }
 
+    const [existingUsers, activeCoordinators, existingTeam] = await Promise.all([
+        dedupedMembers.length > 0
+            ? User.find({ email: { $in: dedupedMembers.map(m => m.email) } }).select("_id email").lean()
+            : Promise.resolve([]),
+        Coordinator.find({
+            eventId: event._id,
+            invitationStatus: { $in: ["accepted", "pending"] }
+        })
+            .select("userId")
+            .lean(),
+        Team.findOne({
+            eventId,
+            $or: [
+                { leaderId: req.user._id },
+                { teamName: teamName?.trim() || req.user.name }
+            ]
+        }).select("_id").lean()
+    ])
+
     if (dedupedMembers.length > 0) {
-        const existingUsers = await User.find({
-            email: { $in: dedupedMembers.map(m => m.email) }
-        }).select("_id email")
         const userIdByEmail = new Map(existingUsers.map(u => [String(u.email || "").toLowerCase().trim(), u._id]))
         dedupedMembers.forEach(m => {
             const matchedId = userIdByEmail.get(m.email)
@@ -190,12 +218,6 @@ export const registerTeam = asyncHandler(async (req, res) => {
             .filter(Boolean)
             .map((id) => id.toString())
     )
-    const activeCoordinators = await Coordinator.find({
-        eventId: event._id,
-        invitationStatus: { $in: ["accepted", "pending"] }
-    })
-        .select("userId")
-        .lean()
     for (const c of activeCoordinators) {
         if (c?.userId) coordinatorIdSet.add(c.userId.toString())
     }
@@ -227,14 +249,6 @@ export const registerTeam = asyncHandler(async (req, res) => {
         }
     }
 
-    const existingTeam = await Team.findOne({
-        eventId,
-        $or: [
-            { leaderId: req.user._id },
-            { teamName: teamName?.trim() || req.user.name }
-        ]
-    })
-
     if (existingTeam) {
         throw new ApiError(409, "You have already registered for this event or team name is taken")
     }
@@ -245,21 +259,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
     }
 
     const leaderIdCardPath = req.files?.leaderIdCard?.[0]?.path || req.files?.idCard?.[0]?.path
-    if (leaderIdCardPath) {
-        const leaderIdCardUpload = await uploadOnCloudinary(leaderIdCardPath, "eventhub/id_cards")
-        if (leaderIdCardUpload?.url) {
-            leaderIdCard = {
-                url: leaderIdCardUpload.url,
-                public_id: leaderIdCardUpload.public_id
-            }
-            // Automatically save to student profile so they never need to re-upload for future events
-            try {
-                await User.findByIdAndUpdate(req.user._id, { idCard: leaderIdCard })
-            } catch (_) {}
-        }
-    }
-
-    if (!leaderIdCard.url) {
+    if (!leaderIdCard.url && !leaderIdCardPath) {
         throw new ApiError(400, "Team leader's college ID card is required. Please upload your ID card in your profile or attach it here.")
     }
 
@@ -398,6 +398,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
 
     let resolvedPaymentMethod = "free"
     let resolvedTransactionId = undefined
+    let manualScreenshotPath = ""
 
     if (effectiveFee > 0) {
         amountPaid = effectiveFee
@@ -423,12 +424,14 @@ export const registerTeam = asyncHandler(async (req, res) => {
                 throw new ApiError(400, "Invalid Razorpay payment signature")
             }
 
-            const existingTx = await Team.findOne({ transactionId: rzpPaymentId })
+            const [existingTx, rzpOrder] = await Promise.all([
+                Team.exists({ transactionId: rzpPaymentId }),
+                fetchRazorpayOrder(rzpOrderId)
+            ])
             if (existingTx) {
                 throw new ApiError(409, "This Razorpay payment has already been used for a registration")
             }
 
-            const rzpOrder = await fetchRazorpayOrder(rzpOrderId)
             const orderNotesEvent = String(rzpOrder?.notes?.eventId || "")
             const orderNotesUser = String(rzpOrder?.notes?.userId || "")
             const paidOrderRupees = Number(rzpOrder?.amount || 0) / 100
@@ -472,29 +475,54 @@ export const registerTeam = asyncHandler(async (req, res) => {
                 throw new ApiError(400, "Manual UPI payment requires a valid 12-digit numeric transaction reference (UTR)")
             }
 
-            const existingTx = await Team.findOne({ transactionId: transactionId.trim() })
+            const existingTx = await Team.exists({ transactionId: transactionId.trim() })
             if (existingTx) {
                 throw new ApiError(409, "This transaction reference (UTR) has already been submitted")
             }
 
-            const screenshotPath = req.files?.paymentScreenshot?.[0]?.path || req.file?.path
-            if (!screenshotPath) {
+            manualScreenshotPath = req.files?.paymentScreenshot?.[0]?.path || req.file?.path || ""
+            if (!manualScreenshotPath) {
                 throw new ApiError(400, "Payment proof screenshot is required for manual UPI verification")
             }
 
-            const uploadRes = await uploadOnCloudinary(screenshotPath, "eventhub/payments")
-            if (!uploadRes?.url) {
-                throw new ApiError(500, "Failed to upload payment receipt screenshot")
-            }
-
-            paymentScreenshot = {
-                url: uploadRes.url,
-                public_id: uploadRes.public_id
-            }
             resolvedPaymentMethod = "manual_upi"
             resolvedTransactionId = transactionId.trim()
             paymentStatus = "pending"
             registrationStatus = "pending"
+        }
+    }
+
+    const uploadedPublicIds = []
+    let leaderIdCardUpdatedFromUpload = false
+    if (leaderIdCardPath || manualScreenshotPath) {
+        const [leaderIdCardUpload, screenshotUpload] = await Promise.all([
+            leaderIdCardPath ? uploadOnCloudinary(leaderIdCardPath, "eventhub/id_cards") : Promise.resolve(null),
+            manualScreenshotPath ? uploadOnCloudinary(manualScreenshotPath, "eventhub/payments") : Promise.resolve(null)
+        ])
+
+        if (leaderIdCardUpload?.url) {
+            leaderIdCard = {
+                url: leaderIdCardUpload.url,
+                public_id: leaderIdCardUpload.public_id
+            }
+            if (leaderIdCardUpload.public_id) uploadedPublicIds.push(leaderIdCardUpload.public_id)
+            leaderIdCardUpdatedFromUpload = true
+        }
+        if (!leaderIdCard.url) {
+            if (screenshotUpload?.public_id) deletFromCloudinary(screenshotUpload.public_id).catch(() => {})
+            throw new ApiError(500, "Failed to upload team leader's college ID card")
+        }
+
+        if (manualScreenshotPath) {
+            if (!screenshotUpload?.url) {
+                for (const pubId of uploadedPublicIds) deletFromCloudinary(pubId).catch(() => {})
+                throw new ApiError(500, "Failed to upload payment receipt screenshot")
+            }
+            paymentScreenshot = {
+                url: screenshotUpload.url,
+                public_id: screenshotUpload.public_id
+            }
+            if (screenshotUpload.public_id) uploadedPublicIds.push(screenshotUpload.public_id)
         }
     }
 
@@ -507,6 +535,7 @@ export const registerTeam = asyncHandler(async (req, res) => {
         { new: true }
     )
     if (!reservedEvent) {
+        for (const pubId of uploadedPublicIds) deletFromCloudinary(pubId).catch(() => {})
         throw new ApiError(400, "Event registration capacity has been reached")
     }
 
@@ -623,10 +652,26 @@ export const registerTeam = asyncHandler(async (req, res) => {
         if (team?._id) {
             await Team.deleteOne({ _id: team._id }).catch(() => {})
         }
+        for (const pubId of uploadedPublicIds) {
+            deletFromCloudinary(pubId).catch(() => {})
+        }
         throw createErr
     }
 
+    if (leaderIdCardUpdatedFromUpload) {
+        User.findByIdAndUpdate(req.user._id, { idCard: leaderIdCard })
+            .then(() => invalidateAuthUserCache(req.user._id))
+            .catch(() => {})
+    }
+
     await team.populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status isPassGenerationEnabled isMealDistributionEnabled")
+
+    if (redisClient.isOpen) {
+        Promise.all([
+            redisClient.incr(`teams:ver:${eventId}`),
+            redisClient.del([`analytics:event:${eventId}`, `analytics:event:meta:${eventId}`])
+        ]).catch(() => {})
+    }
 
     await dispatchTeamRegistrationEmail({
         team,
@@ -652,32 +697,65 @@ export const getMyRegistrations = asyncHandler(async (req, res) => {
     })
         .populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status isPassGenerationEnabled isMealDistributionEnabled")
         .sort({ createdAt: -1 })
+        .lean()
 
     const orphanedIds = []
     const activeRegistrations = []
+    const memberBackfillIds = []
+    const missingQrTargets = []
+
     for (const reg of registrations) {
         if (!reg.eventId) {
             orphanedIds.push(reg._id)
-        } else if (reg.eventId.status !== "Deleted") {
-            let needsSave = false
-            if (cleanEmail && Array.isArray(reg.members)) {
-                for (const m of reg.members) {
-                    if (m && m.email === cleanEmail && !m.userId) {
-                        m.userId = req.user._id
-                        needsSave = true
-                    }
+            continue
+        }
+        if (reg.eventId.status === "Deleted") {
+            continue
+        }
+
+        if (cleanEmail && Array.isArray(reg.members)) {
+            let memberMatched = false
+            for (const m of reg.members) {
+                if (m && m.email === cleanEmail && !m.userId) {
+                    m.userId = req.user._id
+                    memberMatched = true
                 }
             }
-            if (isTeamEligibleForHallPass(reg, reg.eventId) && !reg.qrCode) {
-                const regNo = reg.registrationNumber || reg._id.toString()
-                reg.qrCode = await generateRegistrationQR(reg._id, regNo, reg.eventId._id || reg.eventId)
-                needsSave = true
+            if (memberMatched) {
+                memberBackfillIds.push(reg._id)
             }
-            if (needsSave) {
-                await reg.save().catch(() => {})
-            }
-            activeRegistrations.push(reg)
         }
+
+        if (isTeamEligibleForHallPass(reg, reg.eventId) && !reg.qrCode) {
+            missingQrTargets.push(reg)
+        }
+
+        activeRegistrations.push(reg)
+    }
+
+    if (missingQrTargets.length > 0) {
+        const qrUpdates = await Promise.all(
+            missingQrTargets.map(async (reg) => {
+                const regNo = reg.registrationNumber || reg._id.toString()
+                const qr = await generateRegistrationQR(reg._id, regNo, reg.eventId._id || reg.eventId)
+                reg.qrCode = qr
+                return {
+                    updateOne: {
+                        filter: { _id: reg._id },
+                        update: { $set: { qrCode: qr } }
+                    }
+                }
+            })
+        )
+        Team.bulkWrite(qrUpdates).catch(() => {})
+    }
+
+    if (memberBackfillIds.length > 0 && cleanEmail) {
+        Team.updateMany(
+            { _id: { $in: memberBackfillIds }, "members.email": cleanEmail },
+            { $set: { "members.$[m].userId": req.user._id } },
+            { arrayFilters: [{ "m.email": cleanEmail, "m.userId": null }] }
+        ).catch(() => {})
     }
 
     if (orphanedIds.length > 0) {
@@ -693,21 +771,63 @@ export const getEventTeams = asyncHandler(async (req, res) => {
     const { eventId } = req.params
     const { paymentStatus, registrationStatus, checkedIn, search } = req.query
 
-    const event = await findEventSafely(eventId)
-    if (!event) {
+    const event = mongoose.isValidObjectId(eventId)
+        ? await Event.findById(eventId).select("createdBy status").lean()
+        : null
+    if (!event || event.status === "Deleted") {
         throw new ApiError(404, "Event not found")
     }
 
-    const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = await Coordinator.exists({
-        eventId,
-        userId: req.user._id,
-        invitationStatus: "accepted"
-    })
+    const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isAdmin = req.user.role === "admin"
+    const isCoordinator = (isCreator || isAdmin)
+        ? false
+        : await Coordinator.exists({
+            eventId,
+            userId: req.user._id,
+            invitationStatus: "accepted"
+        })
 
     if (!isCreator && !isCoordinator && !isAdmin) {
         throw new ApiError(403, "Access denied: You are not authorized to view this event's registrations")
+    }
+
+    const hasFilters = Boolean(
+        (typeof paymentStatus === "string" && paymentStatus.trim()) ||
+        (typeof registrationStatus === "string" && registrationStatus.trim()) ||
+        checkedIn !== undefined ||
+        (typeof search === "string" && search.trim())
+    )
+
+    const rawPage = req.query.page
+    const rawLimit = req.query.limit
+    const usePagination = rawPage !== undefined || rawLimit !== undefined
+    const page = Math.max(1, Number.parseInt(rawPage, 10) || 1)
+    const limit = Math.min(200, Math.max(1, Number.parseInt(rawLimit, 10) || 50))
+    const skip = (page - 1) * limit
+
+    let teamsCacheKey = ""
+    if (!hasFilters && redisClient.isOpen) {
+        try {
+            const ver = (await redisClient.get(`teams:ver:${eventId}`)) || "0"
+            teamsCacheKey = `teams:list:${eventId}:v${ver}:${usePagination ? `${page}:${limit}` : "all"}`
+            const cachedRaw = await redisClient.get(teamsCacheKey)
+            if (cachedRaw) {
+                const cachedObj = JSON.parse(cachedRaw)
+                if (usePagination) {
+                    res.setHeader("X-Total-Count", String(cachedObj.totalTeams))
+                    res.setHeader("X-Page", String(page))
+                    res.setHeader("X-Total-Pages", String(Math.ceil(cachedObj.totalTeams / limit)))
+                } else {
+                    res.setHeader("X-Total-Count", String(cachedObj.teams.length))
+                }
+                return res.status(200).json(
+                    new ApiResponse(200, cachedObj.teams, "Event teams fetched successfully")
+                )
+            }
+        } catch {
+            teamsCacheKey = ""
+        }
     }
 
     const filter = { eventId }
@@ -726,11 +846,28 @@ export const getEventTeams = asyncHandler(async (req, res) => {
         ]
     }
 
-    const teams = await Team.find(filter)
+    const skipAlreadyDone = true
+    const teamsQuery = Team.find(filter)
         .populate("leaderId", "name email phonenumber collegename department")
         .populate("verifiedBy", "name email")
         .populate("checkedInBy", "name email")
         .sort({ createdAt: -1 })
+        .lean()
+
+    let teams
+    let totalTeams
+    if (usePagination) {
+        ;[teams, totalTeams] = await Promise.all([
+            teamsQuery.skip(skip).limit(limit),
+            Team.countDocuments(filter)
+        ])
+        res.setHeader("X-Total-Count", String(totalTeams))
+        res.setHeader("X-Page", String(page))
+        res.setHeader("X-Total-Pages", String(Math.ceil(totalTeams / limit)))
+    } else {
+        teams = await teamsQuery
+        res.setHeader("X-Total-Count", String(teams.length))
+    }
 
     const sanitizedTeams = teams.map((doc) => {
         const plain = typeof doc.toObject === "function" ? doc.toObject() : { ...doc }
@@ -763,6 +900,16 @@ export const getEventTeams = asyncHandler(async (req, res) => {
         }
     })
 
+    if (teamsCacheKey && redisClient.isOpen) {
+        redisClient
+            .set(
+                teamsCacheKey,
+                JSON.stringify({ teams: sanitizedTeams, totalTeams: usePagination ? totalTeams : sanitizedTeams.length }),
+                { EX: 15 }
+            )
+            .catch(() => {})
+    }
+
     return res.status(200).json(
         new ApiResponse(200, sanitizedTeams, "Event teams fetched successfully")
     )
@@ -784,6 +931,9 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     const event = team.eventId
     if (!event) {
         throw new ApiError(404, "Associated event not found")
+    }
+    if (req.user.role !== "admin" && !isSameCollege(event.collegename, req.user.collegename)) {
+        throw new ApiError(403, "Access denied: Event belongs to another institution")
     }
     const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isCoordinator = await Coordinator.exists({
@@ -836,6 +986,13 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 
     await team.save()
 
+    if (redisClient.isOpen) {
+        Promise.all([
+            redisClient.incr(`teams:ver:${event._id}`),
+            redisClient.del([`analytics:event:${event._id}`, `analytics:event:meta:${event._id}`])
+        ]).catch(() => {})
+    }
+
     if (team.registrationStatus === "confirmed" && team.leaderId?.email) {
         await dispatchTeamRegistrationEmail({
             team,
@@ -866,6 +1023,9 @@ export const checkInTeam = asyncHandler(async (req, res) => {
     const event = team.eventId
     if (!event) {
         throw new ApiError(404, "Associated event not found")
+    }
+    if (req.user.role !== "admin" && !isSameCollege(event.collegename, req.user.collegename)) {
+        throw new ApiError(403, "Access denied: Event belongs to another institution")
     }
     const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isCoordinator = await Coordinator.exists({
@@ -1241,7 +1401,8 @@ export const submitFinalPayment = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Team registration not found")
     }
 
-    if (team.leaderId.toString() !== req.user._id.toString()) {
+    const leaderIdStr = (team.leaderId?._id || team.leaderId)?.toString()
+    if (!leaderIdStr || leaderIdStr !== req.user._id.toString()) {
         throw new ApiError(403, "Only the team leader can submit final participation payment")
     }
 
@@ -1294,6 +1455,9 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
     if (!event) {
         throw new ApiError(404, "Associated event not found")
     }
+    if (req.user.role !== "admin" && !isSameCollege(event.collegename, req.user.collegename)) {
+        throw new ApiError(403, "Access denied: Event belongs to another institution")
+    }
     const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isCoordinator = await Coordinator.exists({
         eventId: event._id,
@@ -1318,6 +1482,13 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
     }
 
     await team.save()
+
+    if (redisClient.isOpen) {
+        Promise.all([
+            redisClient.incr(`teams:ver:${event._id}`),
+            redisClient.del([`analytics:event:${event._id}`, `analytics:event:meta:${event._id}`])
+        ]).catch(() => {})
+    }
 
     if (team.registrationStatus === "confirmed" && team.leaderId?.email) {
         await dispatchTeamRegistrationEmail({
@@ -1349,11 +1520,15 @@ export const getTeamQrPass = asyncHandler(async (req, res) => {
     const isMember = (team.members || []).some(
         m => (m.userId && m.userId.toString() === req.user._id.toString()) || m.email === req.user.email
     )
-    const isSameCollegeStaff = ["faculty", "principal"].includes(req.user.role) &&
-        isSameCollege(team.eventId?.collegename, req.user.collegename)
+    const isCreator = team.eventId?.createdBy?.toString() === req.user._id.toString()
+    const isCoordinator = await Coordinator.exists({
+        eventId: team.eventId?._id,
+        userId: req.user._id,
+        invitationStatus: "accepted"
+    })
     const isAdmin = req.user.role === "admin"
 
-    if (!isLeader && !isMember && !isSameCollegeStaff && !isAdmin) {
+    if (!isLeader && !isMember && !isCreator && !isCoordinator && !isAdmin) {
         throw new ApiError(403, "Access denied: You are not a member of this team")
     }
 
@@ -1444,7 +1619,7 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
     }
 
     const userCollege = req.user.collegename?.toLowerCase().trim()
-    const isStaffOrAdmin = ["faculty", "principal", "admin"].includes(req.user.role)
+    const isStaffOrAdmin = req.user.role === "admin"
 
     // Fast-path: serve from pre-warmed Redis cache when available
     if (resolvedEventId) {
@@ -1712,7 +1887,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
     }
 
     const userCollege = req.user.collegename?.toLowerCase().trim()
-    const isStaffOrAdmin = ["faculty", "principal", "admin", "organiser"].includes(req.user.role?.toLowerCase())
+    const isStaffOrAdmin = req.user.role?.toLowerCase() === "admin"
 
     const processMealAction = async ({
         targetEventId,
@@ -1957,6 +2132,9 @@ export const claimMealPass = asyncHandler(async (req, res) => {
     if (!event) {
         throw new ApiError(404, "Associated event not found")
     }
+    if (req.user.role !== "admin" && !isSameCollege(event.collegename, req.user.collegename)) {
+        throw new ApiError(403, "Access denied: Event belongs to another institution")
+    }
     const isCreator = event.createdBy?.toString() === req.user._id.toString()
     const isCoordinator =
         isCreator || isStaffOrAdmin
@@ -2017,8 +2195,6 @@ export const getMealStats = asyncHandler(async (req, res) => {
     }
 
     await assertEventAccess(event, req.user, {
-        allowCollegeStaff: true,
-        staffRoles: ["faculty", "principal", "organiser"],
         errorMessage: "You do not have permission to view meal statistics"
     })
 
@@ -2057,8 +2233,6 @@ export const toggleMealSlot = asyncHandler(async (req, res) => {
     }
 
     await assertEventAccess(event, req.user, {
-        allowCollegeStaff: true,
-        staffRoles: ["faculty", "principal", "organiser"],
         errorMessage: "Only the event faculty in-charge or authorized coordinator can enable/disable meal distribution"
     })
 
@@ -2100,8 +2274,6 @@ export const toggleEventMealDistribution = asyncHandler(async (req, res) => {
     }
 
     await assertEventAccess(event, req.user, {
-        allowCollegeStaff: true,
-        staffRoles: ["faculty", "principal", "organiser"],
         errorMessage: "Only the event faculty in-charge or authorized coordinator can toggle meal distribution"
     })
 
@@ -2214,13 +2386,8 @@ export const getTeamWinnerBankDetails = asyncHandler(async (req, res) => {
     const userCollege = (req.user.collegename || "").trim().toLowerCase()
     const isAdmin = req.user.role === "admin"
     const isCreator = event?.createdBy && event.createdBy.toString() === req.user._id.toString()
-    const isSameCollegeStaff =
-        ["faculty", "principal"].includes(req.user.role) &&
-        eventCollege &&
-        userCollege &&
-        eventCollege === userCollege
 
-    if (!isAdmin && !isCreator && !isSameCollegeStaff) {
+    if (!isAdmin && !isCreator) {
         throw new ApiError(403, "Only authorized faculty or event creator can view winner bank payout details")
     }
 

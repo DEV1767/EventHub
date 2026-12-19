@@ -1,3 +1,4 @@
+import jwt from "jsonwebtoken"
 import redisClient, { ConnectRedis } from "../config/redis.js"
 import { ApiError } from "../utils/apiHandler.js"
 import { getOpsSnapshot, getReliableClientIp } from "../services/opsConfig.service.js"
@@ -59,8 +60,8 @@ const handleAutoFlagOn429 = async ({ req, userId, snapshot }) => {
     const user = await User.findById(userId)
     if (!user) return
 
-    // Never auto-restrict Faculty or Principal
-    if (["faculty", "principal", "admin"].includes(user.role)) {
+    // Never auto-restrict Faculty or Admin
+    if (["faculty", "admin"].includes(user.role)) {
         return
     }
 
@@ -127,6 +128,41 @@ const incrWindow = async (key, windowSec) => {
     return count
 }
 
+/**
+ * Cryptographically verifies the access token (cookie or Bearer) for rate-limit
+ * identity bucketing without querying MongoDB or bypassing verifyJWT.
+ * Returns "" for missing, malformed, expired, invalid, or non-access tokens.
+ */
+export const extractVerifiedUserIdForRateLimit = (req) => {
+    if (req.user?._id) {
+        return String(req.user._id)
+    }
+    const secret = process.env.ACCESS_TOKEN_SECRET
+    if (!secret) return ""
+
+    const authHeader = typeof req.header === "function"
+        ? req.header("Authorization")
+        : (req.headers?.authorization || req.headers?.Authorization)
+    const bearerToken = typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7).trim()
+        : ""
+    const token = req.cookies?.accessToken || req.cookies?.token || bearerToken
+
+    if (!token || token === "undefined" || token === "null") {
+        return ""
+    }
+
+    try {
+        const decoded = jwt.verify(token, secret)
+        if (!decoded?._id || !decoded?.role) {
+            return ""
+        }
+        return String(decoded._id)
+    } catch {
+        return ""
+    }
+}
+
 export const createDynamicRateLimiter = (limiterName, { message = "Too many requests. Please slow down.", skip } = {}) => {
     return async (req, res, next) => {
         if (req.method === "OPTIONS") return next()
@@ -139,7 +175,9 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
             const windowSec = Number(cfg.windowSec) || 900
 
             const ip = getReliableClientIp(req) || "unknown"
-            const userId = req.user?._id ? String(req.user._id) : ""
+            const userId = limiterName === "ai.rag"
+                ? (req.user?._id ? String(req.user._id) : "")
+                : extractVerifiedUserIdForRateLimit(req)
 
             if (snapshot.whitelistIps.has(ip) || (userId && snapshot.whitelistUsers.has(userId))) {
                 return next()
@@ -209,8 +247,9 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
                 return next()
             }
 
+            const keyPrefix = limiterName === "default" ? "api" : limiterName
             const subjectKey = userId ? `user:${userId}` : `ip:${ip}`
-            const rlKey = `rl:${limiterName}:${subjectKey}:${bucket}`
+            const rlKey = `rl:${keyPrefix}:${subjectKey}:${bucket}`
             const count = await incrWindow(rlKey, windowSec)
 
             res.setHeader("RateLimit-Limit", String(limit))

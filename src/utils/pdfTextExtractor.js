@@ -1,5 +1,9 @@
 import fs from "fs"
+import util from "util"
 import zlib from "zlib"
+
+const inflateAsync = util.promisify(zlib.inflate)
+const inflateRawAsync = util.promisify(zlib.inflateRaw)
 
 const decodePdfLiteral = (raw) =>
     raw
@@ -31,10 +35,15 @@ const extractTextFromPdfOperators = (content) => {
 /**
  * Extracts readable text chunks from a PDF file using Node built-in zlib (zero external deps).
  */
-export const extractPdfTextChunks = (filePath, chunkSize = 900, overlap = 150) => {
-    if (!filePath || !fs.existsSync(filePath)) return []
+export const extractPdfTextChunks = async (filePath, chunkSize = 900, overlap = 150) => {
+    if (!filePath) return []
 
-    const buffer = fs.readFileSync(filePath)
+    let buffer
+    try {
+        buffer = await fs.promises.readFile(filePath)
+    } catch {
+        return []
+    }
     const rawStr = buffer.toString("latin1")
     const collected = []
 
@@ -44,10 +53,10 @@ export const extractPdfTextChunks = (filePath, chunkSize = 900, overlap = 150) =
         const streamBytes = Buffer.from(match[1], "latin1")
         let decodedText = ""
         try {
-            decodedText = zlib.inflateSync(streamBytes).toString("latin1")
+            decodedText = (await inflateAsync(streamBytes)).toString("latin1")
         } catch {
             try {
-                decodedText = zlib.inflateRawSync(streamBytes).toString("latin1")
+                decodedText = (await inflateRawAsync(streamBytes)).toString("latin1")
             } catch {
                 decodedText = match[1]
             }

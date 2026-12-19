@@ -49,11 +49,19 @@ export const deleteCache = async (key) => {
 export const deleteCachePattern = async (pattern) => {
     try {
         await ensureConnection()
-        const keys = await redisClient.keys(pattern)
-        if (keys && keys.length > 0) {
-            return await redisClient.del(keys)
+        let deletedTotal = 0
+        let batch = []
+        for await (const key of redisClient.scanIterator({ MATCH: pattern, COUNT: 100 })) {
+            batch.push(key)
+            if (batch.length >= 100) {
+                deletedTotal += await redisClient.del(batch)
+                batch = []
+            }
         }
-        return 0
+        if (batch.length > 0) {
+            deletedTotal += await redisClient.del(batch)
+        }
+        return deletedTotal
     } catch (error) {
         console.error(`Redis deleteCachePattern failed for pattern [${pattern}]:`, error.message)
         return null

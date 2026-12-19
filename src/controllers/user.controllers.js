@@ -10,6 +10,7 @@ import asyncHandler from "../utils/asyncHandler.js"
 import { deletFromCloudinary, uploadOnCloudinary } from "../utils/cloudinary.js"
 import { getCache, setCache, deleteCache } from "../utils/redis.helpers.js"
 import { sendDirectEmail } from "../utils/email.js"
+import { invalidateAuthUserCache } from "../middlewares/auth.middleware.js"
 import { buildOtpEmailHtml, buildPasswordResetEmailHtml, buildPasswordResetOtpEmailHtml } from "../utils/emailTemplates.js"
 import {
      SendOtpSchema,
@@ -298,6 +299,7 @@ export const loginUser = asyncHandler(async (req, res) => {
         user.statusRef = ""
         await user.save({ validateBeforeSave: false })
         await deleteCache(`block:user:${user._id}`)
+        await invalidateAuthUserCache(user._id)
     }
 
     if (user.status === "suspended" || user.accountStatus === "suspended") {
@@ -355,6 +357,7 @@ export const logoutUser = asyncHandler(async (req, res) => {
         },
         { returnDocument: 'after' }
     )
+    await invalidateAuthUserCache(req.user._id)
 
     const clearOpts = buildCookieOptions(req)
 
@@ -461,6 +464,7 @@ export const updateUserProfile=asyncHandler(async(req,res)=>{
             { returnDocument: 'after', runValidators: true }
         ).select("-password -refreshToken")
     )
+    await invalidateAuthUserCache(req.user._id)
 
     return res.status(200).json(
         new ApiResponse(200,updatedUser,"Profile updated successfully")
@@ -504,6 +508,7 @@ export const updateProfilePicture=asyncHandler(async(req,res)=>{
     user.lastProfilePictureUpdateAt = new Date()
 
     await user.save({validateBeforeSave:false})
+    await invalidateAuthUserCache(user._id)
 
     const updateUser = sanitizePublicUser(
         await User.findById(user._id).select("-password -refreshToken")
@@ -539,6 +544,7 @@ export const updateIdCard = asyncHandler(async (req, res) => {
     }
 
     await user.save({ validateBeforeSave: false })
+    await invalidateAuthUserCache(user._id)
 
     const updatedUser = sanitizePublicUser(
         await User.findById(user._id).select("-password -refreshToken")
@@ -564,7 +570,10 @@ export const changeCurrentPassword = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid old password")
     }
     user.password = newPassword
+    user.tokensValidAfter = new Date()
+    user.refreshToken = undefined
     await user.save()
+    await invalidateAuthUserCache(user._id)
     return res.status(200).json(
         new ApiResponse(200, {}, "Password changed successfully")
     )
@@ -626,11 +635,17 @@ export const sendPasswordResetOtp = asyncHandler(async (req, res) => {
     const { email } = value
 
     const user = await User.findOne({ email })
-    if (!user) {
-        throw new ApiError(404, "No account found with this email address. Please check your email or register.")
-    }
-    if (user.accountStatus !== "active") {
-        throw new ApiError(403, "This account is not active. Please contact campus administrators.")
+    if (!user || user.accountStatus !== "active") {
+        return res.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    cooldownSeconds: OTP_SEND_COOLDOWN_SECONDS,
+                    expiryMinutes: 10
+                },
+                "If an active account with that email exists, a password reset OTP has been sent."
+            )
+        )
     }
 
     const cooldownKey = `reset_otp_cooldown:${email}`
@@ -743,7 +758,10 @@ export const resetPasswordWithOtp = asyncHandler(async (req, res) => {
     user.password = password
     user.resetPasswordToken = undefined
     user.resetPasswordExpiry = undefined
+    user.tokensValidAfter = new Date()
+    user.refreshToken = undefined
     await user.save({ validateBeforeSave: false })
+    await invalidateAuthUserCache(user._id)
 
     await Promise.all([
         deleteCache(otpKey),
@@ -784,7 +802,10 @@ export const resetPassword = asyncHandler(async (req, res) => {
     user.password = password
     user.resetPasswordToken = undefined
     user.resetPasswordExpiry = undefined
+    user.tokensValidAfter = new Date()
+    user.refreshToken = undefined
     await user.save({ validateBeforeSave: false })
+    await invalidateAuthUserCache(user._id)
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Password has been reset successfully")

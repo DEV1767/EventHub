@@ -18,17 +18,15 @@ export const uploadOnCloudinary=async(localFieldPath,folder="eventhub")=>{
             folder
         }))
 
-        if (fs.existsSync(localFieldPath)){
-            fs.unlinkSync(localFieldPath)
-        }
+        await fs.promises.unlink(localFieldPath).catch(() => {})
 
         return {
             url:responce.secure_url,
             public_id:responce.public_id
         }
     }catch(error){
-        if(localFieldPath && fs.existsSync(localFieldPath)){
-            fs.unlinkSync(localFieldPath)
+        if(localFieldPath){
+            await fs.promises.unlink(localFieldPath).catch(() => {})
         }
         return null
     }

@@ -6,6 +6,23 @@ import { ApiError } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 
 const BLOCK_USER_PREFIX = "block:user:"
+const AUTH_USER_PREFIX = "auth:user:"
+
+const getAuthUserCacheTtlSec = () => {
+    const parsed = Number(process.env.AUTH_USER_CACHE_TTL_SEC)
+    return Number.isFinite(parsed) && parsed >= 10 ? Math.floor(parsed) : 60
+}
+
+export const invalidateAuthUserCache = async (userId) => {
+    if (!userId) return
+    try {
+        if (redisClient.isOpen) {
+            await redisClient.del(`${AUTH_USER_PREFIX}${userId}`)
+        }
+    } catch {
+        // Non-fatal cache invalidation
+    }
+}
 
 const clearExpiredStatusInDb = async (user) => {
     await User.updateOne(
@@ -22,7 +39,10 @@ const clearExpiredStatusInDb = async (user) => {
         }
     ).catch(() => {})
     if (redisClient.isOpen) {
-        await redisClient.del(`${BLOCK_USER_PREFIX}${user._id}`).catch(() => {})
+        await redisClient.del([
+            `${BLOCK_USER_PREFIX}${user._id}`,
+            `${AUTH_USER_PREFIX}${user._id}`
+        ]).catch(() => {})
     }
 }
 
@@ -42,27 +62,67 @@ export const verifyJWT = asyncHandler(async (req, res, next) => {
         throw new ApiError(401, "Invalid or expired access token")
     }
 
-    const user = await User.findById(decodeToken?._id).select("-password -refreshToken")
-    if (!user) {
+    const userId = decodeToken?._id ? String(decodeToken._id) : ""
+    if (!userId) {
         throw new ApiError(401, "Invalid or inactive user session")
     }
 
+    let user = null
     let redisBlock = null
+    let redisAvailable = false
+
     try {
         await ConnectRedis()
         if (redisClient.isOpen) {
-            const raw = await redisClient.get(`${BLOCK_USER_PREFIX}${user._id}`)
-            if (raw) {
+            redisAvailable = true
+            const [rawUser, rawBlock] = await redisClient.mGet([
+                `${AUTH_USER_PREFIX}${userId}`,
+                `${BLOCK_USER_PREFIX}${userId}`
+            ])
+            if (rawUser) {
                 try {
-                    redisBlock = JSON.parse(raw)
+                    const parsed = JSON.parse(rawUser)
+                    if (parsed && parsed._id) {
+                        user = parsed
+                    }
                 } catch {
-                    redisBlock = { status: raw, ref: user.statusRef || "" }
+                    user = null
+                }
+            }
+            if (rawBlock) {
+                try {
+                    redisBlock = JSON.parse(rawBlock)
+                } catch {
+                    redisBlock = { status: rawBlock, ref: "" }
                 }
             }
         }
     } catch (redisErr) {
-        console.error("[auth] Redis block:user check failed:", redisErr?.message)
-        // Fail open for restricted; fall back to already-loaded user doc for suspended
+        redisAvailable = false
+        console.error("[auth] Redis auth/block check failed:", redisErr?.message)
+    }
+
+    if (!user) {
+        user = await User.findById(userId).select("-password -refreshToken").lean()
+        if (!user) {
+            throw new ApiError(401, "Invalid or inactive user session")
+        }
+        if (redisAvailable && redisClient.isOpen) {
+            redisClient
+                .set(`${AUTH_USER_PREFIX}${userId}`, JSON.stringify(user), { EX: getAuthUserCacheTtlSec() })
+                .catch(() => {})
+        }
+    }
+
+    if (user.tokensValidAfter && decodeToken?.iat) {
+        const validAfterSec = Math.floor(new Date(user.tokensValidAfter).getTime() / 1000)
+        if (Number.isFinite(validAfterSec) && decodeToken.iat < validAfterSec) {
+            throw new ApiError(401, "Session has been invalidated. Please log in again.")
+        }
+    }
+
+    if (!redisAvailable) {
+        // Fall back strictly to MongoDB user status on Redis outage (never fail open on restrictions)
         if (user.status === "suspended" || user.accountStatus === "suspended") {
             throw new ApiError(
                 403,
@@ -75,8 +135,16 @@ export const verifyJWT = asyncHandler(async (req, res, next) => {
         if (user.accountStatus !== "active") {
             throw new ApiError(401, "Invalid or inactive user session")
         }
+        let fallbackStatus = user.status || "active"
+        let fallbackRef = user.statusRef || ""
+        if (fallbackStatus !== "active" && user.statusUntil && Date.now() > new Date(user.statusUntil).getTime()) {
+            await clearExpiredStatusInDb(user)
+            fallbackStatus = "active"
+            fallbackRef = ""
+        }
         req.user = user
-        req.userStatus = "active"
+        req.userStatus = fallbackStatus
+        req.userStatusRef = fallbackRef
         return next()
     }
 

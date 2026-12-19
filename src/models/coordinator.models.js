@@ -62,6 +62,8 @@ CoordinatorSchema.index(
     { userId: 1, eventId: 1 },
     { unique: true }
 )
+CoordinatorSchema.index({ userId: 1, invitationStatus: 1 })
+CoordinatorSchema.index({ eventId: 1, invitationStatus: 1 })
 
 
 export default mongoose.model("Coordinator", CoordinatorSchema)

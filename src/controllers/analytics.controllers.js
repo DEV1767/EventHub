@@ -6,6 +6,7 @@ import Coordinator from "../models/coordinator.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { getCache, setCache } from "../utils/redis.helpers.js"
+import { escapeRegex } from "../middlewares/sanitize.middleware.js"
 
 export const getFestOverviewStats = asyncHandler(async (req, res) => {
     const collegename = req.user.collegename?.toLowerCase().trim()
@@ -400,7 +401,7 @@ export const getEventFinanceLedger = asyncHandler(async (req, res) => {
         eventQuery.department = department.toUpperCase()
     }
     if (search) {
-        eventQuery.title = { $regex: search.trim(), $options: "i" }
+        eventQuery.title = { $regex: escapeRegex(search.trim()), $options: "i" }
     }
 
     const [events, totalEventsCount] = await Promise.all([
@@ -589,7 +590,37 @@ export const getEventAnalytics = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid event ID")
     }
 
+    const cacheKey = `analytics:event:${eventId}`
+    const metaCacheKey = `analytics:event:meta:${eventId}`
+    const [cachedData, cachedMeta] = await Promise.all([
+        getCache(cacheKey),
+        getCache(metaCacheKey)
+    ])
+
+    if (cachedData && cachedMeta) {
+        if (cachedMeta.collegename !== req.user.collegename?.toLowerCase().trim()) {
+            throw new ApiError(403, "Access denied: Event belongs to another institution")
+        }
+        const isCreator = cachedMeta.createdBy === req.user._id.toString()
+        const isStaffOrAdmin = req.user.role === "admin"
+        const isCoordinator = (isCreator || isStaffOrAdmin)
+            ? false
+            : await Coordinator.exists({
+                eventId,
+                userId: req.user._id,
+                invitationStatus: "accepted"
+            })
+        if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
+            throw new ApiError(403, "Access denied: You do not have permission to view this event's analytics")
+        }
+        return res.status(200).json(
+            new ApiResponse(200, cachedData, "Event analytics fetched from cache")
+        )
+    }
+
     const event = await Event.findById(eventId)
+        .select("collegename createdBy budget maxParticipants registeredCount submissionSettings")
+        .lean()
     if (!event) {
         throw new ApiError(404, "Event not found")
     }
@@ -599,20 +630,21 @@ export const getEventAnalytics = asyncHandler(async (req, res) => {
     }
 
     const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isCoordinator = await Coordinator.exists({
-        eventId,
-        userId: req.user._id,
-        invitationStatus: "accepted"
-    })
-    const isStaffOrAdmin = ["faculty", "principal", "admin"].includes(req.user.role)
+    const isStaffOrAdmin = req.user.role === "admin"
+    const isCoordinator = (isCreator || isStaffOrAdmin)
+        ? false
+        : await Coordinator.exists({
+            eventId,
+            userId: req.user._id,
+            invitationStatus: "accepted"
+        })
 
     if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
         throw new ApiError(403, "Access denied: You do not have permission to view this event's analytics")
     }
 
-    const cacheKey = `analytics:event:${eventId}`
-    const cachedData = await getCache(cacheKey)
     if (cachedData) {
+        await setCache(metaCacheKey, { collegename: event.collegename, createdBy: event.createdBy.toString() }, 60)
         return res.status(200).json(
             new ApiResponse(200, cachedData, "Event analytics fetched from cache")
         )
@@ -842,7 +874,10 @@ export const getEventAnalytics = asyncHandler(async (req, res) => {
         }))
     }
 
-    await setCache(cacheKey, analytics, 60)
+    await Promise.all([
+        setCache(cacheKey, analytics, 60),
+        setCache(metaCacheKey, { collegename: event.collegename, createdBy: event.createdBy.toString() }, 60)
+    ])
 
     return res.status(200).json(
         new ApiResponse(200, analytics, "Event analytics fetched successfully")

@@ -1,5 +1,6 @@
 import fs from "fs"
 import path from "path"
+import redisClient from "../config/redis.js"
 import { timed } from "./requestContext.js"
 
 export const normalizeAiBaseUrl = (rawUrl) => {
@@ -15,6 +16,7 @@ export const normalizeAiBaseUrl = (rawUrl) => {
 const AI_BASE_URL = normalizeAiBaseUrl(process.env.PYTHON_AI_URL)
 const PYTHON_RAG_TIMEOUT_MS = 5000
 const PYTHON_RAG_COOLDOWN_MS = 2 * 60 * 1000
+const PYTHON_RAG_COOLDOWN_KEY = "ai:python:rag:cooldown"
 let pythonRagCooldownUntil = 0
 
 const getInternalHeaders = (extra = {}) => {
@@ -29,7 +31,7 @@ const getInternalHeaders = (extra = {}) => {
 }
 
 export const uploadPdfToVectorStore = async (filePath, eventId, title = "", collegeName = "") => {
-    const fileBuffer = fs.readFileSync(filePath)
+    const fileBuffer = await fs.promises.readFile(filePath)
     const fileName = path.basename(filePath)
     const blob = new Blob([fileBuffer], { type: "application/pdf" })
 
@@ -42,7 +44,8 @@ export const uploadPdfToVectorStore = async (filePath, eventId, title = "", coll
     const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/documents/upload-pdf`, {
         method: "POST",
         headers: getInternalHeaders(),
-        body: formData
+        body: formData,
+        signal: AbortSignal.timeout(30000)
     }))
 
     if (!response.ok) {
@@ -60,7 +63,8 @@ export const syncEventToVectorStore = async (event) => {
         body: JSON.stringify({
             event_id: String(event._id || event.id),
             event: event
-        })
+        }),
+        signal: AbortSignal.timeout(15000)
     }))
 
     if (!response.ok) {
@@ -74,6 +78,14 @@ export const syncEventToVectorStore = async (event) => {
 export const askRag = async (eventId, query, history = []) => {
     if (Date.now() < pythonRagCooldownUntil) {
         throw new Error("Python RAG cooling down after recent failure; using fast Node RAG")
+    }
+
+    if (redisClient.isOpen) {
+        const sharedCooldown = await redisClient.get(PYTHON_RAG_COOLDOWN_KEY).catch(() => null)
+        if (sharedCooldown) {
+            pythonRagCooldownUntil = Math.max(pythonRagCooldownUntil, Date.now() + 30000)
+            throw new Error("Python RAG cooling down across cluster; using fast Node RAG")
+        }
     }
 
     try {
@@ -101,6 +113,11 @@ export const askRag = async (eventId, query, history = []) => {
         return await response.json()
     } catch (err) {
         pythonRagCooldownUntil = Date.now() + PYTHON_RAG_COOLDOWN_MS
+        if (redisClient.isOpen) {
+            redisClient
+                .set(PYTHON_RAG_COOLDOWN_KEY, "1", { EX: Math.ceil(PYTHON_RAG_COOLDOWN_MS / 1000) })
+                .catch(() => {})
+        }
         throw err
     }
 }
@@ -114,7 +131,8 @@ export const syncTextNoticeToVectorStore = async (eventId, text, title = "", doc
             text: text,
             title: title || "",
             doc_type: docType || "notice"
-        })
+        }),
+        signal: AbortSignal.timeout(15000)
     }))
 
     if (!response.ok) {
@@ -128,7 +146,8 @@ export const syncTextNoticeToVectorStore = async (eventId, text, title = "", doc
 export const fetchEventKnowledgeList = async (eventId) => {
     const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/documents/list/${eventId}`, {
         method: "GET",
-        headers: getInternalHeaders()
+        headers: getInternalHeaders(),
+        signal: AbortSignal.timeout(8000)
     }))
 
     if (!response.ok) {

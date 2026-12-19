@@ -124,11 +124,12 @@ const normalizePrizes = (rawPrizes) => {
 
 const canManageEventMentors = async (event, user) => {
     if (!event || !user) return { allowed: false, roleLabel: "student" }
+    if (user.role === "admin") {
+        return { allowed: true, roleLabel: "admin" }
+    }
     const isCreator = event.createdBy && event.createdBy.toString() === user._id.toString()
-    const isStaff = ["faculty", "admin", "principal"].includes(user.role) &&
-        (!event.collegename || !user.collegename || event.collegename.toLowerCase() === user.collegename.toLowerCase())
-    if (isCreator || isStaff || user.role === "admin") {
-        return { allowed: true, roleLabel: user.role === "admin" ? "admin" : "faculty" }
+    if (isCreator) {
+        return { allowed: true, roleLabel: "faculty" }
     }
 
     const inCoordinatorsList = Array.isArray(event.coordinators) &&
@@ -136,7 +137,7 @@ const canManageEventMentors = async (event, user) => {
     const hasCoordinatorDoc = await Coordinator.exists({
         eventId: event._id,
         userId: user._id,
-        invitationStatus: { $in: ["accepted", "pending"] }
+        invitationStatus: "accepted"
     })
 
     if (inCoordinatorsList || hasCoordinatorDoc) {
@@ -242,6 +243,40 @@ const normalizeSubmissionSettings = (rawSettings, existingSettings = {}, fallbac
         finalParticipationFee: syncedFinalFee,
         demoDocument: parsed.demoDocument || base.demoDocument || { url: "", public_id: "", originalName: "" }
     }
+}
+
+const normalizeFoodSlots = (rawSlots, fallback = []) => {
+    const parsed = parseMaybeJson(rawSlots, null)
+    if (!Array.isArray(parsed)) return fallback
+    return parsed
+        .filter(s => s && typeof s === "object" && String(s.slotId || "").trim() && String(s.name || "").trim())
+        .slice(0, 20)
+        .map(s => ({
+            slotId: String(s.slotId).trim().slice(0, 60),
+            name: String(s.name).trim().slice(0, 80),
+            startTime: String(s.startTime || "").trim().slice(0, 40),
+            endTime: String(s.endTime || "").trim().slice(0, 40),
+            isActive: s.isActive !== false
+        }))
+}
+
+const normalizeCustomQuestions = (rawQuestions, fallback = []) => {
+    const parsed = parseMaybeJson(rawQuestions, null)
+    if (!Array.isArray(parsed)) return fallback
+    const validTypes = new Set(["text", "textarea", "select", "radio", "checkbox", "number", "url"])
+    return parsed
+        .filter(q => q && typeof q === "object" && String(q.label || q.question || "").trim())
+        .slice(0, 30)
+        .map((q, idx) => ({
+            id: String(q.id || `q_${idx + 1}`).trim().slice(0, 60),
+            label: String(q.label || q.question).trim().slice(0, 200),
+            type: validTypes.has(q.type) ? q.type : "text",
+            required: Boolean(q.required),
+            placeholder: String(q.placeholder || "").trim().slice(0, 150),
+            options: Array.isArray(q.options)
+                ? q.options.map(o => String(o || "").trim().slice(0, 100)).filter(Boolean).slice(0, 25)
+                : []
+        }))
 }
 
 export const createEvent = asyncHandler(async (req, res) => {
@@ -432,28 +467,18 @@ export const createEvent = asyncHandler(async (req, res) => {
         }
     }
 
-    // Food Pass / Meal slots configuration (Default: Breakfast 8am, Lunch 12pm, Dinner 8pm)
-    let parsedFoodSlots = [
+    const defaultFoodSlots = [
         { slotId: "breakfast", name: "Morning Breakfast", startTime: "08:00 AM", endTime: "10:30 AM", isActive: true },
         { slotId: "lunch", name: "Afternoon Lunch", startTime: "12:00 PM", endTime: "02:30 PM", isActive: true },
         { slotId: "dinner", name: "Evening Dinner", startTime: "08:00 PM", endTime: "10:00 PM", isActive: true }
     ]
-    if (req.body.foodSlots) {
-        try {
-            parsedFoodSlots = typeof req.body.foodSlots === "string" ? JSON.parse(req.body.foodSlots) : req.body.foodSlots
-        } catch {
-            // Keep default slots
-        }
-    }
+    const parsedFoodSlots = req.body.foodSlots
+        ? normalizeFoodSlots(req.body.foodSlots, defaultFoodSlots)
+        : defaultFoodSlots
 
-    let parsedCustomQuestions = []
-    if (req.body.customQuestions) {
-        try {
-            parsedCustomQuestions = typeof req.body.customQuestions === "string" ? JSON.parse(req.body.customQuestions) : req.body.customQuestions
-        } catch {
-            parsedCustomQuestions = []
-        }
-    }
+    const parsedCustomQuestions = req.body.customQuestions
+        ? normalizeCustomQuestions(req.body.customQuestions, [])
+        : []
 
     const isAiChatEnabled = req.body.isAiChatEnabled === true || req.body.isAiChatEnabled === "true" || req.body.isAiChatEnabled === 1
     const isPassGenerationEnabled = req.body.isPassGenerationEnabled !== false && req.body.isPassGenerationEnabled !== "false" && req.body.isPassGenerationEnabled !== 0
@@ -495,7 +520,6 @@ export const createEvent = asyncHandler(async (req, res) => {
         freeTeamLimit: defaultFreeLimit,
         unlockedTeamQuota: defaultFreeLimit,
         commissionRatePercent: resolveCommissionPercent(effectiveRegistrationFee, billingCfg),
-        commissionRatePercent: resolveCommissionPercent(effectiveRegistrationFee),
         eligibility: typeof req.body.eligibility === "string" && req.body.eligibility.trim() ? req.body.eligibility.trim() : "Open to all students",
         rules: parsedRules,
         termsAndConditions: parsedTerms,
@@ -562,7 +586,7 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     const filter = { status: { $ne: "Deleted" } }
     const andClauses = []
     if (collegename && collegename.toLowerCase() !== "all" && collegename.toLowerCase() !== "campus portal") {
-        filter.collegename = { $regex: new RegExp(`^${escapeRegex(collegename)}$`, "i") }
+        filter.collegename = collegename.toLowerCase()
     }
     if (status && status !== "All") {
         const now = new Date()
@@ -611,7 +635,8 @@ export const getAllEvents = asyncHandler(async (req, res) => {
             .populate("coordinators", "name email phonenumber department")
             .sort({ startDate: 1 })
             .skip(skip)
-            .limit(limit),
+            .limit(limit)
+            .lean(),
         Event.countDocuments(filter)
     ])
 
@@ -644,6 +669,7 @@ export const getEventById = asyncHandler(async (req, res) => {
         .populate("createdBy", "name email department phonenumber")
         .populate("coordinators", "name email phonenumber department profilePicture")
         .populate("mentors.userId", "name email department profilePicture")
+        .lean()
 
     if (!event) {
         throw new ApiError(404, "Event not found")
@@ -666,10 +692,8 @@ export const updateEvent = asyncHandler(async (req, res) => {
     }
 
     const isOwner = event.createdBy && event.createdBy.toString() === req.user._id.toString()
-    const isSameCollegeFaculty = ["faculty", "principal"].includes(req.user.role) &&
-        isSameCollege(event.collegename, req.user.collegename)
 
-    if (!isOwner && !isSameCollegeFaculty && req.user.role !== "admin") {
+    if (!isOwner && req.user.role !== "admin") {
         throw new ApiError(403, "You do not have permission to update this event")
     }
 
@@ -715,7 +739,10 @@ export const updateEvent = asyncHandler(async (req, res) => {
             event.advertisementBanner = {
                 url: uploadedAd.url,
                 public_id: uploadedAd.public_id,
-                redirectUrl: req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || ""
+                redirectUrl: sanitizeOptionalHttpUrl(
+                    req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || "",
+                    "Advertisement redirect URL"
+                )
             }
         }
     } else if (req.body.advertisementBanner) {
@@ -725,14 +752,20 @@ export const updateEvent = asyncHandler(async (req, res) => {
                 event.advertisementBanner = {
                     url: parsed.url || req.body.advertisementBanner,
                     public_id: parsed.public_id || "",
-                    redirectUrl: parsed.redirectUrl || req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || ""
+                    redirectUrl: sanitizeOptionalHttpUrl(
+                        parsed.redirectUrl || req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || "",
+                        "Advertisement redirect URL"
+                    )
                 }
             } catch {
                 if (req.body.advertisementBanner.startsWith("http")) {
                     event.advertisementBanner = {
                         url: req.body.advertisementBanner,
                         public_id: "",
-                        redirectUrl: req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || ""
+                        redirectUrl: sanitizeOptionalHttpUrl(
+                            req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || "",
+                            "Advertisement redirect URL"
+                        )
                     }
                 }
             }
@@ -740,7 +773,10 @@ export const updateEvent = asyncHandler(async (req, res) => {
             event.advertisementBanner = {
                 url: req.body.advertisementBanner.url,
                 public_id: req.body.advertisementBanner.public_id || "",
-                redirectUrl: req.body.advertisementBanner.redirectUrl || req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || ""
+                redirectUrl: sanitizeOptionalHttpUrl(
+                    req.body.advertisementBanner.redirectUrl || req.body.advertisementRedirectUrl || event.advertisementBanner?.redirectUrl || "",
+                    "Advertisement redirect URL"
+                )
             }
         }
     }
@@ -938,19 +974,11 @@ export const updateEvent = asyncHandler(async (req, res) => {
     }
 
     if (req.body.foodSlots !== undefined) {
-        try {
-            event.foodSlots = typeof req.body.foodSlots === "string" ? JSON.parse(req.body.foodSlots) : req.body.foodSlots
-        } catch {
-            // Keep unchanged if malformed
-        }
+        event.foodSlots = normalizeFoodSlots(req.body.foodSlots, event.foodSlots)
     }
 
     if (req.body.customQuestions !== undefined) {
-        try {
-            event.customQuestions = typeof req.body.customQuestions === "string" ? JSON.parse(req.body.customQuestions) : req.body.customQuestions
-        } catch {
-            // Keep unchanged if malformed
-        }
+        event.customQuestions = normalizeCustomQuestions(req.body.customQuestions, event.customQuestions)
     }
 
     if (req.body.prizes !== undefined) {
@@ -1369,32 +1397,28 @@ export const exportEventData = asyncHandler(async (req, res) => {
         errorMessage: "You do not have permission to export this event's data"
     })
 
-    const [teams, expenses] = await Promise.all([
-        Team.find({ eventId: id })
-            .populate("leaderId", "name firstname lastname email phonenumber department collegename usn collegeId")
-            .sort({ createdAt: 1 })
-            .lean(),
-        Expense.find({ eventId: id })
-            .populate("coordinatorId", "name email role")
-            .sort({ createdAt: 1 })
-            .lean()
-    ])
-
     const enrichedEvent = enrichEventRegistrationState(event)
-    const confirmedTeams = teams.filter((t) => t.registrationStatus === "confirmed")
-    const checkedInTeams = teams.filter((t) => Boolean(t.checkedIn))
-    const totalParticipants = teams.reduce(
-        (acc, t) => acc + (Array.isArray(t.members) && t.members.length > 0 ? t.members.length : 1),
-        0
-    )
-    const totalExpenses = expenses.reduce((sum, ex) => sum + (Number(ex.requestedAmount ?? ex.amount) || 0), 0)
-    const approvedExpenses = expenses
-        .filter((ex) => (ex.approvalStatus || ex.status) === "approved")
-        .reduce((sum, ex) => sum + (Number(ex.approvedAmount ?? ex.requestedAmount ?? ex.amount) || 0), 0)
+    let totalTeamsCount = 0
+    let confirmedTeamsCount = 0
+    let checkedInTeamsCount = 0
+    let totalParticipants = 0
+    const formattedTeams = []
 
-    const formattedTeams = teams.map((t) => {
+    const teamCursor = Team.find({ eventId: id })
+        .select("teamName registrationNumber registrationStatus paymentStatus submissionStatus domainTrack transactionId amountPaid detailsUnlocked checkedIn checkedInAt leaderId members customAnswers createdAt")
+        .populate("leaderId", "name firstname lastname email phonenumber department collegename usn collegeId")
+        .sort({ createdAt: 1 })
+        .lean()
+        .cursor({ batchSize: 200 })
+
+    for await (const t of teamCursor) {
+        totalTeamsCount += 1
+        if (t.registrationStatus === "confirmed") confirmedTeamsCount += 1
+        if (t.checkedIn) checkedInTeamsCount += 1
+        totalParticipants += (Array.isArray(t.members) && t.members.length > 0 ? t.members.length : 1)
+
         const isLocked = t.detailsUnlocked === false
-        return {
+        formattedTeams.push({
             teamId: String(t._id),
             teamName: t.teamName || "Individual Entry",
             registrationNumber: t.registrationNumber || "",
@@ -1434,21 +1458,38 @@ export const exportEventData = asyncHandler(async (req, res) => {
                     }))
                     : [],
             createdAt: t.createdAt || null
-        }
-    })
+        })
+    }
 
-    const formattedExpenses = expenses.map((ex) => ({
-        expenseId: String(ex._id),
-        title: ex.title || ex.description || ex.category || "Expense",
-        category: ex.category || "Other",
-        amount: Number(ex.requestedAmount ?? ex.amount ?? 0),
-        approvedAmount: Number(ex.approvedAmount ?? 0),
-        status: ex.approvalStatus || ex.status || "pending",
-        paymentStatus: ex.paymentStatus || "pending",
-        submittedBy: ex.coordinatorId?.name || ex.coordinatorId?.email || "",
-        notes: ex.rejectionReason || ex.notes || ex.remarks || "",
-        createdAt: ex.createdAt || null
-    }))
+    let totalExpenses = 0
+    let approvedExpenses = 0
+    const formattedExpenses = []
+
+    const expenseCursor = Expense.find({ eventId: id })
+        .select("title description category requestedAmount amount approvedAmount approvalStatus status paymentStatus coordinatorId rejectionReason notes remarks createdAt")
+        .populate("coordinatorId", "name email role")
+        .sort({ createdAt: 1 })
+        .lean()
+        .cursor({ batchSize: 200 })
+
+    for await (const ex of expenseCursor) {
+        totalExpenses += (Number(ex.requestedAmount ?? ex.amount) || 0)
+        if ((ex.approvalStatus || ex.status) === "approved") {
+            approvedExpenses += (Number(ex.approvedAmount ?? ex.requestedAmount ?? ex.amount) || 0)
+        }
+        formattedExpenses.push({
+            expenseId: String(ex._id),
+            title: ex.title || ex.description || ex.category || "Expense",
+            category: ex.category || "Other",
+            amount: Number(ex.requestedAmount ?? ex.amount ?? 0),
+            approvedAmount: Number(ex.approvedAmount ?? 0),
+            status: ex.approvalStatus || ex.status || "pending",
+            paymentStatus: ex.paymentStatus || "pending",
+            submittedBy: ex.coordinatorId?.name || ex.coordinatorId?.email || "",
+            notes: ex.rejectionReason || ex.notes || ex.remarks || "",
+            createdAt: ex.createdAt || null
+        })
+    }
 
     return res.status(200).json(
         new ApiResponse(
@@ -1477,11 +1518,11 @@ export const exportEventData = asyncHandler(async (req, res) => {
                     rules: enrichedEvent.rules || []
                 },
                 summary: {
-                    totalTeams: teams.length,
-                    confirmedTeams: confirmedTeams.length,
-                    checkedInTeams: checkedInTeams.length,
+                    totalTeams: totalTeamsCount,
+                    confirmedTeams: confirmedTeamsCount,
+                    checkedInTeams: checkedInTeamsCount,
                     totalParticipants,
-                    estimatedRevenue: confirmedTeams.length * Number(event.registrationFee || 0),
+                    estimatedRevenue: confirmedTeamsCount * Number(event.registrationFee || 0),
                     totalExpenses,
                     approvedExpenses
                 },
@@ -1503,11 +1544,8 @@ export const deleteEvent = asyncHandler(async (req, res) => {
 
     const isCreator = event.createdBy?.toString() === req.user._id?.toString()
     const isAdmin = req.user.role === "admin"
-    const isFacultyOrPrincipal =
-        ["faculty", "principal"].includes(req.user.role) &&
-        isSameCollege(event.collegename, req.user.collegename)
 
-    if (!isCreator && !isAdmin && !isFacultyOrPrincipal) {
+    if (!isCreator && !isAdmin) {
         throw new ApiError(403, "You do not have permission to delete this event")
     }
 
@@ -1760,7 +1798,7 @@ export const loadEventDataToRedis = asyncHandler(async (req, res) => {
     }
 
     const isCreator = event.createdBy.toString() === req.user._id.toString()
-    const isStaffOrAdmin = ["faculty", "principal", "admin"].includes(req.user.role)
+    const isStaffOrAdmin = req.user.role === "admin"
     const isCoordinator =
         isCreator || isStaffOrAdmin
             ? false

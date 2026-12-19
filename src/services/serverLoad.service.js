@@ -1,6 +1,14 @@
+import { monitorEventLoopDelay } from "node:perf_hooks"
 import redisClient, { ConnectRedis } from "../config/redis.js"
 import INSTANCE_NAME from "../utils/serverIdentity.js"
 import { getEffectiveServerLoadState, getOpsSnapshot } from "./opsConfig.service.js"
+
+const elMonitor = monitorEventLoopDelay({ resolution: 20 })
+try {
+    elMonitor.enable()
+} catch {
+    // Fallback safely if unsupported
+}
 
 const SERVERS_SET_KEY = "lb:servers"
 const SERVER_STATS_PREFIX = "lb:stats:"
@@ -31,6 +39,9 @@ export const recordServerRequestMetric = ({ status = 200, durationMs = 0 }) => {
         const mem = process.memoryUsage()
         const rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10
         const heapMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10
+        const externalMb = Math.round((mem.external / (1024 * 1024)) * 10) / 10
+        const elP95Ms = Math.round((Number(elMonitor.percentile(95) || 0) / 1e6) * 100) / 100
+        const elMaxMs = Math.round((Number(elMonitor.max || 0) / 1e6) * 100) / 100
         const uptimeSec = Math.round(process.uptime())
 
         const multi = redisClient
@@ -44,6 +55,9 @@ export const recordServerRequestMetric = ({ status = 200, durationMs = 0 }) => {
                 lastRequestAt: new Date().toISOString(),
                 memoryRssMb: String(rssMb),
                 memoryHeapMb: String(heapMb),
+                memoryExternalMb: String(externalMb),
+                eventLoopDelayP95Ms: String(elP95Ms),
+                eventLoopDelayMaxMs: String(elMaxMs),
                 uptimeSec: String(uptimeSec),
                 activeRequests: String(activeRequests)
             })
@@ -120,6 +134,9 @@ export const getServerLoadOverview = async () => {
                 rpm5m,
                 memoryRssMb: Number(stats?.memoryRssMb || (name === INSTANCE_NAME ? Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10 : 0)),
                 memoryHeapMb: Number(stats?.memoryHeapMb || (name === INSTANCE_NAME ? Math.round((process.memoryUsage().heapUsed / (1024 * 1024)) * 10) / 10 : 0)),
+                memoryExternalMb: Number(stats?.memoryExternalMb || (name === INSTANCE_NAME ? Math.round((process.memoryUsage().external / (1024 * 1024)) * 10) / 10 : 0)),
+                eventLoopDelayP95Ms: Number(stats?.eventLoopDelayP95Ms || 0),
+                eventLoopDelayMaxMs: Number(stats?.eventLoopDelayMaxMs || 0),
                 uptimeSec: Number(stats?.uptimeSec || (name === INSTANCE_NAME ? Math.round(process.uptime()) : 0)),
                 activeRequests: Number(stats?.activeRequests || (name === INSTANCE_NAME ? activeRequests : 0)),
                 lastRequestAt: stats?.lastRequestAt || null
