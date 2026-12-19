@@ -175,9 +175,7 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
             const windowSec = Number(cfg.windowSec) || 900
 
             const ip = getReliableClientIp(req) || "unknown"
-            const userId = limiterName === "ai.rag"
-                ? (req.user?._id ? String(req.user._id) : "")
-                : extractVerifiedUserIdForRateLimit(req)
+            const userId = extractVerifiedUserIdForRateLimit(req)
 
             if (snapshot.whitelistIps.has(ip) || (userId && snapshot.whitelistUsers.has(userId))) {
                 return next()
@@ -226,24 +224,22 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
                     return next(new ApiError(429, message))
                 }
 
-                const actorKey = userId ? `user:${userId}` : cleanSession ? `sess:${cleanSession}` : ""
-                if (actorKey) {
-                    const actorRlKey = `rl:${limiterName}:${actorKey}:${bucket}`
-                    const actorCount = await incrWindow(actorRlKey, windowSec)
-                    res.setHeader("RateLimit-Limit", String(limit))
-                    res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - actorCount)))
-                    if (actorCount > limit) {
-                        await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
-                        if (userId) {
-                            await handleAutoFlagOn429({ req, userId, snapshot })
-                        }
-                        return next(new ApiError(429, message))
+                const actorKey = userId
+                    ? `user:${userId}`
+                    : cleanSession
+                      ? `sess:${cleanSession}`
+                      : `ip:${ip}`
+                const actorRlKey = `rl:${limiterName}:${actorKey}:${bucket}`
+                const actorCount = await incrWindow(actorRlKey, windowSec)
+                res.setHeader("RateLimit-Limit", String(limit))
+                res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - actorCount)))
+                if (actorCount > limit) {
+                    await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
+                    if (userId) {
+                        await handleAutoFlagOn429({ req, userId, snapshot })
                     }
-                    return next()
+                    return next(new ApiError(429, message))
                 }
-
-                res.setHeader("RateLimit-Limit", String(ipCeiling))
-                res.setHeader("RateLimit-Remaining", String(Math.max(0, ipCeiling - ipCount)))
                 return next()
             }
 
