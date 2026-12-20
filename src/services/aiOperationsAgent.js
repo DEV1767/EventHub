@@ -221,20 +221,22 @@ export async function getBudgetStatusTool(eventId) {
     const event = await Event.findById(eId).lean()
     if (!event) return { error: "Event not found" }
 
-    const claims = await Expense.find({ eventId: eId }).lean()
+    const claims = await Expense.find({ eventId: eId, isDeleted: { $ne: true } }).lean()
     const budget = event.budget || {}
     const totalAllocated = budget.totalAllocated || 50000
     
     const totalApproved = claims
-        .filter(c => c.approvalStatus === "approved" || c.approvalStatus === "reimbursed")
+        .filter(c => c.approvalStatus === "approved" || c.paymentStatus === "paid" || c.approvalStatus === "reimbursed")
         .reduce((sum, c) => sum + (c.approvedAmount || c.requestedAmount || 0), 0)
 
     const totalReimbursed = claims
-        .filter(c => c.approvalStatus === "reimbursed")
+        .filter(c => c.paymentStatus === "paid" || c.approvalStatus === "reimbursed")
         .reduce((sum, c) => sum + (c.approvedAmount || c.requestedAmount || 0), 0)
 
-    const totalPending = claims
-        .filter(c => c.approvalStatus === "pending")
+    const pendingClaims = claims.filter(c => c.approvalStatus === "pending")
+    const approvedClaims = claims.filter(c => c.approvalStatus === "approved")
+    const rejectedClaims = claims.filter(c => c.approvalStatus === "rejected")
+    const totalPending = pendingClaims
         .reduce((sum, c) => sum + (c.requestedAmount || 0), 0)
 
     const utilizationPct = totalAllocated > 0 ? ((totalApproved / totalAllocated) * 100).toFixed(1) : "0.0"
@@ -269,11 +271,12 @@ export async function getBudgetStatusTool(eventId) {
 
     const markdown = `Event Budget & Expense Ledger: ${event.title}
 
+- Total Expense Claims Received: ${claims.length} (Pending: ${pendingClaims.length} | Approved: ${approvedClaims.length} | Rejected: ${rejectedClaims.length})
 - Total Allocated Budget: ₹${totalAllocated.toLocaleString()}
 - Total Approved / Spent: ₹${totalApproved.toLocaleString()} (${utilizationPct}% utilized)
 - Remaining Balance: ₹${remainingBudget.toLocaleString()}
-- Disbursed & Settled (Reimbursed): ₹${totalReimbursed.toLocaleString()}
-- Pending Review: ₹${totalPending.toLocaleString()} (${claims.filter(c => c.approvalStatus === "pending").length} claim(s))
+- Disbursed & Settled (Paid): ₹${totalReimbursed.toLocaleString()}
+- Pending Review: ₹${totalPending.toLocaleString()} (${pendingClaims.length} claim(s))
 
 ${isOverLimitWarning ? `Budget Limit Warning: Cumulative approved expenses have reached ${utilizationPct}% (>= 90%) of the allocated cap.` : `Budget Status: Spending is within the allocated threshold.`}
 
@@ -386,8 +389,8 @@ export async function executeOperationsAgentQuery(eventId, userQuery) {
         }
     }
 
-    // Budget & Expense Ledger
-    if (qLower.includes("budget") || qLower.includes("expense") || qLower.includes("cost") || qLower.includes("fund") || qLower.includes("spent") || qLower.includes("money") || qLower.includes("ledger") || qLower.includes("reimburse")) {
+    // Budget & Expense Ledger (catches typos like "expence", plus "claim", "bill", "receipt")
+    if (/(budget|expens|expenc|claim|bill|receipt|cost|fund|spent|money|ledger|reimburs|payout)/i.test(qLower)) {
         const res = await getBudgetStatusTool(eventId)
         return {
             answer: res.markdown,
@@ -416,9 +419,9 @@ export async function executeOperationsAgentQuery(eventId, userQuery) {
         }
     }
 
-    // Filter Teams by Department / Status
+    // Filter Teams by Department / Status (strict word-boundary match so "received" doesn't match "ECE")
     const departments = ["CSE", "AIML", "ECE", "ISE", "MECH", "CIVIL", "EEE", "ROBOTICS", "AIDS", "DATA SCIENCE"]
-    const matchedDept = departments.find(d => qLower.includes(d.toLowerCase()))
+    const matchedDept = departments.find(d => new RegExp(`\\b${escapeRegex(d)}\\b`, "i").test(qLower))
     
     let matchedStatus = null
     if (qLower.includes("confirmed")) matchedStatus = "confirmed"
