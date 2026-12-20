@@ -180,12 +180,22 @@ def main() -> None:
 
     if args.sync_secrets:
         env_map = load_env_candidates(args.env_file)
+        try:
+            existing_vars = set((api.get_space_variables(repo_id) or {}).keys())
+        except Exception:
+            existing_vars = set()
         synced = []
+        removed_vars = []
         for key in SECRET_KEYS:
             val = env_map.get(key) or os.getenv(key)
             if val:
+                if key in existing_vars:
+                    api.delete_space_variable(repo_id=repo_id, key=key)
+                    removed_vars.append(key)
                 api.add_space_secret(repo_id=repo_id, key=key, value=val)
                 synced.append(key)
+        if removed_vars:
+            print(f"Removed {len(removed_vars)} colliding variable(s): {', '.join(removed_vars)}")
         print(f"Synced {len(synced)} secret(s): {', '.join(synced)}")
 
     print("\nUploading python_ai application files...")

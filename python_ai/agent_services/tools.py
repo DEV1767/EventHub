@@ -76,22 +76,78 @@ def create_scoped_tools(event_id: str):
 
     @tool
     def get_budget_status() -> str:
-        """Returns allocated fest budget vs total spent, and category breakdown for the current event."""
+        """Returns allocated fest budget vs total spent, expense claims summary, and category breakdown for the current event."""
         event = db.events.find_one({"_id": e_id})
-        if not event or "budget" not in event:
-            return "No budget details recorded for this event."
+        if not event:
+            return "Event not found."
 
-        b = event.get("budget", {})
+        b = event.get("budget") or {}
         cats = b.get("categories", [])
+        claims = list(db.expenses.find({"eventId": e_id, "isDeleted": {"$ne": True}}))
+        pending_count = sum(1 for c in claims if c.get("approvalStatus") == "pending")
+        approved_count = sum(1 for c in claims if c.get("approvalStatus") == "approved")
+        rejected_count = sum(1 for c in claims if c.get("approvalStatus") == "rejected")
+        paid_count = sum(1 for c in claims if c.get("paymentStatus") == "paid")
+        pending_amt = sum(float(c.get("requestedAmount") or 0) for c in claims if c.get("approvalStatus") == "pending")
+        approved_amt = sum(
+            float(c.get("approvedAmount") or c.get("requestedAmount") or 0)
+            for c in claims
+            if c.get("approvalStatus") == "approved" or c.get("paymentStatus") == "paid"
+        )
         cat_summary = [
             f"- {c.get('name')}: Rs. {c.get('spentAmount', 0)} / {c.get('allocatedAmount', 0)}"
             for c in cats
         ]
-        return (
-            f"Total Allocated: Rs. {b.get('totalAllocated', 0)}\n"
-            f"Total Spent: Rs. {b.get('totalSpent', 0)}\n"
-            f"Categories:\n" + "\n".join(cat_summary)
+        lines = [
+            f"Event: {event.get('title', 'N/A')}",
+            f"Total Allocated: Rs. {b.get('totalAllocated', 0)}",
+            f"Total Spent (event ledger): Rs. {b.get('totalSpent', 0)}",
+            f"Expense Claims Received: {len(claims)} (Pending: {pending_count}, Approved: {approved_count}, Paid: {paid_count}, Rejected: {rejected_count})",
+            f"Pending Claims Amount: Rs. {pending_amt:.2f}",
+            f"Approved/Paid Claims Amount: Rs. {approved_amt:.2f}",
+        ]
+        if cat_summary:
+            lines.append("Categories:\n" + "\n".join(cat_summary))
+        return "\n".join(lines)
+
+    @tool
+    def get_expense_claims(status: str = "") -> str:
+        """Returns expense claims submitted for the current event, counts by status (pending/approved/rejected/paid), amounts, and Bill Correctness OCR scores."""
+        query = {"eventId": e_id, "isDeleted": {"$ne": True}}
+        clean_status = (status or "").lower().strip()
+        if clean_status in {"pending", "approved", "rejected"}:
+            query["approvalStatus"] = clean_status
+        elif clean_status in {"paid", "settled", "reimbursed"}:
+            query["paymentStatus"] = "paid"
+
+        all_claims = list(db.expenses.find({"eventId": e_id, "isDeleted": {"$ne": True}}).sort("createdAt", -1).limit(50))
+        filtered = list(db.expenses.find(query).sort("createdAt", -1).limit(20))
+
+        pending_cnt = sum(1 for c in all_claims if c.get("approvalStatus") == "pending")
+        approved_cnt = sum(1 for c in all_claims if c.get("approvalStatus") == "approved")
+        rejected_cnt = sum(1 for c in all_claims if c.get("approvalStatus") == "rejected")
+        paid_cnt = sum(1 for c in all_claims if c.get("paymentStatus") == "paid")
+
+        header = (
+            f"Total Expense Claims Submitted: {len(all_claims)} "
+            f"(Pending: {pending_cnt} | Approved: {approved_cnt} | Paid: {paid_cnt} | Rejected: {rejected_cnt})"
         )
+        if not filtered:
+            return header + (f"\nNo claims found matching status '{status}'." if clean_status else "\nNo expense claims have been submitted yet for this event.")
+
+        lines = [header, f"\nClaims ({len(filtered)} shown):"]
+        for c in filtered:
+            amt = c.get("approvedAmount") or c.get("requestedAmount") or 0
+            ba = c.get("billAnalysis") or {}
+            score = ba.get("correctnessScore")
+            score_txt = f"{score}% ({ba.get('confidenceLevel', 'SCORED')})" if score is not None else f"OCR {c.get('aiProcessingStatus', 'pending')}"
+            dup_flag = " [POSSIBLE DUPLICATE]" if (ba.get("duplicateCheck") or {}).get("potentialDuplicate") else ""
+            lines.append(
+                f"- {c.get('title', 'Untitled')} | Category: {c.get('category', 'Other')} | "
+                f"Amount: Rs. {amt} | Status: {c.get('approvalStatus', 'pending')} "
+                f"(Payment: {c.get('paymentStatus', 'not_paid')}) | Bill Score: {score_txt}{dup_flag}"
+            )
+        return "\n".join(lines)
 
     @tool
     def filter_teams(department: str = "", status: str = "") -> str:
@@ -177,6 +233,7 @@ def create_scoped_tools(event_id: str):
         get_gate_attendance,
         verify_upi_payment,
         get_budget_status,
+        get_expense_claims,
         get_meal_stats,
         filter_teams,
         get_pending_payments,
