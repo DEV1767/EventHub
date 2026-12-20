@@ -21,10 +21,10 @@ const router = Router()
 // Public / Student RAG Chatbot (reads knowledge base internally server-side)
 router.route("/rag/chat").post(blockRestrictedIfLoggedIn, checkAiSwitch, ragChatRateLimiter, handleRagChat)
 
-// Faculty / Coordinator AI Operations Agent
+// Organiser / Coordinator AI Operations Agent
 router.route("/agent/query").post(verifyJWT, blockRestricted, checkAiSwitch, aiOpsRateLimiter, handleAgentQuery)
 
-// Faculty / Coordinator Vector RAG Document Upload & Event-Day Updates
+// Organiser / Coordinator Vector RAG Document Upload & Event-Day Updates
 router.route("/documents/upload-pdf").post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadPdf.single("file"), handleUploadEventPdf)
 router.route("/documents/sync-notice").post(verifyJWT, blockRestricted, aiOpsRateLimiter, handleSyncEventNotice)
 router.route("/documents/knowledge/:eventId").get(verifyJWT, handleGetEventKnowledgeBase)

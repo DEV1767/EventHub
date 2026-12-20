@@ -30,5 +30,13 @@ langchain-groq>=0.2.0
 sentence-transformers>=2.5.0
 langchain-huggingface>=0.1.0
 
-# Document Parsing
+# Document Parsing & Bill Correctness OCR
 pypdf>=4.3.0
+pymupdf>=1.24.0
+rapidocr-onnxruntime>=1.2.3
+opencv-python-headless>=4.9.0
+rapidfuzz>=3.9.0
+Pillow>=10.0.0
+numpy>=1.26.0
+# Optional fallback for very noisy/handwritten images (install if memory allows):
+# easyocr>=1.7.0

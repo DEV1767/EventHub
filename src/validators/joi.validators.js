@@ -31,7 +31,7 @@ export const CreateStaffUserSchema = joi.object({
     phonenumber: joi.string().trim().pattern(phoneRegex).required(),
     collegename: joi.string().min(2).max(100).trim().lowercase().required(),
     password: joi.string().trim().min(6).max(64).required(),
-    role: joi.string().valid("faculty").default("faculty"),
+    role: joi.string().valid("organiser").default("organiser"),
     department: joi.string().trim().max(50).allow("").optional()
 }).unknown(false)
 
@@ -165,7 +165,7 @@ export const createEventSchema = joi.object({
             isRequired: joi.boolean().default(false),
             submissionMode: joi.string().valid("drive_only").default("drive_only"),
             requirePostShortlistConfirmation: joi.boolean().default(false),
-            facultyNote: joi.string().trim().allow("").default(""),
+            organiserNote: joi.string().trim().allow("").default(""),
             maxSizeMB: joi.number().min(1).max(50).default(15),
             initialRegistrationFee: joi.number().min(0).max(1000000).default(0),
             finalParticipationFee: joi.number().min(0).max(1000000).default(0)
@@ -187,7 +187,7 @@ export const createEventSchema = joi.object({
         joi.string()
     ).optional(),
 
-    facultyNote: joi.string().trim().allow("").optional(),
+    organiserNote: joi.string().trim().allow("").optional(),
     banner: joi.alternatives().try(joi.object(), joi.string()).optional(),
     bannerUrl: joi.string().trim().allow("").optional(),
     advertisementBanner: joi.alternatives().try(joi.object(), joi.string()).optional(),

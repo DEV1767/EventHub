@@ -9,7 +9,7 @@ const CoordinatorSchema = new mongoose.Schema({
         required: true
     },
 
-    facultyId: {
+    organiserId: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "User",
         required: true

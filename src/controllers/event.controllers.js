@@ -131,7 +131,7 @@ const canManageEventMentors = async (event, user) => {
     }
     const isCreator = event.createdBy && event.createdBy.toString() === user._id.toString()
     if (isCreator) {
-        return { allowed: true, roleLabel: "faculty" }
+        return { allowed: true, roleLabel: "organiser" }
     }
 
     const hasCoordinatorDoc = await Coordinator.exists({
@@ -237,7 +237,7 @@ const normalizeSubmissionSettings = (rawSettings, existingSettings = {}, fallbac
                 ? Boolean(parsed.requirePostShortlistConfirmation)
                 : (Boolean(base.requirePostShortlistConfirmation) || syncedFinalFee > 0))
             : false,
-        facultyNote: parsed.facultyNote !== undefined ? String(parsed.facultyNote).trim() : String(base.facultyNote || ""),
+        organiserNote: parsed.organiserNote !== undefined ? String(parsed.organiserNote).trim() : String(base.organiserNote || ""),
         maxSizeMB,
         initialRegistrationFee: syncedInitialFee,
         finalParticipationFee: syncedFinalFee,
@@ -280,8 +280,8 @@ const normalizeCustomQuestions = (rawQuestions, fallback = []) => {
 }
 
 export const createEvent = asyncHandler(async (req, res) => {
-    if (!["faculty", "admin"].includes(req.user.role)) {
-        throw new ApiError(403, "Only faculty and admin can create events")
+    if (!["organiser", "admin"].includes(req.user.role)) {
+        throw new ApiError(403, "Only organiser and admin can create events")
     }
 
     const { error, value } = createEventSchema.validate(req.body)
@@ -441,8 +441,8 @@ export const createEvent = asyncHandler(async (req, res) => {
         Number(registrationFee) || 0
     )
 
-    if (req.body.facultyNote) {
-        parsedSubmissionSettings.facultyNote = req.body.facultyNote.trim()
+    if (req.body.organiserNote) {
+        parsedSubmissionSettings.organiserNote = req.body.organiserNote.trim()
     }
 
     const effectiveRegistrationFee = Number(registrationFee) > 0
@@ -1075,11 +1075,11 @@ export const updateEvent = asyncHandler(async (req, res) => {
         event.markModified("formConfiguration")
     }
 
-    if (req.body.facultyNote !== undefined) {
+    if (req.body.organiserNote !== undefined) {
         if (!event.submissionSettings) {
             event.submissionSettings = {}
         }
-        event.submissionSettings.facultyNote = req.body.facultyNote.trim()
+        event.submissionSettings.organiserNote = req.body.organiserNote.trim()
     }
 
     if (req.body.budget !== undefined) {
@@ -1245,7 +1245,7 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
     }
 
     if (event.createdBy && event.createdBy.toString() !== req.user._id?.toString() && req.user.role !== "admin") {
-        throw new ApiError(403, "Only the event faculty in-charge can invite coordinators")
+        throw new ApiError(403, "Only the event organiser can invite coordinators")
     }
 
     if (typeof studentEmail !== "string" || !studentEmail.trim()) {
@@ -1279,7 +1279,7 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
 
     const invite = await Coordinator.create({
         userId: student._id,
-        facultyId: req.user._id,
+        organiserId: req.user._id,
         eventId: event._id,
         collegename: event.collegename,
         roleTrack,
@@ -1365,7 +1365,7 @@ export const removeCoordinator = asyncHandler(async (req, res) => {
     }
 
     if (event.createdBy && event.createdBy.toString() !== req.user._id?.toString() && req.user.role !== "admin") {
-        throw new ApiError(403, "Only the event faculty in-charge can remove coordinators")
+        throw new ApiError(403, "Only the event organiser can remove coordinators")
     }
 
     const deletedCoordinator = await Coordinator.findOneAndDelete({
@@ -1422,7 +1422,7 @@ export const updateCoordinatorPermissions = asyncHandler(async (req, res) => {
 
     const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
     if (!isCreator && req.user.role !== "admin") {
-        throw new ApiError(403, "Only the event faculty in-charge can grant or revoke PPT review access")
+        throw new ApiError(403, "Only the event organiser can grant or revoke PPT review access")
     }
 
     const coordinator = await Coordinator.findOneAndUpdate(
@@ -1506,7 +1506,7 @@ export const assignMentor = asyncHandler(async (req, res) => {
 
     const { allowed, roleLabel } = await canManageEventMentors(event, req.user)
     if (!allowed) {
-        throw new ApiError(403, "Only faculty in-charge or appointed event coordinators can assign mentors")
+        throw new ApiError(403, "Only organiser or appointed event coordinators can assign mentors")
     }
 
     if (!Array.isArray(event.mentors)) {
@@ -1568,7 +1568,7 @@ export const removeMentor = asyncHandler(async (req, res) => {
 
     const { allowed } = await canManageEventMentors(event, req.user)
     if (!allowed) {
-        throw new ApiError(403, "Only faculty in-charge or appointed event coordinators can remove mentors")
+        throw new ApiError(403, "Only organiser or appointed event coordinators can remove mentors")
     }
 
     event.mentors = (event.mentors || []).filter(
@@ -1774,7 +1774,7 @@ export const deleteEvent = asyncHandler(async (req, res) => {
 
     const now = new Date()
     const purgeAt = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000)
-    const reason = String(req.body?.reason || "Deleted by faculty").trim()
+    const reason = String(req.body?.reason || "Deleted by organiser").trim()
 
     event.isDeleted = true
     event.deletedAt = now
@@ -2039,7 +2039,7 @@ export const loadEventDataToRedis = asyncHandler(async (req, res) => {
             )
 
     if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or coordinator can pre-warm event data")
+        throw new ApiError(403, "Only the event organiser or coordinator can pre-warm event data")
     }
 
     const summary = await warmEventCheckInCache(event)
@@ -2092,7 +2092,7 @@ export const uploadEventDocument = asyncHandler(async (req, res) => {
 
     await assertEventAccess(event, req.user, {
         allowCollegeStaff: true,
-        errorMessage: "Only event coordinators or authorized faculty can upload AI documents"
+        errorMessage: "Only event coordinators or authorized organiser can upload AI documents"
     })
 
     const file = req.file
@@ -2121,7 +2121,7 @@ export const syncEventToAi = asyncHandler(async (req, res) => {
 
     await assertEventAccess(event, req.user, {
         allowCollegeStaff: true,
-        errorMessage: "Only event coordinators or authorized faculty can sync AI data"
+        errorMessage: "Only event coordinators or authorized organiser can sync AI data"
     })
 
     await invalidateEventRagCache(event._id).catch(() => {})

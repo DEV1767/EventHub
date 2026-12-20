@@ -815,7 +815,7 @@ export const handleAgentQuery = asyncHandler(async (req, res) => {
     const realEventId = event._id.toString()
     const hasPermission = await checkEventPermission(event, req.user)
     if (!hasPermission) {
-        throw new ApiError(403, "Only verified coordinators or faculty can access the Event Operations Agent")
+        throw new ApiError(403, "Only verified coordinators or organisers can access the Event Operations Agent")
     }
 
     let result = null
@@ -1043,7 +1043,7 @@ export const handleSyncEventNotice = asyncHandler(async (req, res) => {
         priority: priority || "info",
         authorId: req.user._id,
         authorName: req.user.name || `${req.user.firstname || ""} ${req.user.lastname || ""}`.trim() || req.user.email,
-        authorRole: req.user.role || "Faculty",
+        authorRole: req.user.role || "organiser",
         chunksIndexed: pyResult?.chunks_indexed || 1,
         syncedToRag: true,
         createdAt: new Date()

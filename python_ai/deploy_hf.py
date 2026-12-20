@@ -21,6 +21,7 @@ BASE_DIR = Path(__file__).resolve().parent
 ALLOW_PATTERNS = [
     "app.py",
     "main.py",
+    "bill_correctness.py",
     "requirements.txt",
     "guardrails.py",
     "prompts.py",

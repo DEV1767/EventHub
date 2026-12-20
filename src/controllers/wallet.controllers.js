@@ -269,7 +269,7 @@ export const unlockEventTeamsWithWallet = asyncHandler(async (req, res) => {
 
     const isCreator = String(event.createdBy) === String(req.user._id)
     if (!isCreator && req.user.role !== "admin") {
-        throw new ApiError(403, "Only the event faculty organizer can unlock team details")
+        throw new ApiError(403, "Only the event organiser can unlock team details")
     }
 
     const lockedTeams = await Team.find({

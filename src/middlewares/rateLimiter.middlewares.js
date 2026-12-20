@@ -60,8 +60,8 @@ const handleAutoFlagOn429 = async ({ req, userId, snapshot }) => {
     const user = await User.findById(userId)
     if (!user) return
 
-    // Never auto-restrict Faculty or Admin
-    if (["faculty", "admin"].includes(user.role)) {
+    // Never auto-restrict Organiser or Admin
+    if (["organiser", "admin"].includes(user.role)) {
         return
     }
 

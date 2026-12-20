@@ -798,7 +798,7 @@ const buildStructuredEventContext = (event, notices = [], knowledgeChunks = [], 
 
     if (event.submissionSettings?.isRequired) {
         parts.push(
-            `Submission Required: Yes | Max Size: ${event.submissionSettings.maxSizeMB || 15}MB | Initial Fee: ₹${event.submissionSettings.initialRegistrationFee || 0} | Final Fee: ₹${event.submissionSettings.finalParticipationFee || 0} | Faculty Note: ${event.submissionSettings.facultyNote || ""}`
+            `Submission Required: Yes | Max Size: ${event.submissionSettings.maxSizeMB || 15}MB | Initial Fee: ₹${event.submissionSettings.initialRegistrationFee || 0} | Final Fee: ₹${event.submissionSettings.finalParticipationFee || 0} | Organiser Note: ${event.submissionSettings.organiserNote || ""}`
         )
     }
 

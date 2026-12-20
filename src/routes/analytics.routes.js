@@ -13,13 +13,13 @@ const router = Router()
 router.use(analyticsRateLimiter)
 
 router.route("/overview")
-    .get(verifyJWT, authorizeRoles("faculty", "admin"), getFestOverviewStats)
+    .get(verifyJWT, authorizeRoles("organiser", "admin"), getFestOverviewStats)
 
 router.route("/departments")
-    .get(verifyJWT, authorizeRoles("faculty", "admin"), getDepartmentParticipationStats)
+    .get(verifyJWT, authorizeRoles("organiser", "admin"), getDepartmentParticipationStats)
 
 router.route("/finance-ledger")
-    .get(verifyJWT, authorizeRoles("faculty", "admin"), getEventFinanceLedger)
+    .get(verifyJWT, authorizeRoles("organiser", "admin"), getEventFinanceLedger)
 
 router.route("/events/:eventId")
     .get(verifyJWT, getEventAnalytics)

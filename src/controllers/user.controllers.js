@@ -524,7 +524,7 @@ export const updateUserProfile=asyncHandler(async(req,res)=>{
 
 export const updateProfilePicture=asyncHandler(async(req,res)=>{
     const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000
-    if (process.env.NODE_ENV === "production" && req.user.role !== "faculty" && req.user.lastProfilePictureUpdateAt) {
+    if (process.env.NODE_ENV === "production" && req.user.role !== "organiser" && req.user.lastProfilePictureUpdateAt) {
         const timeDiff = Date.now() - new Date(req.user.lastProfilePictureUpdateAt).getTime()
         if (timeDiff < FOURTEEN_DAYS_MS) {
             const daysLeft = Math.ceil((FOURTEEN_DAYS_MS - timeDiff) / (24 * 60 * 60 * 1000))

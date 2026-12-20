@@ -15,7 +15,7 @@ const ExpenseSchema = new mongoose.Schema({
         ref: "User",
         required: true
     },
-    facultyId: {
+    organiserId: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "User",
         required: true
@@ -33,8 +33,8 @@ const ExpenseSchema = new mongoose.Schema({
     },
     assignedApproverRole: {
         type: String,
-        enum: ["faculty"],
-        default: "faculty",
+        enum: ["organiser"],
+        default: "organiser",
         required: true
     },
     category: {
@@ -128,6 +128,95 @@ const ExpenseSchema = new mongoose.Schema({
         type: Number,
         min: 0,
         max: 1
+    },
+    billAnalysis: {
+        correctnessScore: {
+            type: Number,
+            min: 0,
+            max: 100
+        },
+        rawScore: {
+            type: Number,
+            min: 0,
+            max: 100
+        },
+        penaltyPoints: {
+            type: Number,
+            default: 0
+        },
+        confidenceLevel: {
+            type: String,
+            enum: ["HIGH", "MEDIUM", "LOW", "UNREADABLE"]
+        },
+        summary: {
+            type: String,
+            trim: true,
+            default: ""
+        },
+        hasWarnings: {
+            type: Boolean,
+            default: false
+        },
+        checks: [{
+            key: String,
+            label: String,
+            points: Number,
+            maxPoints: Number,
+            status: String,
+            detail: String
+        }],
+        penalties: [{
+            label: String,
+            points: Number
+        }],
+        duplicateCheck: {
+            potentialDuplicate: {
+                type: Boolean,
+                default: false
+            },
+            matchPercentage: {
+                type: Number,
+                default: 0
+            },
+            sharedBillId: {
+                type: String,
+                default: null
+            },
+            matchedExpenseId: {
+                type: String,
+                default: null
+            },
+            reason: {
+                type: String,
+                default: ""
+            }
+        },
+        amountCheck: {
+            requestedAmount: Number,
+            extractedAmount: Number,
+            discrepancy: Number,
+            matches: Boolean
+        },
+        gstin: {
+            type: String,
+            default: null
+        },
+        phone: {
+            type: String,
+            default: null
+        },
+        sourceType: {
+            type: String,
+            default: ""
+        },
+        ocrTimeSeconds: {
+            type: Number,
+            default: 0
+        },
+        extractedText: {
+            type: String,
+            default: ""
+        }
     },
     approvalStatus: {
         type: String,

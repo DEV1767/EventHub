@@ -71,7 +71,7 @@ const runMiddleware = (mw, req) =>
         mw(req, res, (err) => resolve({ err: err || null, headers, res }))
     })
 
-test("V-01: RegisterUserSchema rejects role=faculty/admin; UpdateUserProfileSchema rejects role", () => {
+test("V-01: RegisterUserSchema rejects role=organiser/admin; UpdateUserProfileSchema rejects role", () => {
     const base = {
         name: "Test Student",
         email: "student@example.com",
@@ -81,16 +81,16 @@ test("V-01: RegisterUserSchema rejects role=faculty/admin; UpdateUserProfileSche
         otp: "123456"
     }
     assert.equal(RegisterUserSchema.validate(base).error, undefined)
-    assert.ok(RegisterUserSchema.validate({ ...base, role: "faculty" }).error)
+    assert.ok(RegisterUserSchema.validate({ ...base, role: "organiser" }).error)
     assert.ok(RegisterUserSchema.validate({ ...base, role: "admin" }).error)
     assert.ok(UpdateUserProfileSchema.validate({ name: "Test", role: "admin" }).error)
     assert.equal(CreateStaffUserSchema.validate({
-        name: "Prof Faculty",
-        email: "faculty@example.com",
+        name: "Prof Organiser",
+        email: "organiser@example.com",
         phonenumber: "9876543211",
         collegename: "JNNCE",
         password: "Password@123",
-        role: "faculty"
+        role: "organiser"
     }).error, undefined)
 })
 
@@ -136,8 +136,8 @@ test("V-03: Expense separation of duties, per-category budget cap, and atomic se
         populate: async () => ({
             _id: expenseId,
             coordinatorId: claimantId,
-            facultyId: claimantId,
-            assignedApproverRole: "faculty",
+            organiserId: claimantId,
+            assignedApproverRole: "organiser",
             eventId: { _id: eventId, createdBy: claimantId, collegename: "JNNCE", budget: {} },
             approvalStatus: "pending",
             requestedAmount: 500
@@ -147,7 +147,7 @@ test("V-03: Expense separation of duties, per-category budget cap, and atomic se
         const resApprove = await runMiddleware(approveOrRejectExpense, {
             params: { expenseId: expenseId.toString() },
             body: { action: "approve", approvedAmount: 500 },
-            user: { _id: claimantId, role: "faculty", collegename: "JNNCE" }
+            user: { _id: claimantId, role: "organiser", collegename: "JNNCE" }
         })
         assert.equal(resApprove.err?.statusCode, 403)
         assert.match(resApprove.err?.message || "", /Separation of duties/i)
@@ -155,7 +155,7 @@ test("V-03: Expense separation of duties, per-category budget cap, and atomic se
         Expense.findById = async () => ({
             _id: expenseId,
             coordinatorId: claimantId,
-            facultyId: claimantId,
+            organiserId: claimantId,
             eventId,
             approvalStatus: "approved",
             approvedAmount: 500,
@@ -164,7 +164,7 @@ test("V-03: Expense separation of duties, per-category budget cap, and atomic se
         const resSettle = await runMiddleware(settleExpensePayment, {
             params: { expenseId: expenseId.toString() },
             body: { settlementTransactionId: "TXN123456789" },
-            user: { _id: claimantId, role: "faculty", collegename: "JNNCE" }
+            user: { _id: claimantId, role: "organiser", collegename: "JNNCE" }
         })
         assert.equal(resSettle.err?.statusCode, 403)
     } finally {
@@ -337,7 +337,7 @@ test("V-14: getAllEvents & getEventById strip private/financial fields, block Dr
         freeTeamLimit: 10,
         contactEmail: "private@jnnce.ac.in",
         contactPhone: "9999999999",
-        paymentUpiId: "faculty@okaxis",
+        paymentUpiId: "organiser@okaxis",
         paymentQrCode: { url: "https://example.com/qr.png" },
         createdBy: { _id: new mongoose.Types.ObjectId(), name: "Prof", email: "prof@jnnce.ac.in", phonenumber: "9000000000", department: "CSE" },
         coordinators: [{ _id: new mongoose.Types.ObjectId(), name: "Coord", email: "coord@jnnce.ac.in", phonenumber: "9111111111", department: "CSE" }],
@@ -372,7 +372,7 @@ test("V-14: getAllEvents & getEventById strip private/financial fields, block Dr
             optionalUser: { _id: new mongoose.Types.ObjectId().toString(), role: "student", collegename: "jnnce" },
             headers: {}
         })
-        assert.equal(resAuth.body.data.paymentUpiId, "faculty@okaxis", "Authorized logged-in student must receive paymentUpiId")
+        assert.equal(resAuth.body.data.paymentUpiId, "organiser@okaxis", "Authorized logged-in student must receive paymentUpiId")
         assert.equal(resAuth.body.data.budget, undefined, "Student must NOT receive internal budget")
     } finally {
         Event.find = origFind

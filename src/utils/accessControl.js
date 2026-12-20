@@ -54,7 +54,7 @@ export const assertEventAccess = async (
 
 /**
  * Verifies PPT submission review & shortlist email permissions.
- * Allowed for admin, event creator (faculty), or an accepted coordinator explicitly granted canReviewSubmissions by faculty.
+ * Allowed for admin, event creator (organiser), or an accepted coordinator explicitly granted canReviewSubmissions by organiser.
  */
 export const assertPptReviewAccess = async (event, user) => {
     if (!event || !user || !user._id) {
@@ -82,9 +82,9 @@ export const assertPptReviewAccess = async (event, user) => {
     if (coordinatorDoc) {
         throw new ApiError(
             403,
-            "Access denied: Only the faculty in-charge can grant PPT review access to coordinators"
+            "Access denied: Only the organiser can grant PPT review access to coordinators"
         )
     }
 
-    throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can evaluate submissions")
+    throw new ApiError(403, "Only the event organiser or authorized coordinator can evaluate submissions")
 }

@@ -959,7 +959,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     const isAdmin = req.user.role === "admin"
 
     if (!isCreator && !isCoordinator && !isAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can verify payments")
+        throw new ApiError(403, "Only the event organiser or authorized coordinator can verify payments")
     }
 
     if (!mongoose.isValidObjectId(teamId)) {
@@ -1109,7 +1109,7 @@ export const checkInTeam = asyncHandler(async (req, res) => {
     const isAdmin = req.user.role === "admin"
 
     if (!isCreator && !isCoordinator && !isAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can perform check-in")
+        throw new ApiError(403, "Only the event organiser or authorized coordinator can perform check-in")
     }
 
     team.checkedIn = true
@@ -1572,7 +1572,7 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
     const isAdmin = req.user.role === "admin"
 
     if (!isCreator && !isCoordinator && !isAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or coordinator can verify final payments")
+        throw new ApiError(403, "Only the event organiser or coordinator can verify final payments")
     }
 
     if (team.submissionStatus !== "shortlisted") {
@@ -2226,7 +2226,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
                         invitationStatus: "accepted"
                     })
                     if (!isCoordinator) {
-                        throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can verify meal distribution")
+                        throw new ApiError(403, "Only the event organiser or authorized coordinator can verify meal distribution")
                     }
                 }
 
@@ -2247,7 +2247,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
                 const slotName = activeSlot.name
 
                 if (slotActiveFlag === "0" || (slotActiveFlag === null && activeSlot.isActive === false)) {
-                    throw new ApiError(400, `Meal distribution for '${slotName}' is currently disabled/paused by coordinators or faculty`)
+                    throw new ApiError(400, `Meal distribution for '${slotName}' is currently disabled/paused by coordinators or organiser`)
                 }
 
                 const cachedTeam = JSON.parse(rawCached)
@@ -2315,7 +2315,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
             )
 
     if (!isCreator && !isCoordinator && !isStaffOrAdmin) {
-        throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can verify meal distribution")
+        throw new ApiError(403, "Only the event organiser or authorized coordinator can verify meal distribution")
     }
 
     if (event.isMealDistributionEnabled === false) {
@@ -2334,7 +2334,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
     const slotName = activeSlot.name
 
     if (activeSlot.isActive === false) {
-        throw new ApiError(400, `Meal distribution for '${slotName}' is currently disabled/paused by coordinators or faculty`)
+        throw new ApiError(400, `Meal distribution for '${slotName}' is currently disabled/paused by coordinators or organiser`)
     }
 
     return await processMealAction({
@@ -2406,7 +2406,7 @@ export const toggleMealSlot = asyncHandler(async (req, res) => {
     }
 
     await assertEventAccess(event, req.user, {
-        errorMessage: "Only the event faculty in-charge or authorized coordinator can enable/disable meal distribution"
+        errorMessage: "Only the event organiser or authorized coordinator can enable/disable meal distribution"
     })
 
     if (!event.foodSlots || event.foodSlots.length === 0) {
@@ -2447,7 +2447,7 @@ export const toggleEventMealDistribution = asyncHandler(async (req, res) => {
     }
 
     await assertEventAccess(event, req.user, {
-        errorMessage: "Only the event faculty in-charge or authorized coordinator can toggle meal distribution"
+        errorMessage: "Only the event organiser or authorized coordinator can toggle meal distribution"
     })
 
     event.isMealDistributionEnabled = !event.isMealDistributionEnabled
@@ -2488,7 +2488,7 @@ export const resendTeamHallPass = asyncHandler(async (req, res) => {
 
     await assertEventAccess(event, req.user, {
         allowCollegeStaff: true,
-        errorMessage: "Only event coordinators or faculty in-charge can resend hall passes"
+        errorMessage: "Only event coordinators or organiser can resend hall passes"
     })
 
     if (event.isPassGenerationEnabled === false) {
@@ -2561,7 +2561,7 @@ export const getTeamWinnerBankDetails = asyncHandler(async (req, res) => {
     const isCreator = event?.createdBy && event.createdBy.toString() === req.user._id.toString()
 
     if (!isAdmin && !isCreator) {
-        throw new ApiError(403, "Only authorized faculty or event creator can view winner bank payout details")
+        throw new ApiError(403, "Only authorized organiser or event creator can view winner bank payout details")
     }
 
     const wb = team.winnerBankDetails

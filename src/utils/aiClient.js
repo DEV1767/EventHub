@@ -176,3 +176,43 @@ export const askOperationsAgent = async (eventId, query, threadId = "default_ses
 
     return await response.json()
 }
+
+export const analyzeBillCorrectness = async ({
+    billUrl = "",
+    filePath = "",
+    eventId = "",
+    expenseId = "",
+    requestedAmount = undefined
+} = {}) => {
+    const formData = new FormData()
+    if (filePath) {
+        const fileBuffer = await fs.promises.readFile(filePath)
+        const fileName = path.basename(filePath)
+        const mime = fileName.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream"
+        formData.append("file", new Blob([fileBuffer], { type: mime }), fileName)
+    } else if (billUrl) {
+        formData.append("bill_url", String(billUrl))
+    } else {
+        throw new Error("Either billUrl or filePath is required for bill correctness OCR")
+    }
+
+    if (eventId) formData.append("event_id", String(eventId))
+    if (expenseId) formData.append("expense_id", String(expenseId))
+    if (requestedAmount !== undefined && requestedAmount !== null) {
+        formData.append("requested_amount", String(requestedAmount))
+    }
+
+    const response = await timed("ocr", () => fetch(`${AI_BASE_URL}/api/ocr/bill-correctness`, {
+        method: "POST",
+        headers: getInternalHeaders(),
+        body: formData,
+        signal: AbortSignal.timeout(45000)
+    }))
+
+    if (!response.ok) {
+        const errText = await response.text()
+        throw new Error(`Bill Correctness OCR Error (${response.status}): ${errText}`)
+    }
+
+    return await response.json()
+}

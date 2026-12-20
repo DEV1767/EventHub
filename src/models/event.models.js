@@ -367,8 +367,8 @@ const EventSchema = new mongoose.Schema({
         },
         assignedByRole: {
             type: String,
-            enum: ["faculty", "coordinator", "admin"],
-            default: "faculty"
+            enum: ["organiser", "coordinator", "admin"],
+            default: "organiser"
         },
         assignedAt: {
             type: Date,
@@ -530,7 +530,7 @@ const EventSchema = new mongoose.Schema({
             type: Boolean,
             default: false
         },
-        facultyNote: {
+        organiserNote: {
             type: String,
             trim: true,
             default: ""

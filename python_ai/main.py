@@ -1,13 +1,17 @@
 import os
 import sys
 import hmac
+import time
 import uuid
 import shutil
 import tempfile
 import threading
+from urllib.parse import urlparse
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
+
+import httpx
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -32,6 +36,12 @@ from agent_services.db_client import get_db
 from ai_logger import ai_logger
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
+MAX_BILL_BYTES = 15 * 1024 * 1024
+ALLOWED_BILL_HOSTS = {
+    h.strip().lower()
+    for h in os.getenv("ALLOWED_BILL_HOSTS", "res.cloudinary.com").split(",")
+    if h.strip()
+}
 
 
 def verify_internal_key(x_internal_key: Optional[str] = Header(None, alias="X-Internal-Key")):
@@ -371,6 +381,220 @@ def coordinator_agent_query(payload: AgentQueryRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Agent execution error: {str(e)}"
         )
+
+
+def _fetch_bill_bytes_from_url(bill_url: str) -> bytes:
+    parsed = urlparse(bill_url.strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only HTTPS bill URLs are permitted."
+        )
+    host = parsed.hostname.lower()
+    if host not in ALLOWED_BILL_HOSTS and not any(host.endswith(f".{allowed}") for allowed in ALLOWED_BILL_HOSTS):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Bill URL host '{host}' is not allowlisted."
+        )
+
+    chunks: List[bytes] = []
+    total = 0
+    with httpx.Client(timeout=20.0, follow_redirects=False) as client:
+        with client.stream("GET", bill_url.strip()) as resp:
+            if resp.status_code != 200:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Unable to fetch bill from storage (HTTP {resp.status_code})."
+                )
+            for chunk in resp.iter_bytes(65536):
+                total += len(chunk)
+                if total > MAX_BILL_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="Bill exceeds the 15 MB size limit."
+                    )
+                chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@api_router.post("/api/ocr/bill-correctness")
+async def analyze_bill_correctness(
+    file: Optional[UploadFile] = File(None),
+    bill_url: Optional[str] = Form(None),
+    event_id: Optional[str] = Form(None),
+    expense_id: Optional[str] = Form(None),
+    requested_amount: Optional[float] = Form(None),
+):
+    """Extract bill fields, check math/GSTIN/consistency, score 0-100%, and check fuzzy duplicates."""
+    t_start = time.perf_counter()
+    try:
+        from bill_correctness import (
+            build_expense_invoice_details,
+            compare_bill_similarity,
+            extract_bill_text_with_meta,
+            score_bill_correctness,
+        )
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"OCR bill correctness dependencies are not installed: {exc}"
+        )
+
+    if file is not None:
+        bill_bytes = await file.read(MAX_BILL_BYTES + 1)
+        if len(bill_bytes) > MAX_BILL_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Bill exceeds the 15 MB size limit."
+            )
+    elif bill_url and bill_url.strip():
+        bill_bytes = _fetch_bill_bytes_from_url(bill_url)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide either an uploaded 'file' or a Cloudinary 'bill_url'."
+        )
+
+    if not bill_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bill file is empty."
+        )
+
+    try:
+        extracted_text, is_digital_pdf = extract_bill_text_with_meta(bill_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    if len(extracted_text.strip()) < 25:
+        return {
+            "success": True,
+            "correctness_score": 0,
+            "raw_score": 0,
+            "penalty_points": 0,
+            "ai_confidence": 0.0,
+            "confidence_level": "UNREADABLE",
+            "summary": "Insufficient readable text extracted (< 25 characters). Please upload a clearer bill.",
+            "has_warnings": True,
+            "checks": [
+                {
+                    "key": "readability",
+                    "label": "Text Readability",
+                    "points": 0,
+                    "max_points": 10,
+                    "status": "FAIL",
+                    "detail": "Insufficient readable text extracted (< 25 characters).",
+                }
+            ],
+            "penalties": [],
+            "duplicate_check": {
+                "potential_duplicate": False,
+                "match_percentage": 0.0,
+                "shared_bill_id": None,
+                "matched_expense_id": None,
+                "reason": "Unreadable bill.",
+            },
+            "amount_check": None,
+            "invoice_details": {
+                "vendorName": "",
+                "invoiceNumber": "",
+                "invoiceDate": None,
+                "items": [],
+                "subtotal": 0.0,
+                "gst": 0.0,
+                "totalAmount": 0.0,
+                "currency": "INR",
+            },
+            "gstin": None,
+            "phone": None,
+            "source_type": "digital_pdf" if is_digital_pdf else "image_or_scanned_ocr",
+            "ocr_time_seconds": round(time.perf_counter() - t_start, 2),
+            "extracted_text": extracted_text,
+        }
+
+    score_result = score_bill_correctness(
+        bill_bytes,
+        extracted_text,
+        is_digital_pdf=is_digital_pdf,
+    )
+    fields = score_result["extracted_fields"]
+    invoice_details = build_expense_invoice_details(fields)
+
+    # Compare against prior expenses for the same event in MongoDB (no temp JSON file)
+    duplicate_check: Dict[str, Any] = {
+        "potential_duplicate": False,
+        "match_percentage": 0.0,
+        "shared_bill_id": None,
+        "matched_expense_id": None,
+        "reason": "No previous bills to compare against.",
+    }
+    if event_id and ObjectId.is_valid(event_id):
+        try:
+            db = get_db()
+            query_filter: Dict[str, Any] = {
+                "eventId": ObjectId(event_id),
+                "isDeleted": {"$ne": True},
+                "billAnalysis.extractedText": {"$exists": True, "$ne": ""},
+            }
+            if expense_id and ObjectId.is_valid(expense_id):
+                query_filter["_id"] = {"$ne": ObjectId(expense_id)}
+            prior_docs = list(
+                db.expenses.find(
+                    query_filter,
+                    {"_id": 1, "billAnalysis.extractedText": 1},
+                ).limit(200)
+            )
+            best_sim: Optional[Dict[str, Any]] = None
+            best_doc_id: Optional[str] = None
+            for doc in prior_docs:
+                ref_text = (doc.get("billAnalysis") or {}).get("extractedText") or ""
+                if not ref_text:
+                    continue
+                sim = compare_bill_similarity(extracted_text, ref_text)
+                if best_sim is None or sim["match_percentage"] > best_sim["match_percentage"]:
+                    best_sim = sim
+                    best_doc_id = str(doc["_id"])
+            if best_sim is not None:
+                duplicate_check["match_percentage"] = best_sim["match_percentage"]
+                duplicate_check["shared_bill_id"] = best_sim["shared_bill_id"]
+                duplicate_check["reason"] = best_sim["reason"]
+                if best_sim["is_duplicate"]:
+                    duplicate_check["potential_duplicate"] = True
+                    duplicate_check["matched_expense_id"] = best_doc_id
+        except Exception as exc:
+            ai_logger.error("OCR_DUP_CHECK_WARNING", f"MongoDB duplicate check skipped: {exc}")
+
+    amount_check: Optional[Dict[str, Any]] = None
+    if requested_amount is not None and fields["amount"] is not None:
+        discrepancy = round(abs(float(requested_amount) - float(fields["amount"])), 2)
+        amount_check = {
+            "requested_amount": round(float(requested_amount), 2),
+            "extracted_amount": round(float(fields["amount"]), 2),
+            "discrepancy": discrepancy,
+            "matches": discrepancy <= 2.0,
+        }
+
+    correctness_score = int(score_result["correctness_score"])
+    return {
+        "success": True,
+        "correctness_score": correctness_score,
+        "raw_score": score_result["raw_score"],
+        "penalty_points": score_result["penalty_points"],
+        "ai_confidence": round(correctness_score / 100.0, 2),
+        "confidence_level": score_result["confidence_level"],
+        "summary": score_result["summary"],
+        "has_warnings": score_result["has_warnings"],
+        "checks": score_result["checks"],
+        "penalties": score_result["penalties"],
+        "duplicate_check": duplicate_check,
+        "amount_check": amount_check,
+        "invoice_details": invoice_details,
+        "gstin": fields["gstin"],
+        "phone": fields["phone"],
+        "source_type": fields["source_type"],
+        "ocr_time_seconds": round(time.perf_counter() - t_start, 2),
+        "extracted_text": extracted_text,
+    }
 
 
 app.include_router(api_router)

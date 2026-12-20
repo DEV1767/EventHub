@@ -49,7 +49,7 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         event.registrationStatus === "Closed" ||
         Boolean(event.endDate && Date.now() > new Date(event.endDate).getTime())
     if (isEnded && !isCreator && !isAdmin) {
-        throw new ApiError(403, "This event has concluded. Coordinator filing access has expired; only faculty conveners can manage event accounts.")
+        throw new ApiError(403, "This event has concluded. Coordinator filing access has expired; only organisers can manage event accounts.")
     }
 
     const parsedRequestedAmount = Number(requestedAmount)
@@ -122,13 +122,13 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
     const expense = await Expense.create({
         eventId,
         coordinatorId: req.user._id,
-        facultyId: event.createdBy,
+        organiserId: event.createdBy,
         collegename: event.collegename,
         title: title.trim(),
         category: category || "Other",
         otherCategoryDetails: otherCategoryDetails || "",
         categoryId: categoryDoc?._id,
-        assignedApproverRole: "faculty",
+        assignedApproverRole: "organiser",
         requestedAmount: cleanRequestedAmount,
         coordinatorUpiId: trimmedUpi,
         coordinatorBankDetails: parsedCoordBank,
@@ -148,6 +148,7 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
                 url: `${process.env.APP_URL}/api/v1/webhooks/ocr-process`,
                 body: {
                     expenseId: expense._id,
+                    eventId: expense.eventId,
                     billUrl: expense.bill.url,
                     fileType: expense.bill.fileType,
                     requestedAmount: expense.requestedAmount
@@ -173,7 +174,7 @@ export const updateExpenseOcrData = asyncHandler(async (req, res) => {
     if (!mongoose.isValidObjectId(expenseId)) {
         throw new ApiError(400, "Invalid expense ID")
     }
-    const { invoiceDetails, aiConfidence, status = "completed" } = req.body
+    const { invoiceDetails, aiConfidence, billAnalysis, status = "completed" } = req.body
 
     const expense = await Expense.findById(expenseId)
     if (!expense) {
@@ -181,8 +182,30 @@ export const updateExpenseOcrData = asyncHandler(async (req, res) => {
     }
 
     expense.aiProcessingStatus = status
-    if (aiConfidence !== undefined) {
-        expense.aiConfidence = Number(aiConfidence)
+    if (aiConfidence !== undefined && Number.isFinite(Number(aiConfidence))) {
+        expense.aiConfidence = Math.max(0, Math.min(1, Number(aiConfidence)))
+    } else if (billAnalysis && Number.isFinite(Number(billAnalysis.correctnessScore))) {
+        expense.aiConfidence = Math.max(0, Math.min(1, Number(billAnalysis.correctnessScore) / 100))
+    }
+
+    if (billAnalysis && typeof billAnalysis === "object") {
+        expense.billAnalysis = {
+            correctnessScore: Math.max(0, Math.min(100, Number(billAnalysis.correctnessScore) || 0)),
+            rawScore: Math.max(0, Math.min(100, Number(billAnalysis.rawScore) || 0)),
+            penaltyPoints: Number(billAnalysis.penaltyPoints) || 0,
+            confidenceLevel: billAnalysis.confidenceLevel || "UNREADABLE",
+            summary: billAnalysis.summary || "",
+            hasWarnings: Boolean(billAnalysis.hasWarnings),
+            checks: Array.isArray(billAnalysis.checks) ? billAnalysis.checks : [],
+            penalties: Array.isArray(billAnalysis.penalties) ? billAnalysis.penalties : [],
+            duplicateCheck: billAnalysis.duplicateCheck || undefined,
+            amountCheck: billAnalysis.amountCheck || undefined,
+            gstin: billAnalysis.gstin || null,
+            phone: billAnalysis.phone || null,
+            sourceType: billAnalysis.sourceType || "",
+            ocrTimeSeconds: Number(billAnalysis.ocrTimeSeconds) || 0,
+            extractedText: billAnalysis.extractedText || ""
+        }
     }
 
     if (invoiceDetails) {
@@ -235,7 +258,7 @@ export const getEventExpenses = asyncHandler(async (req, res) => {
         event.registrationStatus === "Closed" ||
         Boolean(event.endDate && Date.now() > new Date(event.endDate).getTime())
     if (isEnded && !isCreator && !isAdmin) {
-        throw new ApiError(403, "This event has concluded. Coordinator access is revoked; only faculty conveners can view historical expense ledgers.")
+        throw new ApiError(403, "This event has concluded. Coordinator access is revoked; only organisers can view historical expense ledgers.")
     }
 
     const filter = { eventId }
@@ -304,8 +327,8 @@ export const getApproverQueue = asyncHandler(async (req, res) => {
     const { status = "pending" } = req.query
     const userRole = req.user.role
 
-    if (!["faculty", "admin"].includes(userRole)) {
-        throw new ApiError(403, "Access denied: Only faculty can review expense queues")
+    if (!["organiser", "admin"].includes(userRole)) {
+        throw new ApiError(403, "Access denied: Only organisers can review expense queues")
     }
 
     const filter = {
@@ -315,8 +338,8 @@ export const getApproverQueue = asyncHandler(async (req, res) => {
         filter.approvalStatus = status
     }
 
-    if (userRole === "faculty") {
-        filter.facultyId = req.user._id
+    if (userRole === "organiser") {
+        filter.organiserId = req.user._id
     }
 
     const claims = await Expense.find(filter)
@@ -368,11 +391,11 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
 
     const event = expense.eventId
     const userRole = req.user.role
-    const isAssignedFaculty = userRole === "faculty" && expense.facultyId?.toString() === req.user._id.toString()
+    const isAssignedOrganiser = userRole === "organiser" && expense.organiserId?.toString() === req.user._id.toString()
     const isAdmin = userRole === "admin"
 
-    if (!isAssignedFaculty && !isAdmin) {
-        throw new ApiError(403, "Only the tagged faculty in-charge can approve this expense")
+    if (!isAssignedOrganiser && !isAdmin) {
+        throw new ApiError(403, "Only the tagged organiser can approve this expense")
     }
 
     if (expense.coordinatorId?.toString() === req.user._id.toString()) {
@@ -505,8 +528,8 @@ export const settleExpensePayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "A valid settlement transaction reference / UTR (6-64 alphanumeric chars) is required")
     }
 
-    if (!["faculty", "admin"].includes(req.user.role)) {
-        throw new ApiError(403, "Only faculty or admin can settle expense payments")
+    if (!["organiser", "admin"].includes(req.user.role)) {
+        throw new ApiError(403, "Only organiser or admin can settle expense payments")
     }
 
     const expense = await Expense.findById(expenseId)
@@ -514,9 +537,9 @@ export const settleExpensePayment = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Expense claim not found")
     }
 
-    const isAssignedFaculty = req.user.role === "faculty" && expense.facultyId?.toString() === req.user._id.toString()
-    if (req.user.role !== "admin" && !isAssignedFaculty) {
-        throw new ApiError(403, "Access denied: Only the assigned faculty in-charge or admin can settle this expense")
+    const isAssignedOrganiser = req.user.role === "organiser" && expense.organiserId?.toString() === req.user._id.toString()
+    if (req.user.role !== "admin" && !isAssignedOrganiser) {
+        throw new ApiError(403, "Access denied: Only the assigned organiser or admin can settle this expense")
     }
 
     if (expense.coordinatorId?.toString() === req.user._id.toString()) {
@@ -575,8 +598,8 @@ export const getExpenseById = asyncHandler(async (req, res) => {
     }
 
     const isOwner = expense.coordinatorId?._id?.toString() === req.user._id.toString()
-    const isAssignedFaculty = req.user.role === "faculty" && expense.facultyId?.toString() === req.user._id.toString()
-    if (req.user.role !== "admin" && !isOwner && !isAssignedFaculty) {
+    const isAssignedOrganiser = req.user.role === "organiser" && expense.organiserId?.toString() === req.user._id.toString()
+    if (req.user.role !== "admin" && !isOwner && !isAssignedOrganiser) {
         throw new ApiError(403, "Access denied: Insufficient permissions to view this expense")
     }
 
@@ -615,9 +638,9 @@ export const getExpenseSettlementBankDetails = asyncHandler(async (req, res) => 
     const userCollege = (req.user.collegename || "").trim().toLowerCase()
     const isAdmin = req.user.role === "admin"
     const isCoordinatorOwner = expense.coordinatorId?.toString() === req.user._id.toString()
-    const isAssignedFaculty = req.user.role === "faculty" && expense.facultyId?.toString() === req.user._id.toString()
+    const isAssignedOrganiser = req.user.role === "organiser" && expense.organiserId?.toString() === req.user._id.toString()
 
-    if (!isAdmin && !isCoordinatorOwner && !isAssignedFaculty) {
+    if (!isAdmin && !isCoordinatorOwner && !isAssignedOrganiser) {
         throw new ApiError(403, "Access denied: Insufficient permissions to view coordinator settlement bank details")
     }
 

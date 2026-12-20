@@ -82,7 +82,7 @@ const PATCH_SCHEMAS = {
         name: Joi.string().trim().min(2).max(120),
         collegename: Joi.string().trim().min(2).max(120),
         department: Joi.string().trim().allow("").max(100),
-        role: Joi.string().valid("student", "faculty", "admin"),
+        role: Joi.string().valid("student", "organiser", "admin"),
         isVerified: Joi.boolean(),
         updatedAt: Joi.date().required(),
         reason: Joi.string().trim().allow("")
@@ -1383,7 +1383,7 @@ export const getWalletRazorpayMonitorHandler = asyncHandler(async (req, res) => 
                 : {
                     $or: [
                         { walletBalance: { $gt: 0 } },
-                        { role: "faculty" },
+                        { role: "organiser" },
                         { "subscription.isFreeOverride": true },
                         { "subscription.plan": { $in: ["free_forever", "pro_monthly", "campus_annual"] } }
                     ]

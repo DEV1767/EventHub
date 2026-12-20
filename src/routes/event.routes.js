@@ -35,18 +35,18 @@ const eventUploadFields = upload.fields([
 
 router.route("/")
     .get(getAllEvents)
-    .post(verifyJWT, blockRestricted, checkUploadSwitch, authorizeRoles("faculty", "admin"), uploadRateLimiter, eventUploadFields, createEvent)
+    .post(verifyJWT, blockRestricted, checkUploadSwitch, authorizeRoles("organiser", "admin"), uploadRateLimiter, eventUploadFields, createEvent)
 
 router.route("/:id")
     .get(blockRestrictedIfLoggedIn, getEventById)
-    .put(verifyJWT, blockRestricted, authorizeRoles("faculty", "admin"), checkUploadSwitch, uploadRateLimiter, eventUploadFields, updateEvent)
-    .delete(verifyJWT, blockRestricted, authorizeRoles("faculty", "admin"), deleteEvent)
+    .put(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), checkUploadSwitch, uploadRateLimiter, eventUploadFields, updateEvent)
+    .delete(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), deleteEvent)
 
 router.route("/:id/export")
     .get(verifyJWT, analyticsRateLimiter, exportEventData)
 
 router.route("/:id/load-event-data")
-    .post(verifyJWT, authorizeRoles("faculty", "admin", "student"), analyticsRateLimiter, loadEventDataToRedis)
+    .post(verifyJWT, authorizeRoles("organiser", "admin", "student"), analyticsRateLimiter, loadEventDataToRedis)
 
 router.route("/:id/event-day-data")
     .get(verifyJWT, getEventDayData)

@@ -13,15 +13,15 @@ const router = Router()
 router.use(verifyJWT)
 
 router.route("/me")
-    .get(authorizeRoles("faculty", "admin"), getMyWallet)
+    .get(authorizeRoles("organiser", "admin"), getMyWallet)
 
 router.route("/recharge/order")
-    .post(blockRestricted, authorizeRoles("faculty", "admin"), paymentRateLimiter, createWalletRechargeOrder)
+    .post(blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, createWalletRechargeOrder)
 
 router.route("/recharge/verify")
-    .post(blockRestricted, authorizeRoles("faculty", "admin"), paymentRateLimiter, verifyWalletRecharge)
+    .post(blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, verifyWalletRecharge)
 
 router.route("/events/:eventId/unlock")
-    .post(blockRestricted, authorizeRoles("faculty", "admin"), paymentRateLimiter, unlockEventTeamsWithWallet)
+    .post(blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, unlockEventTeamsWithWallet)
 
 export default router

@@ -164,7 +164,7 @@ export async function getPendingPaymentsTool(eventId) {
 
 ${rows}
 
-Note: Faculty coordinators or conveners must verify the 12-digit UTR against bank statements before confirming.`
+Note: Organisers or coordinators must verify the 12-digit UTR against bank statements before confirming.`
 
     return {
         toolName: "getPendingPayments",
