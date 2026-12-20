@@ -56,9 +56,19 @@ class GuardrailEngine:
     ALLOWED_AGENT_TOOLS = {
         "get_event_overview",
         "get_gate_attendance",
+        "get_meal_stats",
         "verify_upi_payment",
         "get_budget_status",
-        "get_meal_stats"
+        "get_expense_claims",
+        "get_flagged_expenses",
+        "filter_teams",
+        "get_pending_payments",
+        "search_team_or_member",
+        "get_team_details",
+        "get_revenue_summary",
+        "get_department_breakdown",
+        "get_ppt_submissions",
+        "get_coordinators_and_mentors",
     }
 
     def __init__(self, model_name: str = "openai/gpt-oss-safeguard-20b", max_tokens: int = 150):
@@ -136,8 +146,8 @@ class GuardrailEngine:
         clean = (query or "").strip()
         if not clean:
             return False, "Query cannot be empty."
-        if len(clean) > 1500:
-            return False, "Query is too long. Please keep requests under 1500 characters."
+        if len(clean) > 500:
+            return False, "Query is too long. Please keep requests under 500 characters."
 
         for pattern in cls.INJECTION_PATTERNS:
             if re.search(pattern, clean, re.IGNORECASE):

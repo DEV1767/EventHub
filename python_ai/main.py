@@ -143,6 +143,8 @@ class AgentQueryRequest(BaseModel):
     event_id: str
     query: str
     thread_id: Optional[str] = "default_session"
+    user_role: Optional[str] = "coordinator"
+    user_id: Optional[str] = ""
 
 
 class EmbedRequest(BaseModel):
@@ -366,20 +368,35 @@ def embed_text_vector(payload: EmbedRequest):
 def coordinator_agent_query(payload: AgentQueryRequest):
     try:
         agent = get_agent()
-        answer = agent.ask(
+        res = agent.ask(
             event_id=payload.event_id,
             query=payload.query,
-            thread_id=payload.thread_id or "default_session"
+            thread_id=payload.thread_id or "default_session",
+            user_role=payload.user_role or "coordinator",
+            user_id=payload.user_id or "",
         )
+        if isinstance(res, dict):
+            return {
+                "success": True,
+                "event_id": payload.event_id,
+                "answer": res.get("answer", ""),
+                "cached": bool(res.get("cached", False)),
+                "usage": res.get("usage") or {},
+                "model": res.get("model") or "",
+            }
         return {
             "success": True,
             "event_id": payload.event_id,
-            "answer": answer
+            "answer": str(res),
+            "cached": False,
+            "usage": {},
+            "model": "",
         }
     except Exception as e:
+        ai_logger.error("AGENT_ERROR", "Operations agent execution error", e)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Agent execution error: {str(e)}"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Operations Assistant is temporarily unavailable. Please try again in a moment."
         )
 
 

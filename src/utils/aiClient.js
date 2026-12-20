@@ -157,14 +157,16 @@ export const fetchEventKnowledgeList = async (eventId) => {
     return await response.json()
 }
 
-export const askOperationsAgent = async (eventId, query, threadId = "default_session") => {
+export const askOperationsAgent = async (eventId, query, threadId = "default_session", userContext = {}) => {
     const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/agent/query`, {
         method: "POST",
         headers: getInternalHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
             event_id: String(eventId),
             query: query,
-            thread_id: threadId
+            thread_id: threadId,
+            user_role: userContext.role || "coordinator",
+            user_id: userContext.userId ? String(userContext.userId) : ""
         }),
         signal: AbortSignal.timeout(25000)
     }))

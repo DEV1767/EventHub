@@ -827,13 +827,16 @@ export const handleAgentQuery = asyncHandler(async (req, res) => {
         const sessionThread = cleanOpsThread
             ? `user_${req.user._id}_${cleanOpsThread}`
             : `user_${req.user._id}_event_${realEventId}`
-        const pyRes = await askOperationsAgent(realEventId, cleanQuery, sessionThread)
+        const pyRes = await askOperationsAgent(realEventId, cleanQuery, sessionThread, {
+            role: req.user?.role || "coordinator",
+            userId: req.user?._id || ""
+        })
         if (pyRes && (pyRes.answer || pyRes.result)) {
             result = pyRes
             usedPythonAgent = true
         }
     } catch (pyErr) {
-        // Python microservice offline or errored; execute deterministic zero-shot Mongoose engine
+        console.warn("[AI_OPS_AGENT] Python agent fallback triggered:", pyErr?.message || pyErr)
     }
 
     // High-performance deterministic Mongoose Operations Engine (PRD 3.2, 7.2)
