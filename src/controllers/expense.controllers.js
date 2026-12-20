@@ -436,29 +436,54 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
     }
     const finalAmount = Math.round(rawApproved * 100) / 100
 
-    const hasMatchingCategory = (event?.budget?.categories || []).some(c => c.name === expense.category)
+    const catIndex = (event?.budget?.categories || []).findIndex(c => c.name === expense.category)
+    const hasMatchingCategory = catIndex >= 0
+    const totalBudgetExpr = {
+        $lte: [
+            { $add: [{ $ifNull: ["$budget.totalSpent", 0] }, finalAmount] },
+            { $ifNull: ["$budget.totalAllocated", 0] }
+        ]
+    }
     const eventMatchFilter = {
         _id: event._id,
-        $expr: {
-            $lte: [
-                { $add: [{ $ifNull: ["$budget.totalSpent", 0] }, finalAmount] },
-                { $ifNull: ["$budget.totalAllocated", 0] }
-            ]
-        }
+        $expr: totalBudgetExpr
     }
     let budgetUpdate = { $inc: { "budget.totalSpent": finalAmount } }
 
     if (hasMatchingCategory) {
         eventMatchFilter["budget.categories"] = {
             $elemMatch: {
-                name: expense.category,
-                $expr: {
-                    $lte: [
-                        { $add: [{ $ifNull: ["$spentAmount", 0] }, finalAmount] },
-                        { $ifNull: ["$allocatedAmount", 0] }
-                    ]
-                }
+                name: expense.category
             }
+        }
+        eventMatchFilter.$expr = {
+            $and: [
+                totalBudgetExpr,
+                {
+                    $let: {
+                        vars: {
+                            matchedCat: {
+                                $arrayElemAt: [
+                                    {
+                                        $filter: {
+                                            input: { $ifNull: ["$budget.categories", []] },
+                                            as: "cat",
+                                            cond: { $eq: ["$$cat.name", expense.category] }
+                                        }
+                                    },
+                                    0
+                                ]
+                            }
+                        },
+                        in: {
+                            $lte: [
+                                { $add: [{ $ifNull: ["$$matchedCat.spentAmount", 0] }, finalAmount] },
+                                { $ifNull: ["$$matchedCat.allocatedAmount", -1] }
+                            ]
+                        }
+                    }
+                }
+            ]
         }
         budgetUpdate = {
             $inc: {
