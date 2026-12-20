@@ -468,6 +468,27 @@ export const createEvent = asyncHandler(async (req, res) => {
         }
     }
 
+    let rulebookDocument = { url: "", public_id: "", originalName: "" }
+    const rulebookFile = req.files?.rulebookDocument?.[0]
+    if (rulebookFile?.path) {
+        if (rulebookFile.mimetype !== "application/pdf") {
+            if (fs.existsSync(rulebookFile.path)) fs.unlinkSync(rulebookFile.path)
+            throw new ApiError(400, "Rulebook must be a PDF file")
+        }
+        if (rulebookFile.size > 5 * 1024 * 1024) {
+            if (fs.existsSync(rulebookFile.path)) fs.unlinkSync(rulebookFile.path)
+            throw new ApiError(400, "Rulebook PDF size must not exceed 5 MB")
+        }
+        const uploadedRulebook = await uploadOnCloudinary(rulebookFile.path, "eventhub/rulebooks")
+        if (uploadedRulebook?.url) {
+            rulebookDocument = {
+                url: uploadedRulebook.url,
+                public_id: uploadedRulebook.public_id,
+                originalName: rulebookFile.originalname || "rulebook.pdf"
+            }
+        }
+    }
+
     const defaultFoodSlots = [
         { slotId: "breakfast", name: "Morning Breakfast", startTime: "08:00 AM", endTime: "10:30 AM", isActive: true },
         { slotId: "lunch", name: "Afternoon Lunch", startTime: "12:00 PM", endTime: "02:30 PM", isActive: true },
@@ -538,6 +559,7 @@ export const createEvent = asyncHandler(async (req, res) => {
         submissionSettings: parsedSubmissionSettings,
         banner,
         advertisementBanner,
+        rulebookDocument,
         isAiChatEnabled,
         isPassGenerationEnabled,
         isMealDistributionEnabled,
@@ -824,6 +846,34 @@ export const updateEvent = asyncHandler(async (req, res) => {
                 originalName: demoFile.originalname || ""
             }
         }
+    }
+
+    const rulebookFile = req.files?.rulebookDocument?.[0]
+    if (rulebookFile?.path) {
+        if (rulebookFile.mimetype !== "application/pdf") {
+            if (fs.existsSync(rulebookFile.path)) fs.unlinkSync(rulebookFile.path)
+            throw new ApiError(400, "Rulebook must be a PDF file")
+        }
+        if (rulebookFile.size > 5 * 1024 * 1024) {
+            if (fs.existsSync(rulebookFile.path)) fs.unlinkSync(rulebookFile.path)
+            throw new ApiError(400, "Rulebook PDF size must not exceed 5 MB")
+        }
+        const uploadedRulebook = await uploadOnCloudinary(rulebookFile.path, "eventhub/rulebooks")
+        if (uploadedRulebook?.url) {
+            if (event.rulebookDocument?.public_id) {
+                await deletFromCloudinary(event.rulebookDocument.public_id).catch(() => {})
+            }
+            event.rulebookDocument = {
+                url: uploadedRulebook.url,
+                public_id: uploadedRulebook.public_id,
+                originalName: rulebookFile.originalname || "rulebook.pdf"
+            }
+        }
+    } else if (req.body.removeRulebookDocument === "true") {
+        if (event.rulebookDocument?.public_id) {
+            await deletFromCloudinary(event.rulebookDocument.public_id).catch(() => {})
+        }
+        event.rulebookDocument = { url: "", public_id: "", originalName: "" }
     }
 
     const updatableFields = [

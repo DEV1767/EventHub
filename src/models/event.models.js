@@ -91,6 +91,21 @@ const EventSchema = new mongoose.Schema({
         }
     },
 
+    rulebookDocument: {
+        url: {
+            type: String,
+            default: ""
+        },
+        public_id: {
+            type: String,
+            default: ""
+        },
+        originalName: {
+            type: String,
+            default: ""
+        }
+    },
+
     collegename: {
         type: String,
         required: true,

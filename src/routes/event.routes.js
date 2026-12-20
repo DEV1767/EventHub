@@ -29,6 +29,7 @@ const router = Router()
 const eventUploadFields = upload.fields([
     { name: "banner", maxCount: 1 },
     { name: "demoDocument", maxCount: 1 },
+    { name: "rulebookDocument", maxCount: 1 },
     { name: "paymentQrCode", maxCount: 1 }
 ])
 
