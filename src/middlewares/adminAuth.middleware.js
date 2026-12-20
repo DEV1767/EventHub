@@ -210,6 +210,7 @@ export const requireStepUp = (actionKey, getTarget) => {
                     statusCode: 403,
                     code: "STEPUP_REQUIRED",
                     action: actionDef.key,
+                    target,
                     summary,
                     requestId: req.requestId || res.locals.requestId || null,
                     message: check.reason || "Step-up OTP verification required"
