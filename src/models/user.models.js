@@ -293,10 +293,12 @@ Userschema.methods.generateAccessToken = function () {
         {
             _id: this._id,
             email: this.email,
-            role: this.role
+            role: this.role,
+            typ: "access",
+            iatMs: Date.now()
         },
         process.env.ACCESS_TOKEN_SECRET,
-        { expiresIn: process.env.ACCESS_TOKEN_EXPIRY || "1h" }
+        { expiresIn: process.env.ACCESS_TOKEN_EXPIRY || "1h", algorithm: "HS256" }
     )
 
 }
@@ -308,10 +310,12 @@ Userschema.methods.generateRefreshToken = function () {
     return jwt.sign(
         {
             _id: this._id,
-            email: this.email
+            email: this.email,
+            typ: "refresh",
+            iatMs: Date.now()
         },
         process.env.REFRESH_TOKEN_SECRET,
-        { expiresIn: process.env.REFRESH_TOKEN_EXPIRY || "7d" }
+        { expiresIn: process.env.REFRESH_TOKEN_EXPIRY || "7d", algorithm: "HS256" }
     )
 
 }

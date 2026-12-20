@@ -153,7 +153,7 @@ export const extractVerifiedUserIdForRateLimit = (req) => {
     }
 
     try {
-        const decoded = jwt.verify(token, secret)
+        const decoded = jwt.verify(token, secret, { algorithms: ["HS256"] })
         if (!decoded?._id || !decoded?.role) {
             return ""
         }
@@ -182,11 +182,38 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
             }
 
             await ConnectRedis()
+            const bucket = Math.floor(Date.now() / (windowSec * 1000))
+
             if (!redisClient.isOpen) {
+                // Bounded in-memory fallback when Redis is unavailable (never fail open on auth/OTP/payment/admin)
+                const fallbackStore = (globalThis.__ehMemoryRateLimitStore ||= new Map())
+                if (fallbackStore.size > 10000) {
+                    const firstKey = fallbackStore.keys().next().value
+                    if (firstKey) fallbackStore.delete(firstKey)
+                }
+                const rawEmail =
+                    cfg.keyMode === "email_ip" && typeof req.body?.email === "string"
+                        ? req.body.email.trim().toLowerCase()
+                        : ""
+                const fallbackSubject =
+                    cfg.keyMode === "email_ip"
+                        ? rawEmail ? `email:${rawEmail}:${ip}` : `noemail:${ip}`
+                        : userId ? `user:${userId}` : `ip:${ip}`
+                const memKey = `rl:${limiterName}:${fallbackSubject}:${bucket}`
+                const entry = fallbackStore.get(memKey) || { count: 0, expiresAt: Date.now() + windowSec * 1000 }
+                if (Date.now() > entry.expiresAt) {
+                    entry.count = 0
+                    entry.expiresAt = Date.now() + windowSec * 1000
+                }
+                entry.count += 1
+                fallbackStore.set(memKey, entry)
+                res.setHeader("RateLimit-Limit", String(limit))
+                res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - entry.count)))
+                if (entry.count > limit) {
+                    return next(new ApiError(429, message))
+                }
                 return next()
             }
-
-            const bucket = Math.floor(Date.now() / (windowSec * 1000))
 
             if (cfg.keyMode === "email_ip") {
                 const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : ""
@@ -199,15 +226,15 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
                     return next(new ApiError(429, message))
                 }
 
-                if (rawEmail) {
-                    const emailKey = `rl:${limiterName}:email:${rawEmail}:${ip}:${bucket}`
-                    const emailCount = await incrWindow(emailKey, windowSec)
-                    res.setHeader("RateLimit-Limit", String(limit))
-                    res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - emailCount)))
-                    if (emailCount > limit) {
-                        await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
-                        return next(new ApiError(429, message))
-                    }
+                const emailKey = rawEmail
+                    ? `rl:${limiterName}:email:${rawEmail}:${ip}:${bucket}`
+                    : `rl:${limiterName}:noemail:${ip}:${bucket}`
+                const emailCount = await incrWindow(emailKey, windowSec)
+                res.setHeader("RateLimit-Limit", String(limit))
+                res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - emailCount)))
+                if (emailCount > limit) {
+                    await recordRateLimitHit({ userId, ip, route: extractRoutePattern(req) })
+                    return next(new ApiError(429, message))
                 }
                 return next()
             }

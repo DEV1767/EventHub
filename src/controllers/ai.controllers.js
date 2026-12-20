@@ -1,4 +1,5 @@
 import fs from "fs"
+import crypto from "crypto"
 import mongoose from "mongoose"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
@@ -66,13 +67,48 @@ export const normalizeAiResponseDates = (text) => {
 }
 
 // Safe event resolver: Handles ObjectIds, event slugs/titles, or defaults gracefully without throwing CastError
-export const findEventSafely = async (eventId) => {
+export const findEventSafely = async (eventId, { publicOnly = false } = {}) => {
     if (!eventId || typeof eventId !== "string" || !mongoose.isValidObjectId(eventId)) {
         return null
     }
     const ev = await Event.findById(eventId)
     if (!ev || ev.status === "Deleted") return null
+    if (publicOnly && (ev.status === "Draft" || ev.isPublished !== true || ev.isArchived === true)) {
+        return null
+    }
     return ev
+}
+
+const signAnonRagSid = (sid) =>
+    crypto
+        .createHmac("sha256", process.env.ACCESS_TOKEN_SECRET || "eventhub-rag-anon-fallback")
+        .update(`rag_anon:${sid}`)
+        .digest("hex")
+        .slice(0, 24)
+
+const resolveOrIssueAnonRagSession = (req, res) => {
+    const raw = String(req.cookies?.eh_rag_sid || req.header?.("x-rag-anon-token") || "").trim()
+    const match = raw.match(/^([a-f0-9]{24})\.([a-f0-9]{24})$/)
+    if (match) {
+        const [, sid, sig] = match
+        const expected = signAnonRagSid(sid)
+        const a = Buffer.from(sig, "utf8")
+        const b = Buffer.from(expected, "utf8")
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+            return sid
+        }
+    }
+    const newSid = crypto.randomBytes(12).toString("hex")
+    const signed = `${newSid}.${signAnonRagSid(newSid)}`
+    const isHttps = req.secure || req.headers?.["x-forwarded-proto"] === "https"
+    res.cookie?.("eh_rag_sid", signed, {
+        httpOnly: true,
+        secure: Boolean(isHttps),
+        sameSite: isHttps ? "none" : "lax",
+        maxAge: 24 * 60 * 60 * 1000
+    })
+    res.setHeader?.("X-RAG-Anon-Token", signed)
+    return newSid
 }
 
 const buildAiDisabledError = async (event) => {
@@ -252,19 +288,22 @@ export const handleRagChat = asyncHandler(async (req, res) => {
     const cleanQuery = String(query).trim()
     const threadId = sanitizeRagThreadId(req.body?.threadId)
     const cacheScopeId = eventId && eventId !== "all" ? String(eventId) : "all"
+    const actorUserId = req.optionalUser?._id || req.user?._id || ""
+    const actorRole = req.optionalUser?.role || req.user?.role || "anonymous"
+    const anonSessionId = actorUserId ? "" : resolveOrIssueAnonRagSession(req, res)
+    const requestId = req.requestId || ""
     const saveThreadTurn = (answerText) => {
         if (threadId && answerText) {
             appendRagThreadTurn({
                 threadId,
                 eventId: cacheScopeId,
+                userId: actorUserId,
+                anonSessionId,
                 userQuery: cleanQuery,
                 assistantAnswer: answerText
             }).catch(() => {})
         }
     }
-    const actorUserId = req.optionalUser?._id || req.user?._id || ""
-    const actorRole = req.optionalUser?.role || req.user?.role || "anonymous"
-    const requestId = req.requestId || ""
 
     const guard = guardRagInput(cleanQuery)
     if (!guard.safe) {
@@ -382,18 +421,27 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         )
     }
 
-    // Enforce event existence and isAiChatEnabled BEFORE any cache lookup
+    // Enforce event existence, visibility, and isAiChatEnabled BEFORE any cache lookup
     const scopedEvent =
         eventId && eventId !== "all" ? await findEventSafely(eventId) : null
     if (eventId && eventId !== "all" && !scopedEvent) {
         throw new ApiError(404, "Event not found")
+    }
+    if (scopedEvent && (scopedEvent.status === "Draft" || scopedEvent.isPublished !== true || scopedEvent.isArchived === true)) {
+        const actor = req.optionalUser || req.user || null
+        const canAccessPrivate = actor && (await checkEventPermission(scopedEvent, actor))
+        if (!canAccessPrivate) {
+            throw new ApiError(404, "Event not found")
+        }
     }
     if (scopedEvent && scopedEvent.isAiChatEnabled === false) {
         logger.warn("RAG_BLOCKED", `Chat attempt rejected: AI Assistant is disabled for event '${scopedEvent.title}' [${eventId}]`)
         throw await buildAiDisabledError(scopedEvent)
     }
 
-    const threadHistory = threadId ? await getRagThreadHistory({ threadId, eventId: cacheScopeId }) : []
+    const threadHistory = threadId
+        ? await getRagThreadHistory({ threadId, eventId: cacheScopeId, userId: actorUserId, anonSessionId })
+        : []
     const useFollowUpContext =
         threadHistory.length > 0 && isFollowUpQuery(cleanQuery, { isGlobalScope: cacheScopeId === "all" })
     const activeHistory = useFollowUpContext ? threadHistory : []
@@ -494,7 +542,9 @@ export const handleRagChat = asyncHandler(async (req, res) => {
 
             if (!eventId || eventId === "all") {
                 const activeEvents = await Event.find({
-                    status: { $ne: "Deleted" },
+                    status: { $nin: ["Deleted", "Draft"] },
+                    isPublished: true,
+                    isArchived: { $ne: true },
                     isAiChatEnabled: { $ne: false }
                 })
                     .sort({ startDate: 1 })
@@ -773,7 +823,10 @@ export const handleAgentQuery = asyncHandler(async (req, res) => {
 
     // Attempt python AI microservice first if active
     try {
-        const sessionThread = threadId || `user_${req.user._id}_event_${realEventId}`
+        const cleanOpsThread = sanitizeRagThreadId(threadId)
+        const sessionThread = cleanOpsThread
+            ? `user_${req.user._id}_${cleanOpsThread}`
+            : `user_${req.user._id}_event_${realEventId}`
         const pyRes = await askOperationsAgent(realEventId, cleanQuery, sessionThread)
         if (pyRes && (pyRes.answer || pyRes.result)) {
             result = pyRes
@@ -955,8 +1008,8 @@ export const handleUploadEventPdf = asyncHandler(async (req, res) => {
 
 export const handleSyncEventNotice = asyncHandler(async (req, res) => {
     const { eventId, text, title, priority = "info" } = req.body
-    if (!text) {
-        throw new ApiError(400, "Notice 'text' is required")
+    if (typeof text !== "string" || !text.trim()) {
+        throw new ApiError(400, "Notice 'text' string is required")
     }
 
     const event = await findEventSafely(eventId)

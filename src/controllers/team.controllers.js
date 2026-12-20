@@ -47,7 +47,12 @@ export const createTeamRazorpayOrder = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    if (event.status === "Cancelled" || event.status === "Completed") {
+    if (
+        ["Cancelled", "Completed", "Draft", "Deleted"].includes(event.status) ||
+        event.isPublished !== true ||
+        event.isArchived === true ||
+        event.registrationStatus === "Closed"
+    ) {
         throw new ApiError(400, "Registration is closed for this event")
     }
 
@@ -127,7 +132,12 @@ export const registerTeam = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Event not found")
     }
 
-    if (event.status === "Cancelled" || event.status === "Completed") {
+    if (
+        ["Cancelled", "Completed", "Draft", "Deleted"].includes(event.status) ||
+        event.isPublished !== true ||
+        event.isArchived === true ||
+        event.registrationStatus === "Closed"
+    ) {
         throw new ApiError(400, "Registration is closed for this event")
     }
 
@@ -433,14 +443,18 @@ export const registerTeam = asyncHandler(async (req, res) => {
                 throw new ApiError(409, "This Razorpay payment has already been used for a registration")
             }
 
-            const orderNotesEvent = String(rzpOrder?.notes?.eventId || "")
-            const orderNotesUser = String(rzpOrder?.notes?.userId || "")
+            const orderNotesEvent = String(rzpOrder?.notes?.eventId || "").trim()
+            const orderNotesUser = String(rzpOrder?.notes?.userId || "").trim()
+            const orderNotesType = String(rzpOrder?.notes?.type || "").trim()
             const paidOrderRupees = Number(rzpOrder?.amount || 0) / 100
-            if (orderNotesEvent && orderNotesEvent !== String(eventId)) {
+            if (!orderNotesEvent || orderNotesEvent !== String(eventId)) {
                 throw new ApiError(400, "Razorpay order does not match this event")
             }
-            if (orderNotesUser && orderNotesUser !== String(req.user._id)) {
+            if (!orderNotesUser || orderNotesUser !== String(req.user._id)) {
                 throw new ApiError(403, "Razorpay order does not belong to your account")
+            }
+            if (orderNotesType && orderNotesType !== "team_registration") {
+                throw new ApiError(400, "Razorpay order type is invalid for team registration")
             }
             if (paidOrderRupees + 0.01 < effectiveFee) {
                 throw new ApiError(400, "Razorpay paid amount is less than the registration fee")
@@ -948,44 +962,99 @@ export const verifyPayment = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Only the event faculty in-charge or authorized coordinator can verify payments")
     }
 
+    if (!mongoose.isValidObjectId(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
     const previousStatus = team.paymentStatus
-    team.paymentStatus = status
-    team.verifiedBy = req.user._id
-    team.verifiedAt = new Date()
+    if (previousStatus === "not_required") {
+        throw new ApiError(400, "No payment verification is required for this registration")
+    }
+    if (previousStatus === status) {
+        throw new ApiError(400, `Payment is already ${status}`)
+    }
+
+    let capacityClaimed = false
+    let capacityReleased = false
+    if (status === "verified" && previousStatus === "rejected") {
+        const claimedEvent = await Event.findOneAndUpdate(
+            {
+                _id: event._id,
+                $or: [
+                    { maxParticipants: { $lte: 0 } },
+                    { maxParticipants: null },
+                    { $expr: { $lt: ["$registeredCount", "$maxParticipants"] } }
+                ]
+            },
+            { $inc: { registeredCount: 1 } },
+            { new: true }
+        )
+        if (!claimedEvent) {
+            throw new ApiError(400, "Event has reached maximum participant capacity; cannot re-verify rejected registration")
+        }
+        capacityClaimed = true
+    } else if (status === "rejected" && previousStatus !== "rejected") {
+        await Event.findOneAndUpdate(
+            { _id: event._id, registeredCount: { $gt: 0 } },
+            { $inc: { registeredCount: -1 } }
+        )
+        capacityReleased = true
+    }
+
+    const updateSet = {
+        paymentStatus: status,
+        verifiedBy: req.user._id,
+        verifiedAt: new Date()
+    }
 
     if (status === "verified") {
-        team.rejectionReason = ""
+        updateSet.rejectionReason = ""
         if (event.submissionSettings?.isRequired) {
             const hasSubmittedDeck = Boolean(team.submissionDriveUrl || team.submissionDocument?.url)
             if (!hasSubmittedDeck) {
-                team.submissionStatus = "awaiting_submission"
-                team.registrationStatus = "pending"
+                updateSet.submissionStatus = "awaiting_submission"
+                updateSet.registrationStatus = "pending"
             } else if (team.submissionStatus === "shortlisted" && (Number(event.submissionSettings?.finalParticipationFee) || 0) === 0) {
-                team.registrationStatus = "confirmed"
+                updateSet.registrationStatus = "confirmed"
                 if (!team.qrCode && isTeamEligibleForHallPass(team, event)) {
-                    team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, event._id)
+                    updateSet.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, event._id)
                 }
             } else {
-                team.registrationStatus = "pending"
+                updateSet.registrationStatus = "pending"
             }
         } else {
-            team.registrationStatus = "confirmed"
+            updateSet.registrationStatus = "confirmed"
             if (!team.qrCode && isTeamEligibleForHallPass(team, event)) {
-                team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, event._id)
+                updateSet.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, event._id)
             }
         }
     } else {
-        team.registrationStatus = "cancelled"
-        team.rejectionReason = rejectionReason || "Payment verification failed"
-        if (previousStatus !== "rejected") {
+        updateSet.registrationStatus = "cancelled"
+        updateSet.rejectionReason = rejectionReason || "Payment verification failed"
+    }
+
+    const updatedTeam = await Team.findOneAndUpdate(
+        { _id: team._id, paymentStatus: previousStatus },
+        { $set: updateSet },
+        { new: true }
+    ).populate("leaderId", "name email")
+
+    if (!updatedTeam) {
+        // Roll back capacity adjustment if a concurrent transition won
+        if (capacityClaimed) {
             await Event.findOneAndUpdate(
                 { _id: event._id, registeredCount: { $gt: 0 } },
                 { $inc: { registeredCount: -1 } }
-            )
+            ).catch(() => {})
+        } else if (capacityReleased) {
+            await Event.findOneAndUpdate(
+                { _id: event._id },
+                { $inc: { registeredCount: 1 } }
+            ).catch(() => {})
         }
+        throw new ApiError(409, "Payment status was modified concurrently; please refresh and retry")
     }
 
-    await team.save()
+    Object.assign(team, updatedTeam.toObject())
 
     if (redisClient.isOpen) {
         Promise.all([
@@ -1011,6 +1080,9 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 
 export const checkInTeam = asyncHandler(async (req, res) => {
     const { teamId } = req.params
+    if (!mongoose.isValidObjectId(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
 
     const team = await Team.findById(teamId).populate("eventId").populate("leaderId", "name email")
     if (!team) {
@@ -1069,6 +1141,9 @@ export const checkInTeam = asyncHandler(async (req, res) => {
 
 export const reviewTeamSubmission = asyncHandler(async (req, res) => {
     const { teamId } = req.params
+    if (!mongoose.isValidObjectId(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
     const { status, feedback, sendEmail = false } = req.body
 
     if (!["shortlisted", "rejected", "pending"].includes(status)) {
@@ -1341,6 +1416,9 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
 
 export const submitTeamPresentation = asyncHandler(async (req, res) => {
     const { teamId } = req.params
+    if (!mongoose.isValidObjectId(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
     const rawDriveUrl = req.body?.submissionDriveUrl || req.body?.driveUrl || ""
 
     const team = await Team.findById(teamId).populate("eventId", "title venue startDate endDate banner registrationFee paymentUpiId paymentQrCode paymentCollectionMode submissionSettings formConfiguration status")
@@ -1397,6 +1475,9 @@ export const submitFinalPayment = asyncHandler(async (req, res) => {
     const { teamId } = req.params
     const { transactionId } = req.body
 
+    if (!mongoose.isValidObjectId(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
     const team = await Team.findById(teamId).populate("eventId").populate("leaderId", "name email")
     if (!team) {
         throw new ApiError(404, "Team registration not found")
@@ -1411,8 +1492,28 @@ export const submitFinalPayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Only shortlisted teams are eligible to submit final participation fee")
     }
 
-    if (!transactionId || !/^\d{12}$/.test(transactionId.trim())) {
+    if (!["verified", "not_required"].includes(team.paymentStatus)) {
+        throw new ApiError(400, "Initial registration payment must be verified before submitting final payment")
+    }
+
+    if (["pending", "verified"].includes(team.finalPayment?.status)) {
+        throw new ApiError(400, `Final participation payment is already ${team.finalPayment.status}`)
+    }
+
+    if (typeof transactionId !== "string" || !/^\d{12}$/.test(transactionId.trim())) {
         throw new ApiError(400, "A valid 12-digit numeric transaction reference (UTR) is required")
+    }
+
+    const cleanTxnId = transactionId.trim()
+    const duplicateTxn = await Team.exists({
+        _id: { $ne: team._id },
+        $or: [
+            { transactionId: cleanTxnId, paymentStatus: { $ne: "rejected" } },
+            { "finalPayment.transactionId": cleanTxnId, "finalPayment.status": { $ne: "rejected" } }
+        ]
+    })
+    if (duplicateTxn) {
+        throw new ApiError(409, "This transaction reference (UTR) has already been used for another registration")
     }
 
     const screenshotPath = req.file?.path
@@ -1443,6 +1544,9 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
     const { teamId } = req.params
     const { status } = req.body
 
+    if (!mongoose.isValidObjectId(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
     if (!["verified", "rejected"].includes(status)) {
         throw new ApiError(400, "Status must be either 'verified' or 'rejected'")
     }
@@ -1471,18 +1575,46 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Only the event faculty in-charge or coordinator can verify final payments")
     }
 
-    team.finalPayment.status = status
-    team.finalPayment.verifiedBy = req.user._id
-    team.finalPayment.verifiedAt = new Date()
+    if (team.submissionStatus !== "shortlisted") {
+        throw new ApiError(400, "Only shortlisted teams can have final payments verified")
+    }
+    if (!["verified", "not_required"].includes(team.paymentStatus)) {
+        throw new ApiError(400, "Initial registration payment must be verified first")
+    }
+    if (team.finalPayment?.status !== "pending") {
+        throw new ApiError(400, `Cannot transition final payment from status: ${team.finalPayment?.status || "none"}`)
+    }
+    if (team.registrationStatus === "cancelled") {
+        throw new ApiError(400, "Cannot verify final payment for a cancelled registration")
+    }
 
+    const setPayload = {
+        "finalPayment.status": status,
+        "finalPayment.verifiedBy": req.user._id,
+        "finalPayment.verifiedAt": new Date()
+    }
     if (status === "verified") {
-        team.registrationStatus = "confirmed"
+        setPayload.registrationStatus = "confirmed"
         if (!team.qrCode && isTeamEligibleForHallPass(team, event)) {
-            team.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, team.eventId._id || team.eventId)
+            setPayload.qrCode = await generateRegistrationQR(team._id, team.registrationNumber, team.eventId._id || team.eventId)
         }
     }
 
-    await team.save()
+    const updatedTeam = await Team.findOneAndUpdate(
+        {
+            _id: team._id,
+            "finalPayment.status": "pending",
+            submissionStatus: "shortlisted",
+            registrationStatus: { $ne: "cancelled" }
+        },
+        { $set: setPayload },
+        { new: true }
+    ).populate("leaderId", "name email")
+
+    if (!updatedTeam) {
+        throw new ApiError(409, "Final payment status was modified concurrently; please refresh")
+    }
+    Object.assign(team, updatedTeam.toObject())
 
     if (redisClient.isOpen) {
         Promise.all([
@@ -1508,9 +1640,12 @@ export const verifyFinalPayment = asyncHandler(async (req, res) => {
 
 export const getTeamQrPass = asyncHandler(async (req, res) => {
     const { teamId } = req.params
+    if (!mongoose.isValidObjectId(teamId)) {
+        throw new ApiError(400, "Invalid team ID")
+    }
 
     const team = await Team.findById(teamId)
-        .populate("eventId", "title venue startDate endDate banner collegename isPassGenerationEnabled submissionSettings")
+        .populate("eventId", "title venue startDate endDate banner collegename createdBy isPassGenerationEnabled submissionSettings")
         .populate("leaderId", "name email phonenumber department")
 
     if (!team) {
@@ -1584,45 +1719,29 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
         throw new ApiError(400, "QR data is required")
     }
 
-    let resolvedTeamId = null
-    let resolvedRegNo = null
-    let resolvedEventId = eventId
-
     const verified = verifyQrPayload(qrData)
-    if (verified.isValid) {
-        resolvedTeamId = verified.data.tid
-        resolvedRegNo = verified.data.reg
-        resolvedEventId = verified.data.eid
-    } else {
-        if (typeof qrData === "object" && qrData !== null) {
-            resolvedTeamId = qrData.teamId || qrData.tid
-            resolvedRegNo = qrData.regNo || qrData.reg
-            resolvedEventId = qrData.eventId || qrData.eid || eventId
-        } else if (typeof qrData === "string") {
-            try {
-                const parsed = JSON.parse(qrData)
-                resolvedTeamId = parsed.teamId || parsed.tid
-                resolvedRegNo = parsed.regNo || parsed.reg
-                resolvedEventId = parsed.eventId || parsed.eid || eventId
-            } catch {
-                const trimmed = qrData.trim()
-                if (mongoose.Types.ObjectId.isValid(trimmed)) {
-                    resolvedTeamId = trimmed
-                } else {
-                    resolvedRegNo = trimmed
-                }
-            }
-        }
+    if (!verified.isValid || !verified.data) {
+        throw new ApiError(400, "Invalid or unverified QR code signature")
     }
 
-    if (!resolvedTeamId && !resolvedRegNo) {
-        throw new ApiError(400, "Invalid QR code payload: Could not identify team")
+    const resolvedTeamId = String(verified.data.tid).trim()
+    const resolvedRegNo = String(verified.data.reg).trim()
+    const resolvedEventId = String(verified.data.eid).trim()
+
+    if (!mongoose.Types.ObjectId.isValid(resolvedTeamId) || !mongoose.Types.ObjectId.isValid(resolvedEventId) || !resolvedRegNo) {
+        throw new ApiError(400, "Malformed QR code payload")
+    }
+    if (!eventId || typeof eventId !== "string" || !mongoose.Types.ObjectId.isValid(eventId.trim())) {
+        throw new ApiError(400, "A valid eventId is required for QR check-in")
+    }
+    if (String(eventId).trim() !== resolvedEventId) {
+        throw new ApiError(403, "QR pass does not belong to the selected event")
     }
 
     const userCollege = req.user.collegename?.toLowerCase().trim()
     const isStaffOrAdmin = req.user.role === "admin"
 
-    // Fast-path: serve from pre-warmed Redis cache when available
+    // Fast-path: serve from pre-warmed Redis cache when available (atomic DB check-in required)
     if (resolvedEventId) {
         try {
             const teamsHashKey = `event:${resolvedEventId}:teams`
@@ -1643,7 +1762,7 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
             }
 
             if (meta?.eventId && meta?.collegename && rawCached) {
-                if (meta.collegename !== userCollege) {
+                if (!isStaffOrAdmin && meta.collegename !== userCollege) {
                     throw new ApiError(403, "Access denied: Event belongs to another institution")
                 }
 
@@ -1662,6 +1781,10 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
                 const cachedTeam = JSON.parse(rawCached)
                 const finalRegNo = cachedTeam.registrationNumber || cacheRegNo || cachedTeam.teamId
 
+                if (cachedTeam.registrationStatus && cachedTeam.registrationStatus !== "confirmed") {
+                    throw new ApiError(400, `Cannot check in team with registration status: ${cachedTeam.registrationStatus}`)
+                }
+
                 if (cachedTeam.checkedIn) {
                     return res.status(200).json(
                         new ApiResponse(200, {
@@ -1678,18 +1801,46 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
                 }
 
                 const checkedInAt = new Date()
+                const atomicChecked = await Team.findOneAndUpdate(
+                    {
+                        _id: cachedTeam.teamId,
+                        eventId: resolvedEventId,
+                        registrationStatus: "confirmed",
+                        checkedIn: { $ne: true }
+                    },
+                    { $set: { checkedIn: true, checkedInAt, checkedInBy: req.user._id } },
+                    { new: true }
+                ).lean()
+
+                if (!atomicChecked) {
+                    const fresh = await Team.findOne({ _id: cachedTeam.teamId, eventId: resolvedEventId })
+                        .select("registrationStatus checkedIn checkedInAt")
+                        .lean()
+                    if (!fresh || fresh.registrationStatus !== "confirmed") {
+                        throw new ApiError(400, `Cannot check in team with registration status: ${fresh?.registrationStatus || "unknown"}`)
+                    }
+                    return res.status(200).json(
+                        new ApiResponse(200, {
+                            alreadyCheckedIn: true,
+                            teamId: cachedTeam.teamId,
+                            teamName: cachedTeam.teamName,
+                            registrationNumber: finalRegNo,
+                            leaderName: cachedTeam.leaderName,
+                            leaderPhone: cachedTeam.leaderPhone,
+                            checkedInAt: fresh.checkedInAt,
+                            members: cachedTeam.members
+                        }, "Team is already checked in")
+                    )
+                }
+
                 cachedTeam.checkedIn = true
                 cachedTeam.checkedInAt = checkedInAt
 
                 await Promise.all([
                     redisClient.sRem(`event:${resolvedEventId}:pending_checkin`, finalRegNo),
                     redisClient.sAdd(`event:${resolvedEventId}:checked_in`, finalRegNo),
-                    redisClient.hSet(teamsHashKey, finalRegNo, JSON.stringify(cachedTeam)),
-                    Team.updateOne(
-                        { _id: cachedTeam.teamId },
-                        { $set: { checkedIn: true, checkedInAt, checkedInBy: req.user._id } }
-                    )
-                ])
+                    redisClient.hSet(teamsHashKey, finalRegNo, JSON.stringify(cachedTeam))
+                ]).catch(() => {})
 
                 return res.status(200).json(
                     new ApiResponse(200, {
@@ -1730,7 +1881,7 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
     }
 
     const event = team.eventId
-    if (event.collegename !== userCollege) {
+    if (!isStaffOrAdmin && !isSameCollege(event.collegename, userCollege)) {
         throw new ApiError(403, "Access denied: Event belongs to another institution")
     }
 
@@ -1773,10 +1924,34 @@ export const verifyQrCheckIn = asyncHandler(async (req, res) => {
         )
     }
 
+    const checkedInAt = new Date()
+    const atomicTeam = await Team.findOneAndUpdate(
+        {
+            _id: team._id,
+            eventId: event._id,
+            registrationStatus: "confirmed",
+            checkedIn: { $ne: true }
+        },
+        { $set: { checkedIn: true, checkedInAt, checkedInBy: req.user._id } },
+        { new: true }
+    )
+    if (!atomicTeam) {
+        return res.status(200).json(
+            new ApiResponse(200, {
+                alreadyCheckedIn: true,
+                teamId: team._id,
+                teamName: team.teamName,
+                registrationNumber: regNo,
+                leaderName: team.leaderId?.name,
+                leaderPhone: team.leaderId?.phonenumber,
+                checkedInAt: team.checkedInAt,
+                members: team.members
+            }, "Team is already checked in")
+        )
+    }
     team.checkedIn = true
-    team.checkedInAt = new Date()
+    team.checkedInAt = checkedInAt
     team.checkedInBy = req.user._id
-    await team.save()
 
     try {
         const metaExists = await redisClient.hExists(`event:${event._id}:meta`, "eventId")
@@ -1852,39 +2027,23 @@ export const claimMealPass = asyncHandler(async (req, res) => {
         throw new ApiError(400, "qrData and slotId are required")
     }
 
-    let resolvedTeamId = null
-    let resolvedRegNo = null
-    let resolvedEventId = eventId
-
     const verified = verifyQrPayload(qrData)
-    if (verified.isValid) {
-        resolvedTeamId = verified.data.tid
-        resolvedRegNo = verified.data.reg
-        resolvedEventId = verified.data.eid
-    } else {
-        if (typeof qrData === "object" && qrData !== null) {
-            resolvedTeamId = qrData.teamId || qrData.tid
-            resolvedRegNo = qrData.regNo || qrData.reg
-            resolvedEventId = qrData.eventId || qrData.eid || eventId
-        } else if (typeof qrData === "string") {
-            try {
-                const parsed = JSON.parse(qrData)
-                resolvedTeamId = parsed.teamId || parsed.tid
-                resolvedRegNo = parsed.regNo || parsed.reg
-                resolvedEventId = parsed.eventId || parsed.eid || eventId
-            } catch {
-                const trimmed = qrData.trim()
-                if (mongoose.Types.ObjectId.isValid(trimmed)) {
-                    resolvedTeamId = trimmed
-                } else {
-                    resolvedRegNo = trimmed
-                }
-            }
-        }
+    if (!verified.isValid || !verified.data) {
+        throw new ApiError(400, "Invalid or unverified QR code signature")
     }
 
-    if (!resolvedTeamId && !resolvedRegNo) {
-        throw new ApiError(400, "Invalid QR code payload: Could not identify team")
+    const resolvedTeamId = String(verified.data.tid).trim()
+    const resolvedRegNo = String(verified.data.reg).trim()
+    const resolvedEventId = String(verified.data.eid).trim()
+
+    if (!mongoose.Types.ObjectId.isValid(resolvedTeamId) || !mongoose.Types.ObjectId.isValid(resolvedEventId) || !resolvedRegNo) {
+        throw new ApiError(400, "Malformed QR code payload")
+    }
+    if (!eventId || typeof eventId !== "string" || !mongoose.Types.ObjectId.isValid(eventId.trim())) {
+        throw new ApiError(400, "A valid eventId is required for meal pass verification")
+    }
+    if (String(eventId).trim() !== resolvedEventId) {
+        throw new ApiError(403, "QR pass does not belong to the selected event")
     }
 
     const userCollege = req.user.collegename?.toLowerCase().trim()
@@ -1948,17 +2107,35 @@ export const claimMealPass = asyncHandler(async (req, res) => {
             )
         }
 
-        const redisKey = `event:${targetEventId}:meal:${slotId}:claimed`
+        // Atomic MongoDB-first duplicate guard: never fail open on Redis error and never respond 200 before DB write
+        const claimedAt = new Date()
         const newlyAdded = []
+        const newClaimDocs = []
+
         for (const member of validToClaim) {
-            let added = 1
-            try {
-                added = await redisClient.sAdd(redisKey, `${targetRegNo}::${member.memberKey}`)
-            } catch (err) {
-                console.error("Redis sAdd error in meal claim:", err)
+            const claimDoc = {
+                slotId,
+                slotName,
+                memberKey: member.memberKey,
+                memberName: member.name,
+                claimedAt,
+                claimedBy: req.user._id
             }
-            if (added === 1) {
+            const updatedTeam = await Team.findOneAndUpdate(
+                {
+                    _id: targetTeamId,
+                    eventId: targetEventId,
+                    registrationStatus: "confirmed",
+                    mealClaims: {
+                        $not: { $elemMatch: { slotId, memberKey: member.memberKey } }
+                    }
+                },
+                { $push: { mealClaims: claimDoc } },
+                { new: true }
+            ).lean()
+            if (updatedTeam) {
                 newlyAdded.push(member)
+                newClaimDocs.push(claimDoc)
             }
         }
 
@@ -1975,15 +2152,16 @@ export const claimMealPass = asyncHandler(async (req, res) => {
             )
         }
 
-        const claimedAt = new Date()
-        const newClaimDocs = newlyAdded.map((m) => ({
-            slotId,
-            slotName,
-            memberKey: m.memberKey,
-            memberName: m.name,
-            claimedAt,
-            claimedBy: req.user._id
-        }))
+        // Best-effort Redis cache sync AFTER durable DB write
+        const redisKey = `event:${targetEventId}:meal:${slotId}:claimed`
+        if (redisClient.isOpen) {
+            Promise.all([
+                ...newlyAdded.map((member) =>
+                    redisClient.sAdd(redisKey, `${targetRegNo}::${member.memberKey}`).catch(() => {})
+                ),
+                updateRedisSnapshot ? updateRedisSnapshot(newClaimDocs).catch(() => {}) : Promise.resolve()
+            ]).catch(() => {})
+        }
 
         const updatedRoster = buildMealMemberRoster(
             members,
@@ -1993,7 +2171,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
             leaderName
         )
 
-        res.status(200).json(
+        return res.status(200).json(
             new ApiResponse(200, {
                 mode: "claimed",
                 alreadyClaimed: false,
@@ -2011,17 +2189,6 @@ export const claimMealPass = asyncHandler(async (req, res) => {
                 claimedAt
             }, `Served ${newlyAdded.length} meal plate(s) for '${slotName}'.`)
         )
-
-        Team.updateOne(
-            { _id: targetTeamId },
-            { $push: { mealClaims: { $each: newClaimDocs } } }
-        )
-            .then(() => {
-                if (updateRedisSnapshot) {
-                    updateRedisSnapshot(newClaimDocs).catch(() => {})
-                }
-            })
-            .catch((err) => console.error("Background Mongo meal claim sync error:", err))
     }
 
     // Fast-path: serve meal verification from pre-warmed Redis event & team cache
@@ -2047,7 +2214,7 @@ export const claimMealPass = asyncHandler(async (req, res) => {
             }
 
             if (meta?.eventId && meta?.collegename && rawCached) {
-                if (meta.collegename !== userCollege) {
+                if (!isStaffOrAdmin && meta.collegename !== userCollege) {
                     throw new ApiError(403, "Access denied: Event belongs to another institution")
                 }
 
@@ -2074,9 +2241,12 @@ export const claimMealPass = asyncHandler(async (req, res) => {
                     cachedSlots = []
                 }
                 const activeSlot = cachedSlots.find((s) => s.slotId === slotId)
-                const slotName = activeSlot ? activeSlot.name : slotId
+                if (!activeSlot) {
+                    throw new ApiError(400, "Invalid or unknown meal slot")
+                }
+                const slotName = activeSlot.name
 
-                if (slotActiveFlag === "0" || (slotActiveFlag === null && activeSlot && activeSlot.isActive === false)) {
+                if (slotActiveFlag === "0" || (slotActiveFlag === null && activeSlot.isActive === false)) {
                     throw new ApiError(400, `Meal distribution for '${slotName}' is currently disabled/paused by coordinators or faculty`)
                 }
 
@@ -2141,7 +2311,6 @@ export const claimMealPass = asyncHandler(async (req, res) => {
         isCreator || isStaffOrAdmin
             ? false
             : Boolean(
-                event.coordinators?.some(c => c.toString() === req.user._id.toString()) ||
                 await Coordinator.exists({ eventId: event._id, userId: req.user._id, invitationStatus: "accepted" })
             )
 
@@ -2159,9 +2328,12 @@ export const claimMealPass = asyncHandler(async (req, res) => {
 
     const regNo = team.registrationNumber || team._id.toString()
     const activeSlot = event.foodSlots?.find(s => s.slotId === slotId)
-    const slotName = activeSlot ? activeSlot.name : slotId
+    if (!activeSlot) {
+        throw new ApiError(400, "Invalid or unknown meal slot")
+    }
+    const slotName = activeSlot.name
 
-    if (activeSlot && activeSlot.isActive === false) {
+    if (activeSlot.isActive === false) {
         throw new ApiError(400, `Meal distribution for '${slotName}' is currently disabled/paused by coordinators or faculty`)
     }
 

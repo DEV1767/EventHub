@@ -81,7 +81,7 @@ export const createAdminSession = async ({ adminId, ip, userAgent }) => {
     const jwtToken = jwt.sign(
         { sid: sessionId, sub: String(adminId), typ: "admin_session" },
         getAdminJwtSecret(),
-        { expiresIn: Math.floor(ABSOLUTE_MAX_MS / 1000) }
+        { expiresIn: Math.floor(ABSOLUTE_MAX_MS / 1000), algorithm: "HS256" }
     )
 
     return {
@@ -93,7 +93,7 @@ export const createAdminSession = async ({ adminId, ip, userAgent }) => {
 }
 
 export const verifyAdminSessionToken = (token) => {
-    const decoded = jwt.verify(token, getAdminJwtSecret())
+    const decoded = jwt.verify(token, getAdminJwtSecret(), { algorithms: ["HS256"] })
     if (!decoded || decoded.typ !== "admin_session" || !decoded.sid || !decoded.sub) {
         throw new Error("Invalid admin session token")
     }
@@ -127,7 +127,15 @@ export const getAndTouchAdminSession = async (sessionId) => {
     const ttlSec = Math.min(Math.floor(IDLE_TIMEOUT_MS / 1000), remainingAbsSec)
 
     session.lastSeen = now
-    await adminRedisClient.set(key, JSON.stringify(session), { EX: ttlSec })
+    // Atomic check-and-update prevents concurrent requests from resurrecting a deleted/logged-out session
+    const touched = await adminRedisClient.eval(
+        `if redis.call("EXISTS", KEYS[1]) == 1 then redis.call("SET", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2])) return 1 else return 0 end`,
+        {
+            keys: [key],
+            arguments: [JSON.stringify(session), String(ttlSec)]
+        }
+    )
+    if (!touched) return null
 
     return session
 }

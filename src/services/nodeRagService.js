@@ -221,11 +221,17 @@ export const buildRagFollowUpSuggestions = ({ query = "", answer = "", event = n
         .map((item) => item.text)
 }
 
-export const getRagThreadHistory = async ({ threadId, eventId = "all" }) => {
+export const getRagThreadHistory = async ({ threadId, eventId = "all", userId = "", anonSessionId = "" }) => {
     const cleanThreadId = sanitizeRagThreadId(threadId)
     if (!cleanThreadId) return []
     const scopeId = String(eventId || "all")
-    const key = `${RAG_THREAD_PREFIX}${cleanThreadId}:${scopeId}`
+    const ownerScope = userId
+        ? `u:${String(userId)}`
+        : anonSessionId
+            ? `anon:${String(anonSessionId)}`
+            : null
+    if (!ownerScope) return []
+    const key = `${RAG_THREAD_PREFIX}${ownerScope}:${cleanThreadId}:${scopeId}`
     try {
         await ConnectRedis().catch(() => {})
         if (!redisClient.isOpen) return []
@@ -242,15 +248,21 @@ export const getRagThreadHistory = async ({ threadId, eventId = "all" }) => {
     }
 }
 
-export const appendRagThreadTurn = async ({ threadId, eventId = "all", userQuery, assistantAnswer }) => {
+export const appendRagThreadTurn = async ({ threadId, eventId = "all", userId = "", anonSessionId = "", userQuery, assistantAnswer }) => {
     const cleanThreadId = sanitizeRagThreadId(threadId)
     if (!cleanThreadId || !userQuery || !assistantAnswer) return
     const scopeId = String(eventId || "all")
-    const key = `${RAG_THREAD_PREFIX}${cleanThreadId}:${scopeId}`
+    const ownerScope = userId
+        ? `u:${String(userId)}`
+        : anonSessionId
+            ? `anon:${String(anonSessionId)}`
+            : null
+    if (!ownerScope) return
+    const key = `${RAG_THREAD_PREFIX}${ownerScope}:${cleanThreadId}:${scopeId}`
     try {
         await ConnectRedis().catch(() => {})
         if (!redisClient.isOpen) return
-        const existing = await getRagThreadHistory({ threadId: cleanThreadId, eventId: scopeId })
+        const existing = await getRagThreadHistory({ threadId: cleanThreadId, eventId: scopeId, userId, anonSessionId })
         const nextHistory = [
             ...existing,
             { role: "user", content: String(userQuery).trim().slice(0, RAG_THREAD_ANSWER_MAX_CHARS) },

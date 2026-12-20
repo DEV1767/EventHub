@@ -116,8 +116,12 @@ export const clearUserCache = async (userId) => {
         // ignore
     }
     try {
+        await ConnectRedis()
         if (redisClient.isOpen) {
-            await redisClient.del(`auth:user:${userId}`)
+            await Promise.all([
+                redisClient.del(`auth:user:${userId}`),
+                redisClient.set(`auth:revoked:${userId}`, String(Date.now()), { EX: 120 })
+            ])
         }
     } catch {
         // ignore

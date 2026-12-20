@@ -28,6 +28,6 @@ router.route("/agent/query").post(verifyJWT, blockRestricted, checkAiSwitch, aiO
 router.route("/documents/upload-pdf").post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadPdf.single("file"), handleUploadEventPdf)
 router.route("/documents/sync-notice").post(verifyJWT, blockRestricted, aiOpsRateLimiter, handleSyncEventNotice)
 router.route("/documents/knowledge/:eventId").get(verifyJWT, handleGetEventKnowledgeBase)
-router.route("/settings/toggle-chat").post(verifyJWT, aiOpsRateLimiter, handleToggleAiChat)
+router.route("/settings/toggle-chat").post(verifyJWT, blockRestricted, aiOpsRateLimiter, handleToggleAiChat)
 
 export default router

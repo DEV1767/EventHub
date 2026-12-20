@@ -31,19 +31,23 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
     }
 
     const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
-    const isCoordinator = (event.coordinators && event.coordinators.some(c => c && c.toString() === req.user._id?.toString())) ||
-        await Coordinator.exists({
+    const isAdmin = req.user.role === "admin"
+    const isCoordinator = (isCreator || isAdmin)
+        ? false
+        : Boolean(await Coordinator.exists({
             eventId: event._id,
             userId: req.user._id,
             invitationStatus: "accepted"
-        })
-    const isAdmin = req.user.role === "admin"
+        }))
 
     if (!isCreator && !isCoordinator && !isAdmin) {
         throw new ApiError(403, "Only appointed event coordinators or the event organizer can file expense claims")
     }
 
-    const isEnded = event.status === "Ended" || event.status === "Closed" || event.registrationStatus === "Closed"
+    const isEnded =
+        ["Completed", "Cancelled"].includes(event.status) ||
+        event.registrationStatus === "Closed" ||
+        Boolean(event.endDate && Date.now() > new Date(event.endDate).getTime())
     if (isEnded && !isCreator && !isAdmin) {
         throw new ApiError(403, "This event has concluded. Coordinator filing access has expired; only faculty conveners can manage event accounts.")
     }
@@ -166,6 +170,9 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
 
 export const updateExpenseOcrData = asyncHandler(async (req, res) => {
     const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
     const { invoiceDetails, aiConfidence, status = "completed" } = req.body
 
     const expense = await Expense.findById(expenseId)
@@ -203,7 +210,7 @@ export const getEventExpenses = asyncHandler(async (req, res) => {
     const { approvalStatus, category, assignedApproverRole } = req.query
 
     const event = mongoose.isValidObjectId(eventId)
-        ? await Event.findById(eventId).select("createdBy coordinators status registrationStatus budget").lean()
+        ? await Event.findById(eventId).select("createdBy coordinators status registrationStatus budget endDate").lean()
         : null
     if (!event || event.status === "Deleted") {
         throw new ApiError(404, "Event not found")
@@ -213,26 +220,28 @@ export const getEventExpenses = asyncHandler(async (req, res) => {
     const isAdmin = req.user.role === "admin"
     const isCoordinator = (isCreator || isAdmin)
         ? false
-        : ((event.coordinators && event.coordinators.some(c => c && c.toString() === req.user._id?.toString())) ||
-            await Coordinator.exists({
-                eventId: event._id,
-                userId: req.user._id,
-                invitationStatus: { $in: ["accepted", "pending"] }
-            }))
+        : Boolean(await Coordinator.exists({
+            eventId: event._id,
+            userId: req.user._id,
+            invitationStatus: "accepted"
+        }))
 
     if (!isCreator && !isCoordinator && !isAdmin) {
         throw new ApiError(403, "Access denied: Insufficient permissions to view event expenses")
     }
 
-    const isEnded = event.status === "Ended" || event.status === "Closed" || event.registrationStatus === "Closed"
+    const isEnded =
+        ["Completed", "Cancelled"].includes(event.status) ||
+        event.registrationStatus === "Closed" ||
+        Boolean(event.endDate && Date.now() > new Date(event.endDate).getTime())
     if (isEnded && !isCreator && !isAdmin) {
         throw new ApiError(403, "This event has concluded. Coordinator access is revoked; only faculty conveners can view historical expense ledgers.")
     }
 
     const filter = { eventId }
-    if (approvalStatus) filter.approvalStatus = approvalStatus
-    if (category) filter.category = category
-    if (assignedApproverRole) filter.assignedApproverRole = assignedApproverRole
+    if (typeof approvalStatus === "string" && approvalStatus.trim()) filter.approvalStatus = approvalStatus.trim()
+    if (typeof category === "string" && category.trim()) filter.category = category.trim()
+    if (typeof assignedApproverRole === "string" && assignedApproverRole.trim()) filter.assignedApproverRole = assignedApproverRole.trim()
 
     const rawExpenses = await Expense.find(filter)
         .populate("coordinatorId", "name email department phonenumber")
@@ -339,6 +348,9 @@ export const getApproverQueue = asyncHandler(async (req, res) => {
 
 export const approveOrRejectExpense = asyncHandler(async (req, res) => {
     const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
     const { action, approvedAmount, rejectionReason } = req.body
 
     if (!["approve", "reject"].includes(action)) {
@@ -363,6 +375,10 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Only the tagged faculty in-charge can approve this expense")
     }
 
+    if (expense.coordinatorId?.toString() === req.user._id.toString()) {
+        throw new ApiError(403, "Separation of duties: You cannot approve or reject your own expense claim")
+    }
+
     if (action === "reject") {
         expense.approvalStatus = "rejected"
         expense.rejectionReason = rejectionReason || "Claim rejected by approver"
@@ -384,27 +400,45 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
     }
     const finalAmount = Math.round(rawApproved * 100) / 100
 
-    const catIndex = (event.budget?.categories || []).findIndex(c => c.name === expense.category)
-    const budgetInc = { "budget.totalSpent": finalAmount }
-    if (catIndex >= 0) {
-        budgetInc[`budget.categories.${catIndex}.spentAmount`] = finalAmount
+    const hasMatchingCategory = (event?.budget?.categories || []).some(c => c.name === expense.category)
+    const eventMatchFilter = {
+        _id: event._id,
+        $expr: {
+            $lte: [
+                { $add: [{ $ifNull: ["$budget.totalSpent", 0] }, finalAmount] },
+                { $ifNull: ["$budget.totalAllocated", 0] }
+            ]
+        }
+    }
+    let budgetUpdate = { $inc: { "budget.totalSpent": finalAmount } }
+
+    if (hasMatchingCategory) {
+        eventMatchFilter["budget.categories"] = {
+            $elemMatch: {
+                name: expense.category,
+                $expr: {
+                    $lte: [
+                        { $add: [{ $ifNull: ["$spentAmount", 0] }, finalAmount] },
+                        { $ifNull: ["$allocatedAmount", 0] }
+                    ]
+                }
+            }
+        }
+        budgetUpdate = {
+            $inc: {
+                "budget.totalSpent": finalAmount,
+                "budget.categories.$.spentAmount": finalAmount
+            }
+        }
     }
 
     const updatedEvent = await Event.findOneAndUpdate(
-        {
-            _id: event._id,
-            $expr: {
-                $lte: [
-                    { $add: [{ $ifNull: ["$budget.totalSpent", 0] }, finalAmount] },
-                    { $ifNull: ["$budget.totalAllocated", 0] }
-                ]
-            }
-        },
-        { $inc: budgetInc },
+        eventMatchFilter,
+        budgetUpdate,
         { new: true }
     )
     if (!updatedEvent) {
-        throw new ApiError(400, "Approval exceeds event remaining allocated budget")
+        throw new ApiError(400, "Approval exceeds event or category remaining allocated budget")
     }
 
     const updatedExpense = await Expense.findOneAndUpdate(
@@ -463,8 +497,12 @@ export const settleExpensePayment = asyncHandler(async (req, res) => {
     const { expenseId } = req.params
     const { settlementTransactionId } = req.body
 
-    if (!settlementTransactionId?.trim()) {
-        throw new ApiError(400, "Settlement transaction reference / UTR is required")
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
+    const cleanRef = typeof settlementTransactionId === "string" ? settlementTransactionId.trim() : ""
+    if (!cleanRef || !/^[A-Za-z0-9_-]{6,64}$/.test(cleanRef)) {
+        throw new ApiError(400, "A valid settlement transaction reference / UTR (6-64 alphanumeric chars) is required")
     }
 
     if (!["faculty", "admin"].includes(req.user.role)) {
@@ -481,6 +519,10 @@ export const settleExpensePayment = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Access denied: Only the assigned faculty in-charge or admin can settle this expense")
     }
 
+    if (expense.coordinatorId?.toString() === req.user._id.toString()) {
+        throw new ApiError(403, "Separation of duties: You cannot settle your own expense claim")
+    }
+
     if (expense.approvalStatus !== "approved") {
         throw new ApiError(400, "Only approved expense claims can be marked as settled")
     }
@@ -489,23 +531,40 @@ export const settleExpensePayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "This expense claim has already been settled")
     }
 
-    const existingTx = await Expense.findOne({ settlementTransactionId: settlementTransactionId.trim() })
+    const existingTx = await Expense.findOne({ settlementTransactionId: cleanRef })
     if (existingTx) {
         throw new ApiError(409, "Settlement reference ID already exists in the ledger")
     }
 
-    expense.settlementTransactionId = settlementTransactionId.trim()
-    expense.paymentStatus = "paid"
-    expense.paidAt = new Date()
-    await expense.save()
+    const settled = await Expense.findOneAndUpdate(
+        {
+            _id: expenseId,
+            approvalStatus: "approved",
+            paymentStatus: { $ne: "paid" }
+        },
+        {
+            $set: {
+                settlementTransactionId: cleanRef,
+                paymentStatus: "paid",
+                paidAt: new Date()
+            }
+        },
+        { new: true }
+    )
+    if (!settled) {
+        throw new ApiError(409, "Expense claim was already settled or modified concurrently")
+    }
 
     return res.status(200).json(
-        new ApiResponse(200, expense, "Expense payment settled successfully")
+        new ApiResponse(200, settled, "Expense payment settled successfully")
     )
 })
 
 export const getExpenseById = asyncHandler(async (req, res) => {
     const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
     const expense = await Expense.findById(expenseId)
         .populate("coordinatorId", "name email department phonenumber")
         .populate("eventId", "title venue startDate budget")

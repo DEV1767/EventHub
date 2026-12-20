@@ -124,7 +124,13 @@ router.post("/emails/:emailLogId/resend", adminAuth, adminSessionRateLimiter, re
 
 router.get("/logs", adminAuth, adminSessionRateLimiter, getAdminLogs)
 router.get("/logs/:requestId", adminAuth, adminSessionRateLimiter, getAdminLogDetail)
-router.delete("/logs/:requestId", adminAuth, adminSessionRateLimiter, deleteSingleLog)
+router.delete(
+    "/logs/:requestId",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("log.deleteOne", (req) => ({ type: "log", id: String(req.params.requestId) })),
+    deleteSingleLog
+)
 router.post("/logs/:requestId/pin", adminAuth, adminSessionRateLimiter, pinLog)
 router.post("/logs/:requestId/unpin", adminAuth, adminSessionRateLimiter, unpinLog)
 
@@ -148,7 +154,13 @@ router.post(
     })),
     clearAllLogs
 )
-router.post("/logs/purge-db", adminAuth, adminSessionRateLimiter, purgeLogsDatabase)
+router.post(
+    "/logs/purge-db",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("logs.purgeDb", () => ({ type: "logsPurgeDb" })),
+    purgeLogsDatabase
+)
 router.post("/logs/jobs/:jobId/continue", adminAuth, adminSessionRateLimiter, continueLogDeleteJob)
 
 // Phase 5: Live Ops, Rate Limits, Bans, Whitelist, Switches & Alerts
@@ -161,11 +173,23 @@ router.post("/ops/ban-ip", adminAuth, adminSessionRateLimiter, banIpAddress)
 router.post("/ops/unblock-ip", adminAuth, adminSessionRateLimiter, unblockIpAddress)
 router.get("/ops/needs-review", adminAuth, adminSessionRateLimiter, getNeedsReviewUsers)
 router.post("/ops/needs-review/:userId/resolve", adminAuth, adminSessionRateLimiter, resolveNeedsReviewUser)
-router.post("/ops/switches", adminAuth, adminSessionRateLimiter, toggleSwitchesHandler)
+router.post(
+    "/ops/switches",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("switch.toggle", (req) => ({ type: "switches", keys: Object.keys(req.body || {}).sort() })),
+    toggleSwitchesHandler
+)
 router.get("/ops/alerts", adminAuth, adminSessionRateLimiter, getAlertsAndThresholds)
 router.put("/ops/alert-thresholds", adminAuth, adminSessionRateLimiter, updateAlertThresholds)
 router.get("/ops/billing", adminAuth, adminSessionRateLimiter, getBillingConfigHandler)
-router.put("/ops/billing", adminAuth, adminSessionRateLimiter, updateBillingConfigHandler)
+router.put(
+    "/ops/billing",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("ops.billing.update", () => ({ type: "billingConfig" })),
+    updateBillingConfigHandler
+)
 router.get("/ops/server-load", adminAuth, adminSessionRateLimiter, getServerLoadMonitorHandler)
 router.post("/ops/server-load/clear", adminAuth, adminSessionRateLimiter, clearServerLoadMonitorHandler)
 
@@ -185,19 +209,67 @@ router.get("/book-calls", adminAuth, adminSessionRateLimiter, getAdminInquiriesH
 router.patch("/book-calls/:id", adminAuth, adminSessionRateLimiter, updateAdminInquiryHandler)
 router.delete("/book-calls/:id", adminAuth, adminSessionRateLimiter, deleteAdminInquiryHandler)
 
-router.post("/users/:id/suspend", adminAuth, adminSessionRateLimiter, suspendUser)
-router.post("/users/:id/restrict", adminAuth, adminSessionRateLimiter, restrictUser)
-router.post("/users/:id/unsuspend", adminAuth, adminSessionRateLimiter, unsuspendUser)
-router.post("/users/:id/force-logout", adminAuth, adminSessionRateLimiter, forceLogoutUser)
+router.post(
+    "/users/:id/suspend",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("user.suspend", (req) => ({ type: "user", id: String(req.params.id) })),
+    suspendUser
+)
+router.post(
+    "/users/:id/restrict",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("user.restrict", (req) => ({ type: "user", id: String(req.params.id) })),
+    restrictUser
+)
+router.post(
+    "/users/:id/unsuspend",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("user.unsuspend", (req) => ({ type: "user", id: String(req.params.id) })),
+    unsuspendUser
+)
+router.post(
+    "/users/:id/force-logout",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("user.forceLogout", (req) => ({ type: "user", id: String(req.params.id) })),
+    forceLogoutUser
+)
 router.post("/users/:id/resend-verification", adminAuth, adminSessionRateLimiter, resendUserVerification)
 router.post("/users/:id/trigger-password-reset", adminAuth, adminSessionRateLimiter, triggerUserPasswordReset)
-router.post("/users/:id/subscription", adminAuth, adminSessionRateLimiter, updateUserSubscriptionHandler)
-router.post("/users/:id/wallet", adminAuth, adminSessionRateLimiter, adjustUserWalletHandler)
+router.post(
+    "/users/:id/subscription",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("user.subscription", (req) => ({ type: "user", id: String(req.params.id) })),
+    updateUserSubscriptionHandler
+)
+router.post(
+    "/users/:id/wallet",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("user.wallet", (req) => ({ type: "user", id: String(req.params.id) })),
+    adjustUserWalletHandler
+)
 
-router.post("/registrations/:id/confirm-stuck", adminAuth, adminSessionRateLimiter, confirmStuckRegistration)
+router.post(
+    "/registrations/:id/confirm-stuck",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("registration.confirmStuck", (req) => ({ type: "registration", id: String(req.params.id) })),
+    confirmStuckRegistration
+)
 router.post("/events/:id/recount-teams", adminAuth, adminSessionRateLimiter, recountEventTeamsHandler)
 router.post("/events/:id/recalculate-budget", adminAuth, adminSessionRateLimiter, recalculateEventBudgetHandler)
-router.post("/events/:id/subscription", adminAuth, adminSessionRateLimiter, updateEventSubscriptionHandler)
+router.post(
+    "/events/:id/subscription",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("event.subscription", (req) => ({ type: "event", id: String(req.params.id) })),
+    updateEventSubscriptionHandler
+)
 
 router.post(
     "/bulk",
@@ -237,7 +309,13 @@ router.get("/:type/:id", adminAuth, adminSessionRateLimiter, getAdminRecordDetai
 router.get("/:type/:id/impact", adminAuth, adminSessionRateLimiter, getAdminRecordImpact)
 router.patch("/:type/:id", adminAuth, adminSessionRateLimiter, requireStepUpIfPatchSensitive, patchAdminRecord)
 router.delete("/:type/:id", adminAuth, adminSessionRateLimiter, requireStepUpForRecordOp("delete"), softDeleteAdminRecord)
-router.post("/:type/:id/restore", adminAuth, adminSessionRateLimiter, restoreAdminRecord)
+router.post(
+    "/:type/:id/restore",
+    adminAuth,
+    adminSessionRateLimiter,
+    requireStepUp("record.restore", (req) => ({ type: String(req.params.type), id: String(req.params.id) })),
+    restoreAdminRecord
+)
 router.delete("/:type/:id/purge", adminAuth, adminSessionRateLimiter, requireStepUpForRecordOp("purge"), purgeAdminRecord)
 
 // Dev-only self-test routes

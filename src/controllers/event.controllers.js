@@ -1,4 +1,5 @@
 import fs from "fs"
+import mongoose from "mongoose"
 import Event from "../models/event.models.js"
 import User from "../models/user.models.js"
 import Team from "../models/team.models.js"
@@ -133,15 +134,13 @@ const canManageEventMentors = async (event, user) => {
         return { allowed: true, roleLabel: "faculty" }
     }
 
-    const inCoordinatorsList = Array.isArray(event.coordinators) &&
-        event.coordinators.some(c => c && c.toString() === user._id.toString())
     const hasCoordinatorDoc = await Coordinator.exists({
         eventId: event._id,
         userId: user._id,
         invitationStatus: "accepted"
     })
 
-    if (inCoordinatorsList || hasCoordinatorDoc) {
+    if (hasCoordinatorDoc) {
         return { allowed: true, roleLabel: "coordinator" }
     }
 
@@ -327,12 +326,18 @@ export const createEvent = asyncHandler(async (req, res) => {
         if (typeof req.body.banner === "string") {
             try {
                 const parsed = JSON.parse(req.body.banner)
-                banner = { url: parsed.url || req.body.banner, public_id: parsed.public_id || "" }
+                banner = {
+                    url: sanitizeOptionalHttpUrl(parsed?.url || req.body.banner, "Banner URL"),
+                    public_id: typeof parsed?.public_id === "string" ? parsed.public_id : ""
+                }
             } catch {
-                banner = { url: req.body.banner, public_id: "" }
+                banner = { url: sanitizeOptionalHttpUrl(req.body.banner, "Banner URL"), public_id: "" }
             }
         } else if (typeof req.body.banner === "object" && req.body.banner?.url) {
-            banner = { url: req.body.banner.url, public_id: req.body.banner.public_id || "" }
+            banner = {
+                url: sanitizeOptionalHttpUrl(req.body.banner.url, "Banner URL"),
+                public_id: typeof req.body.banner.public_id === "string" ? req.body.banner.public_id : ""
+            }
         }
     } else if (req.body.bannerUrl) {
         banner = { url: sanitizeOptionalHttpUrl(req.body.bannerUrl, "Banner URL"), public_id: "" }
@@ -584,6 +589,55 @@ export const createEvent = asyncHandler(async (req, res) => {
     )
 })
 
+const serializePublicUserRef = (u) => {
+    if (!u || typeof u !== "object") return u
+    return {
+        _id: u._id,
+        name: u.name,
+        department: u.department,
+        ...(u.profilePicture !== undefined ? { profilePicture: u.profilePicture } : {})
+    }
+}
+
+const serializePublicEvent = (eventData, { includePayment = false } = {}) => {
+    if (!eventData || typeof eventData !== "object") return eventData
+    const {
+        budget: _budget,
+        commissionRatePercent: _commission,
+        freeTeamLimit: _freeLimit,
+        unlockedTeamQuota: _unlockedQuota,
+        isSubscriptionFree: _subFree,
+        contactEmail: _contactEmail,
+        contactPhone: _contactPhone,
+        isDeleted: _isDeleted,
+        deletedAt: _deletedAt,
+        deletedBy: _deletedBy,
+        aiKnowledgeBase: _aiKb,
+        paymentUpiId,
+        paymentQrCode,
+        ...safeRest
+    } = eventData
+
+    return {
+        ...safeRest,
+        ...(includePayment ? { paymentUpiId, paymentQrCode } : {}),
+        createdBy: serializePublicUserRef(eventData.createdBy),
+        coordinators: Array.isArray(eventData.coordinators)
+            ? eventData.coordinators.map(serializePublicUserRef)
+            : [],
+        mentors: Array.isArray(eventData.mentors)
+            ? eventData.mentors.map((m) => {
+                  if (!m || typeof m !== "object") return m
+                  const { email: _mEmail, assignedBy: _assignedBy, ...mRest } = m
+                  return {
+                      ...mRest,
+                      userId: serializePublicUserRef(m.userId)
+                  }
+              })
+            : []
+    }
+}
+
 export const getAllEvents = asyncHandler(async (req, res) => {
     const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1)
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 10))
@@ -593,13 +647,13 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     const rawCollege = req.user?.collegename || (typeof req.query.collegename === "string" ? req.query.collegename : "")
     const collegename = rawCollege.trim()
 
-    const cacheKey = `events:${collegename || "all"}:${status || "all"}:${category || "all"}:${search || "all"}:${page}:${limit}`
+    const cacheKey = `events:pub:${collegename || "all"}:${status || "all"}:${category || "all"}:${search || "all"}:${page}:${limit}`
     const cachedData = await getCache(cacheKey)
     if (cachedData) {
         const refreshed = {
             ...cachedData,
             events: Array.isArray(cachedData.events)
-                ? cachedData.events.map(enrichEventRegistrationState)
+                ? cachedData.events.map((ev) => serializePublicEvent(enrichEventRegistrationState(ev), { includePayment: false }))
                 : []
         }
         return res.status(200).json(
@@ -607,7 +661,11 @@ export const getAllEvents = asyncHandler(async (req, res) => {
         )
     }
 
-    const filter = { status: { $ne: "Deleted" } }
+    const filter = {
+        status: { $nin: ["Deleted", "Draft"] },
+        isPublished: true,
+        isArchived: { $ne: true }
+    }
     const andClauses = []
     if (collegename && collegename.toLowerCase() !== "all" && collegename.toLowerCase() !== "campus portal") {
         filter.collegename = collegename.toLowerCase()
@@ -655,8 +713,8 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     const skip = (page - 1) * limit
     const [events, totalEvents] = await Promise.all([
         Event.find(filter)
-            .populate("createdBy", "name email department")
-            .populate("coordinators", "name email phonenumber department")
+            .populate("createdBy", "name department")
+            .populate("coordinators", "name department profilePicture")
             .sort({ startDate: 1 })
             .skip(skip)
             .limit(limit)
@@ -665,7 +723,7 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     ])
 
     const responseData = {
-        events: events.map(enrichEventRegistrationState),
+        events: events.map((ev) => serializePublicEvent(enrichEventRegistrationState(ev), { includePayment: false })),
         totalEvents,
         page,
         totalPages: Math.ceil(totalEvents / limit)
@@ -680,35 +738,86 @@ export const getAllEvents = asyncHandler(async (req, res) => {
 
 export const getEventById = asyncHandler(async (req, res) => {
     const { id } = req.params
-
-    const cacheKey = `event:${id}`
-    const cachedEvent = await getCache(cacheKey)
-    if (cachedEvent) {
-        return res.status(200).json(
-            new ApiResponse(200, enrichEventRegistrationState(cachedEvent), "Event details fetched from cache")
-        )
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid event ID")
     }
 
-    const event = await Event.findById(id)
-        .populate("createdBy", "name email department phonenumber")
-        .populate("coordinators", "name email phonenumber department profilePicture")
-        .populate("mentors.userId", "name email department profilePicture")
+    const actor = req.user || req.optionalUser || null
+    const cacheKey = `event:pub:${id}`
+
+    let rawEvent = await Event.findById(id)
+        .populate("createdBy", "name department")
+        .populate("coordinators", "name department profilePicture")
+        .populate("mentors.userId", "name department profilePicture")
         .lean()
 
-    if (!event) {
+    if (!rawEvent || rawEvent.status === "Deleted") {
         throw new ApiError(404, "Event not found")
     }
 
-    const enrichedEvent = enrichEventRegistrationState(event)
-    await setCache(cacheKey, enrichedEvent, 300)
+    const actorId = actor?._id ? String(actor._id) : ""
+    const isAdmin = actor?.role === "admin"
+    const isCreator = Boolean(actorId && rawEvent.createdBy?._id && String(rawEvent.createdBy._id) === actorId)
+    const isAcceptedCoordinator = Boolean(
+        actorId &&
+        !isAdmin &&
+        !isCreator &&
+        (await Coordinator.exists({
+            eventId: rawEvent._id,
+            userId: actorId,
+            invitationStatus: "accepted"
+        }))
+    )
+    const isPrivileged = isAdmin || isCreator || isAcceptedCoordinator
+
+    const isPubliclyVisible =
+        rawEvent.isPublished === true &&
+        rawEvent.isArchived !== true &&
+        !["Draft", "Deleted"].includes(rawEvent.status)
+
+    if (!isPubliclyVisible && !isPrivileged) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    const enriched = enrichEventRegistrationState(rawEvent)
+
+    // Creator/Admin get full operational view (never cached in public cache)
+    if (isAdmin || isCreator) {
+        res.setHeader("Cache-Control", "private, no-store")
+        return res.status(200).json(
+            new ApiResponse(200, enriched, "Event details fetched successfully")
+        )
+    }
+
+    // Authenticated students/staff can see payment info only for active published events (same college when set)
+    const canSeePayment = Boolean(
+        actor &&
+        isPubliclyVisible &&
+        !["Cancelled", "Completed"].includes(enriched.effectiveStatus || enriched.status) &&
+        (isAcceptedCoordinator || !rawEvent.collegename || !actor.collegename || isSameCollege(rawEvent.collegename, actor.collegename))
+    )
+
+    if (canSeePayment) {
+        res.setHeader("Cache-Control", "private, no-store")
+        return res.status(200).json(
+            new ApiResponse(200, serializePublicEvent(enriched, { includePayment: true }), "Event details fetched successfully")
+        )
+    }
+
+    // Public anonymous response (safe to cache separately)
+    const publicDto = serializePublicEvent(enriched, { includePayment: false })
+    await setCache(cacheKey, publicDto, 300)
 
     return res.status(200).json(
-        new ApiResponse(200, enrichedEvent, "Event details fetched successfully")
+        new ApiResponse(200, publicDto, "Event details fetched successfully")
     )
 })
 
 export const updateEvent = asyncHandler(async (req, res) => {
     const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid event ID")
+    }
     const event = await Event.findById(id)
 
     if (!event) {
@@ -737,17 +846,26 @@ export const updateEvent = asyncHandler(async (req, res) => {
         if (typeof req.body.banner === "string") {
             try {
                 const parsed = JSON.parse(req.body.banner)
-                if (parsed.url) event.banner = { url: parsed.url, public_id: parsed.public_id || "" }
-                else if (req.body.banner.startsWith("http")) event.banner = { url: req.body.banner, public_id: "" }
+                if (parsed?.url) {
+                    event.banner = {
+                        url: sanitizeOptionalHttpUrl(parsed.url, "Banner URL"),
+                        public_id: typeof parsed.public_id === "string" ? parsed.public_id : ""
+                    }
+                } else {
+                    event.banner = { url: sanitizeOptionalHttpUrl(req.body.banner, "Banner URL"), public_id: "" }
+                }
             } catch {
-                if (req.body.banner.startsWith("http")) event.banner = { url: req.body.banner, public_id: "" }
+                event.banner = { url: sanitizeOptionalHttpUrl(req.body.banner, "Banner URL"), public_id: "" }
             }
         } else if (typeof req.body.banner === "object" && req.body.banner?.url) {
-            event.banner = { url: req.body.banner.url, public_id: req.body.banner.public_id || "" }
+            event.banner = {
+                url: sanitizeOptionalHttpUrl(req.body.banner.url, "Banner URL"),
+                public_id: typeof req.body.banner.public_id === "string" ? req.body.banner.public_id : ""
+            }
         }
     } else if (req.body.bannerUrl !== undefined) {
-        if (typeof req.body.bannerUrl === "string" && req.body.bannerUrl.startsWith("http")) {
-            event.banner = { url: req.body.bannerUrl, public_id: "" }
+        if (typeof req.body.bannerUrl === "string" && req.body.bannerUrl.trim()) {
+            event.banner = { url: sanitizeOptionalHttpUrl(req.body.bannerUrl, "Banner URL"), public_id: "" }
         } else if (req.body.bannerUrl === "") {
             event.banner = { url: "", public_id: "" }
         }
@@ -1057,6 +1175,7 @@ export const updateEvent = asyncHandler(async (req, res) => {
 
     await event.save()
     await deleteCache(`event:${event._id}`)
+    await deleteCache(`event:pub:${event._id}`)
     await deleteCache(`events:${event.collegename}`)
     await deleteCachePattern("events:*")
     invalidateEventRagCache(event._id).catch(() => {})
@@ -1081,6 +1200,9 @@ export const updateEvent = asyncHandler(async (req, res) => {
 
 export const toggleRulesVisibility = asyncHandler(async (req, res) => {
     const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid event ID")
+    }
     const event = await Event.findById(id)
 
     if (!event) {
@@ -1126,14 +1248,15 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Only the event faculty in-charge can invite coordinators")
     }
 
+    if (typeof studentEmail !== "string" || !studentEmail.trim()) {
+        throw new ApiError(400, "A valid student email address is required")
+    }
     const student = await User.findOne({ email: studentEmail.toLowerCase().trim() })
     if (!student) {
         throw new ApiError(404, "Student with this email does not exist")
     }
 
-    const studentCollege = (student.collegename || "").toLowerCase().trim()
-    const eventCollege = (event.collegename || "").toLowerCase().trim()
-    if (studentCollege && eventCollege && studentCollege !== eventCollege) {
+    if (!isSameCollege(student.collegename, event.collegename)) {
         throw new ApiError(400, "Student must belong to the same college as the event")
     }
 
@@ -1181,6 +1304,7 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
     }
 
     await deleteCache(`event:${event._id}`)
+    await deleteCache(`event:pub:${event._id}`)
     await deleteCachePattern("events:*")
     if (event.collegename) {
         await deleteCache(`events:${event.collegename}`)
@@ -1199,7 +1323,6 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
                 },
                 roleTrack,
                 canReviewSubmissions,
-                invitationCode: rawInvitationCode,
                 status: "accepted",
                 expiry
             },
@@ -1232,6 +1355,9 @@ export const getEventCoordinators = asyncHandler(async (req, res) => {
 
 export const removeCoordinator = asyncHandler(async (req, res) => {
     const { id, coordinatorId } = req.params
+    if (!mongoose.isValidObjectId(coordinatorId)) {
+        throw new ApiError(400, "Invalid coordinator ID")
+    }
 
     const event = await findEventSafely(id)
     if (!event) {
@@ -1242,14 +1368,18 @@ export const removeCoordinator = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Only the event faculty in-charge can remove coordinators")
     }
 
-    await Coordinator.findOneAndDelete({
+    const deletedCoordinator = await Coordinator.findOneAndDelete({
         eventId: event._id,
         $or: [{ _id: coordinatorId }, { userId: coordinatorId }]
     })
 
+    const idsToRemove = new Set([String(coordinatorId)])
+    if (deletedCoordinator?._id) idsToRemove.add(String(deletedCoordinator._id))
+    if (deletedCoordinator?.userId) idsToRemove.add(String(deletedCoordinator.userId))
+
     if (event.coordinators && Array.isArray(event.coordinators)) {
         event.coordinators = event.coordinators.filter(
-            c => c && c.toString() !== coordinatorId.toString()
+            c => c && !idsToRemove.has(c.toString())
         )
         if (!["Cancelled", "Deleted", "Draft"].includes(event.status)) {
         event.status = computeEffectiveEventStatus({
@@ -1263,6 +1393,7 @@ export const removeCoordinator = asyncHandler(async (req, res) => {
     }
 
     await deleteCache(`event:${event._id}`)
+    await deleteCache(`event:pub:${event._id}`)
     await deleteCachePattern("events:*")
     if (event.collegename) {
         await deleteCache(`events:${event.collegename}`)
@@ -1277,6 +1408,9 @@ export const updateCoordinatorPermissions = asyncHandler(async (req, res) => {
     const { id, coordinatorId } = req.params
     const { canReviewSubmissions } = req.body
 
+    if (!mongoose.isValidObjectId(coordinatorId)) {
+        throw new ApiError(400, "Invalid coordinator ID")
+    }
     if (typeof canReviewSubmissions !== "boolean") {
         throw new ApiError(400, "canReviewSubmissions boolean value is required")
     }
@@ -1294,6 +1428,7 @@ export const updateCoordinatorPermissions = asyncHandler(async (req, res) => {
     const coordinator = await Coordinator.findOneAndUpdate(
         {
             eventId: event._id,
+            invitationStatus: "accepted",
             $or: [{ _id: coordinatorId }, { userId: coordinatorId }]
         },
         { $set: { canReviewSubmissions } },
@@ -1315,16 +1450,43 @@ export const updateCoordinatorPermissions = asyncHandler(async (req, res) => {
 
 export const getEventMentors = asyncHandler(async (req, res) => {
     const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid event ID")
+    }
     const event = await Event.findById(id)
-        .select("mentors")
-        .populate("mentors.userId", "name email department profilePicture")
+        .select("mentors status isPublished isArchived createdBy")
+        .populate("mentors.userId", "name department profilePicture")
+        .lean()
 
-    if (!event) {
+    if (!event || event.status === "Deleted") {
         throw new ApiError(404, "Event not found")
     }
 
+    const actor = req.user || req.optionalUser || null
+    const actorId = actor?._id ? String(actor._id) : ""
+    const isPrivileged = Boolean(
+        actor &&
+        (actor.role === "admin" ||
+            (event.createdBy && String(event.createdBy) === actorId) ||
+            (await Coordinator.exists({ eventId: event._id, userId: actorId, invitationStatus: "accepted" })))
+    )
+    const isPubliclyVisible =
+        event.isPublished === true &&
+        event.isArchived !== true &&
+        !["Draft", "Deleted"].includes(event.status)
+
+    if (!isPubliclyVisible && !isPrivileged) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    const safeMentors = (event.mentors || []).map((m) => {
+        if (!m || typeof m !== "object") return m
+        const { email: _mEmail, assignedBy: _assignedBy, ...rest } = m
+        return rest
+    })
+
     return res.status(200).json(
-        new ApiResponse(200, event.mentors || [], "Event mentors fetched successfully")
+        new ApiResponse(200, safeMentors, "Event mentors fetched successfully")
     )
 })
 
@@ -1381,6 +1543,7 @@ export const assignMentor = asyncHandler(async (req, res) => {
     await event.save()
 
     await deleteCache(`event:${event._id}`)
+    await deleteCache(`event:pub:${event._id}`)
     await deleteCachePattern("events:*")
     if (event.collegename) {
         await deleteCache(`events:${event.collegename}`)
@@ -1424,6 +1587,7 @@ export const removeMentor = asyncHandler(async (req, res) => {
     await event.save()
 
     await deleteCache(`event:${event._id}`)
+    await deleteCache(`event:pub:${event._id}`)
     await deleteCachePattern("events:*")
     if (event.collegename) {
         await deleteCache(`events:${event.collegename}`)
@@ -1436,6 +1600,9 @@ export const removeMentor = asyncHandler(async (req, res) => {
 
 export const exportEventData = asyncHandler(async (req, res) => {
     const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid event ID")
+    }
     const event = await Event.findById(id)
         .populate("createdBy", "name email department")
         .populate("coordinators", "name email phonenumber department")
@@ -1589,6 +1756,9 @@ export const exportEventData = asyncHandler(async (req, res) => {
 
 export const deleteEvent = asyncHandler(async (req, res) => {
     const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid event ID")
+    }
     const event = await Event.findById(id)
 
     if (!event) {
@@ -1631,6 +1801,7 @@ export const deleteEvent = asyncHandler(async (req, res) => {
 
     await Promise.all([
         deleteCache(`event:${id}`),
+        deleteCache(`event:pub:${id}`),
         deleteCache(`events:${event.collegename}`),
         deleteCachePattern("events:*"),
         invalidateAdminCacheByPrefix("admin:cache:mgmt:")
@@ -1841,6 +2012,9 @@ export const warmEventCheckInCache = async (event) => {
 
 export const loadEventDataToRedis = asyncHandler(async (req, res) => {
     const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid event ID")
+    }
 
     const event = await Event.findById(id)
     if (!event) {
@@ -1877,6 +2051,9 @@ export const loadEventDataToRedis = asyncHandler(async (req, res) => {
 
 export const getEventDayData = asyncHandler(async (req, res) => {
     const { id } = req.params
+    if (!mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid event ID")
+    }
     const event = await Event.findById(id)
     if (!event) {
         throw new ApiError(404, "Event not found")

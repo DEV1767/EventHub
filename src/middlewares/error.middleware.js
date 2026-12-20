@@ -28,8 +28,8 @@ const errorHandler = (err, req, res, next) => {
             error = new ApiError(409, dupMessage, [], err.stack)
             error.name = "ConflictError"
         } else {
-            const statusCode = error.statusCode || (error.name === "ValidationError" ? 400 : 500)
-            const message = error.message || "Internal Server Error"
+            const statusCode = error.statusCode || (error.name === "ValidationError" || error.name === "CastError" ? 400 : 500)
+            const message = error.name === "CastError" ? "Invalid identifier format" : (error.message || "Internal Server Error")
             error = new ApiError(statusCode, message, error?.errors || [], err.stack)
             error.name = err.name || error.name
         }

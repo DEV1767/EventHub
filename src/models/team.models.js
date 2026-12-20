@@ -334,6 +334,15 @@ TeamSchema.plugin(softDeletePlugin)
 TeamSchema.index({ eventId: 1, teamName: 1 }, { unique: true })
 TeamSchema.index({ eventId: 1, leaderId: 1 }, { unique: true })
 TeamSchema.index({ transactionId: 1 }, { unique: true, sparse: true })
+TeamSchema.index(
+    { "finalPayment.transactionId": 1 },
+    {
+        unique: true,
+        partialFilterExpression: {
+            "finalPayment.transactionId": { $type: "string", $gt: "" }
+        }
+    }
+)
 TeamSchema.index({ eventId: 1, registrationStatus: 1 })
 TeamSchema.index({ collegename: 1, paymentStatus: 1 })
 TeamSchema.index({ leaderId: 1, createdAt: -1 })

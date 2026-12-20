@@ -198,6 +198,7 @@ export const requireStepUp = (actionKey, getTarget) => {
             const check = await consumeStepUpToken({
                 token,
                 adminId: req.admin?._id,
+                sessionId: req.adminSessionId || "",
                 action: actionDef.key,
                 target
             })

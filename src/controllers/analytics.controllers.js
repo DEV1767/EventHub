@@ -401,14 +401,18 @@ export const getDepartmentParticipationStats = asyncHandler(async (req, res) => 
 })
 
 export const getEventFinanceLedger = asyncHandler(async (req, res) => {
-    const collegename = req.user.collegename?.toLowerCase().trim()
+    const collegename = typeof req.user.collegename === "string" ? req.user.collegename.toLowerCase().trim() : ""
+    if (!collegename) {
+        throw new ApiError(400, "User college affiliation is required for finance ledger")
+    }
     const { status, department, search, page = 1, limit = 20 } = req.query
 
     const pageNumber = Math.max(1, parseInt(page, 10) || 1)
     const limitNumber = Math.max(1, Math.min(100, parseInt(limit, 10) || 20))
     const skip = (pageNumber - 1) * limitNumber
 
-    const cacheKey = `analytics:ledger:${collegename}:${pageNumber}:${limitNumber}:${status || "all"}:${department || "all"}:${search || "all"}`
+    const normKey = (v) => (typeof v === "string" && v.trim() ? v.trim().toLowerCase().slice(0, 64) : "all")
+    const cacheKey = `analytics:ledger:${collegename}:${pageNumber}:${limitNumber}:${normKey(status)}:${normKey(department)}:${normKey(search)}`
     const cachedData = await getCache(cacheKey)
     if (cachedData) {
         return res.status(200).json(
@@ -417,13 +421,13 @@ export const getEventFinanceLedger = asyncHandler(async (req, res) => {
     }
 
     const eventQuery = { collegename }
-    if (status) {
-        eventQuery.status = status
+    if (typeof status === "string" && status.trim()) {
+        eventQuery.status = status.trim()
     }
-    if (department) {
-        eventQuery.department = department.toUpperCase()
+    if (typeof department === "string" && department.trim()) {
+        eventQuery.department = department.trim().toUpperCase()
     }
-    if (search) {
+    if (typeof search === "string" && search.trim()) {
         eventQuery.title = { $regex: escapeRegex(search.trim()), $options: "i" }
     }
 

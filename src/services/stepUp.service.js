@@ -157,6 +157,7 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
 
     const record = {
         adminId: adminIdStr,
+        sessionId: String(req?.adminSessionId || ""),
         action: actionDef.key,
         targetHash,
         otpHash,
@@ -257,15 +258,32 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
         err.statusCode = 403
         throw err
     }
+    if (record.sessionId && req?.adminSessionId && record.sessionId !== String(req.adminSessionId)) {
+        const err = new Error("Step-up OTP is bound to a different admin session")
+        err.statusCode = 403
+        throw err
+    }
+
+    // Atomic attempt reservation BEFORE comparing OTP (eliminates TOCTOU race)
+    const attemptKey = `${OTP_KEY_PREFIX}att:${stepUpId}`
+    const attemptNum = await adminRedisClient.incr(attemptKey)
+    if (attemptNum === 1) {
+        await adminRedisClient.expire(attemptKey, OTP_TTL_SECONDS)
+    }
+    if (attemptNum > MAX_OTP_ATTEMPTS) {
+        await Promise.all([adminRedisClient.del(otpKey), adminRedisClient.del(attemptKey)])
+        const err = new Error("Invalid OTP. Maximum attempts exceeded; OTP destroyed.")
+        err.statusCode = 400
+        throw err
+    }
 
     const expectedBuf = Buffer.from(record.otpHash, "utf8")
     const providedBuf = Buffer.from(hashOtpCode(code, stepUpId), "utf8")
     const isMatch = expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf)
 
     if (!isMatch) {
-        const nextAttempts = (Number(record.attempts) || 0) + 1
-        if (nextAttempts >= MAX_OTP_ATTEMPTS) {
-            await adminRedisClient.del(otpKey)
+        if (attemptNum >= MAX_OTP_ATTEMPTS) {
+            await Promise.all([adminRedisClient.del(otpKey), adminRedisClient.del(attemptKey)])
 
             const destroyedKey = `${DESTROYED_PREFIX}${adminIdStr}`
             const destroyedCount = await adminRedisClient.incr(destroyedKey)
@@ -304,12 +322,6 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
             throw err
         }
 
-        const remainingTtl = await adminRedisClient.ttl(otpKey)
-        record.attempts = nextAttempts
-        await adminRedisClient.set(otpKey, JSON.stringify(record), {
-            EX: remainingTtl > 0 ? remainingTtl : OTP_TTL_SECONDS
-        })
-
         await recordAuthOrSystemAudit({
             req,
             actorType: "admin",
@@ -318,16 +330,16 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
             action: "admin.otp.failed",
             target: { type: "stepup", id: record.action },
             status: "failed",
-            error: `Invalid OTP attempt ${nextAttempts}/${MAX_OTP_ATTEMPTS}`
+            error: `Invalid OTP attempt ${attemptNum}/${MAX_OTP_ATTEMPTS}`
         })
 
-        const err = new Error(`Invalid OTP. ${MAX_OTP_ATTEMPTS - nextAttempts} attempt(s) remaining.`)
+        const err = new Error(`Invalid OTP. ${MAX_OTP_ATTEMPTS - attemptNum} attempt(s) remaining.`)
         err.statusCode = 400
         throw err
     }
 
-    // Success: destroy OTP and issue single-use 32-byte stepUpToken
-    await adminRedisClient.del(otpKey)
+    // Success: destroy OTP + attempt counter and issue session-bound single-use 32-byte stepUpToken
+    await Promise.all([adminRedisClient.del(otpKey), adminRedisClient.del(attemptKey)])
 
     const stepUpToken = crypto.randomBytes(32).toString("hex")
     const tokenHash = hashStepUpToken(stepUpToken)
@@ -336,6 +348,7 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
         `${TOKEN_KEY_PREFIX}${tokenHash}`,
         JSON.stringify({
             adminId: adminIdStr,
+            sessionId: String(req?.adminSessionId || record.sessionId || ""),
             action: record.action,
             targetHash: record.targetHash
         }),
@@ -358,7 +371,7 @@ export const verifyStepUpOtp = async ({ admin, stepUpId, code, req }) => {
     }
 }
 
-export const consumeStepUpToken = async ({ token, adminId, action, target }) => {
+export const consumeStepUpToken = async ({ token, adminId, sessionId = "", action, target }) => {
     if (!token || typeof token !== "string") {
         return { ok: false, reason: "Missing step-up token" }
     }
@@ -378,12 +391,17 @@ export const consumeStepUpToken = async ({ token, adminId, action, target }) => 
     }
 
     const expectedTargetHash = hashTarget(target)
+    const targetBufA = Buffer.from(String(bound.targetHash || ""), "utf8")
+    const targetBufB = Buffer.from(String(expectedTargetHash || ""), "utf8")
+    const targetMatch = targetBufA.length === targetBufB.length && crypto.timingSafeEqual(targetBufA, targetBufB)
+
     if (
         bound.adminId !== String(adminId) ||
         bound.action !== action ||
-        bound.targetHash !== expectedTargetHash
+        !targetMatch ||
+        (bound.sessionId && sessionId && bound.sessionId !== String(sessionId))
     ) {
-        return { ok: false, reason: "Step-up token does not match this action or target" }
+        return { ok: false, reason: "Step-up token does not match this session, action, or target" }
     }
 
     return { ok: true }

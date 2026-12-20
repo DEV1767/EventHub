@@ -8,7 +8,7 @@ import { encryptAccountNumber } from "../utils/crypto.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { deletFromCloudinary, uploadOnCloudinary } from "../utils/cloudinary.js"
-import { getCache, setCache, deleteCache } from "../utils/redis.helpers.js"
+import { getCache, setCache, setCacheNx, deleteCache, incrCache } from "../utils/redis.helpers.js"
 import { sendDirectEmail } from "../utils/email.js"
 import { invalidateAuthUserCache } from "../middlewares/auth.middleware.js"
 import { buildOtpEmailHtml, buildPasswordResetEmailHtml, buildPasswordResetOtpEmailHtml } from "../utils/emailTemplates.js"
@@ -83,35 +83,35 @@ const hashOtp = (email, otp) =>
         .update(`${String(email).toLowerCase().trim()}:${String(otp).trim()}`)
         .digest("hex")
 
+const DUMMY_BCRYPT_HASH = "$2b$10$CwTycUXWue0Thq9StjUM0uJ8u1sI8l9lK8uA/8hQ/u8r9tT2v7Y/2"
+
 const verifyStoredOtpOrThrow = async (email, rawOtp) => {
     const attemptKey = `otp_attempts:${email}`
     const otpKey = `otp:${email}`
-    const attempts = Number(await getCache(attemptKey) || 0)
-    if (attempts >= MAX_OTP_ATTEMPTS) {
-        await deleteCache(otpKey)
-        await deleteCache(attemptKey)
+
+    // Atomic attempt reservation BEFORE comparing OTP (eliminates TOCTOU race)
+    const attemptNum = await incrCache(attemptKey, OTP_TTL_SECONDS)
+    if (attemptNum === null || attemptNum > MAX_OTP_ATTEMPTS) {
+        await Promise.all([deleteCache(otpKey), deleteCache(attemptKey)])
         throw new ApiError(429, "Too many invalid OTP attempts. Please request a new OTP.")
     }
 
     const cachedHash = await getCache(otpKey)
-    if (!cachedHash) {
-        throw new ApiError(400, "OTP has expired or was not requested. Please request a new OTP.")
-    }
-
     const providedHash = hashOtp(email, rawOtp)
-    const cachedBuf = Buffer.from(String(cachedHash), "utf8")
+    const cachedBuf = Buffer.from(String(cachedHash || "0".repeat(providedHash.length)), "utf8")
     const providedBuf = Buffer.from(providedHash, "utf8")
-    const isMatch = cachedBuf.length === providedBuf.length && crypto.timingSafeEqual(cachedBuf, providedBuf)
+    const isMatch =
+        Boolean(cachedHash) &&
+        cachedBuf.length === providedBuf.length &&
+        crypto.timingSafeEqual(cachedBuf, providedBuf)
 
     if (!isMatch) {
-        const nextAttempts = attempts + 1
-        if (nextAttempts >= MAX_OTP_ATTEMPTS) {
-            await deleteCache(otpKey)
-            await deleteCache(attemptKey)
+        if (attemptNum >= MAX_OTP_ATTEMPTS) {
+            await Promise.all([deleteCache(otpKey), deleteCache(attemptKey)])
             throw new ApiError(429, "Too many invalid OTP attempts. Your OTP has been invalidated.")
         }
-        await setCache(attemptKey, String(nextAttempts), OTP_TTL_SECONDS)
-        throw new ApiError(400, "Invalid OTP. Please check and try again.")
+        // Uniform error message avoids secondary oracle on whether an OTP was stored
+        throw new ApiError(400, "Invalid or expired OTP. Please check and try again.")
     }
 }
 
@@ -124,25 +124,41 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
 
     const { email } = value
 
-    const existingUser = await User.findOne({ email })
-    if (existingUser) {
-        throw new ApiError(409, "User with this email already exists")
-    }
-
     const cooldownKey = `otp_cooldown:${email}`
     const sendCountKey = `otp_send_count:${email}`
 
-    const hasCooldown = await getCache(cooldownKey)
-    if (hasCooldown) {
+    // Atomic cooldown & send-count enforcement
+    const gotCooldown = await setCacheNx(cooldownKey, "1", OTP_SEND_COOLDOWN_SECONDS)
+    if (!gotCooldown) {
         throw new ApiError(429, `Please wait ${OTP_SEND_COOLDOWN_SECONDS} seconds before requesting another OTP.`)
     }
 
-    const sentCount = Number(await getCache(sendCountKey) || 0)
-    if (sentCount >= MAX_OTP_SENDS_PER_WINDOW) {
+    const sentCount = await incrCache(sendCountKey, OTP_SEND_WINDOW_SECONDS)
+    if (sentCount === null || sentCount > MAX_OTP_SENDS_PER_WINDOW) {
         throw new ApiError(
             429,
             `OTP send limit reached (max ${MAX_OTP_SENDS_PER_WINDOW} OTPs per 15 minutes). Please check your inbox/spam or try again later.`
         )
+    }
+
+    const unifiedResponse = (resObj) =>
+        resObj.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    cooldownSeconds: OTP_SEND_COOLDOWN_SECONDS,
+                    expiryMinutes: 5,
+                    remainingSends: Math.max(0, MAX_OTP_SENDS_PER_WINDOW - sentCount)
+                },
+                "If this email is eligible for registration, a 6-digit OTP has been sent."
+            )
+        )
+
+    const existingUser = await User.findOne({ email }).select("_id").lean()
+    if (existingUser) {
+        // Constant-shape response to prevent account enumeration
+        hashOtp(email, "000000")
+        return unifiedResponse(res)
     }
 
     const otp = crypto.randomInt(100000, 999999).toString()
@@ -150,13 +166,10 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
 
     const cached = await setCache(`otp:${email}`, otpHash, OTP_TTL_SECONDS)
     if (!cached) {
+        await deleteCache(cooldownKey)
         throw new ApiError(500, "Unable to save verification session in Redis. Please try again.")
     }
-    await Promise.all([
-        setCache(`otp_attempts:${email}`, "0", OTP_TTL_SECONDS),
-        setCache(cooldownKey, "1", OTP_SEND_COOLDOWN_SECONDS),
-        setCache(sendCountKey, String(sentCount + 1), OTP_SEND_WINDOW_SECONDS)
-    ])
+    await setCache(`otp_attempts:${email}`, "0", OTP_TTL_SECONDS)
 
     const emailResult = await sendDirectEmail({
         to: email,
@@ -166,30 +179,14 @@ export const sendRegistrationOTP = asyncHandler(async (req, res) => {
     })
 
     if (!emailResult?.success) {
-        // Roll back OTP & send limit counters when delivery failed so the user isn't penalized
         await Promise.all([
             deleteCache(`otp:${email}`),
             deleteCache(`otp_attempts:${email}`),
-            deleteCache(cooldownKey),
-            sentCount > 0 ? setCache(sendCountKey, String(sentCount), OTP_SEND_WINDOW_SECONDS) : deleteCache(sendCountKey)
+            deleteCache(cooldownKey)
         ])
-        const errDetails = emailResult?.error || "Unable to send OTP email"
-        const friendlyErr = /authorised_ips|unrecognised IP/i.test(errDetails)
-            ? "Email provider blocked this server IP. Disable IP restriction in Brevo (Security > Authorised IPs)."
-            : "Failed to deliver OTP email right now. Please try again shortly."
-        throw new ApiError(502, friendlyErr)
     }
 
-    return res.status(200).json(
-        new ApiResponse(
-            200,
-            {
-                cooldownSeconds: OTP_SEND_COOLDOWN_SECONDS,
-                remainingSends: Math.max(0, MAX_OTP_SENDS_PER_WINDOW - (sentCount + 1))
-            },
-            "Verification OTP sent to your email successfully"
-        )
-    )
+    return unifiedResponse(res)
 })
 
 export const verifyRegistrationOTP = asyncHandler(async (req, res) => {
@@ -213,8 +210,8 @@ export const registerUser = asyncHandler(async (req, res) => {
         throw new ApiError(400, error.details[0].message)
     }
 
-    const { name, email, phonenumber, collegename, password, department, otp, role } = value
-    const safeRole = role === "faculty" ? "faculty" : "student"
+    const { name, email, phonenumber, collegename, password, department, otp } = value
+    const safeRole = "student"
 
     const verifiedHash = await getCache(`otp_verified:${email}`)
     if (verifiedHash) {
@@ -234,7 +231,7 @@ export const registerUser = asyncHandler(async (req, res) => {
     })
 
     if (existingUser) {
-        throw new ApiError(409, "User with this email or phone number already exists.")
+        throw new ApiError(409, "Unable to complete registration with the provided details.")
     }
 
     const user = await User.create({
@@ -277,16 +274,19 @@ export const loginUser = asyncHandler(async (req, res) => {
     }
 
     const { email, password } = value
-    const failKey = `login_fail:${email}`
+    const clientIp = req.ip || String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || "unknown"
+    const failKey = `login_fail:${email}:${clientIp}`
     const failCount = Number(await getCache(failKey) || 0)
     if (failCount >= MAX_LOGIN_ATTEMPTS) {
         throw new ApiError(429, "Too many failed login attempts. Please try again in 15 minutes.")
     }
 
     const user = await User.findOne({ email }).select("+password")
-    const isPasswordValid = user ? await user.isPasswordCorrect(password) : false
+    const isPasswordValid = user
+        ? await user.isPasswordCorrect(password)
+        : await new User({ password: DUMMY_BCRYPT_HASH }).isPasswordCorrect(password).catch(() => false) && false
     if (!user || !isPasswordValid) {
-        await setCache(failKey, String(failCount + 1), LOGIN_LOCK_SECONDS)
+        await incrCache(failKey, LOGIN_LOCK_SECONDS)
         throw new ApiError(401, "Invalid email or password")
     }
 
@@ -321,7 +321,7 @@ export const loginUser = asyncHandler(async (req, res) => {
     const accessToken = user.generateAccessToken()
     const refreshToken = user.generateRefreshToken()
 
-    user.refreshToken = refreshToken
+    user.refreshToken = hashToken(refreshToken)
     await user.save({ validateBeforeSave: false })
 
     const loggedInUser = sanitizePublicUser(
@@ -350,14 +350,16 @@ export const loginUser = asyncHandler(async (req, res) => {
 })
 
 export const logoutUser = asyncHandler(async (req, res) => {
+    const revokedAt = new Date()
     await User.findByIdAndUpdate(
         req.user._id,
         {
-            $unset: { refreshToken: 1 }
+            $unset: { refreshToken: 1 },
+            $set: { tokensValidAfter: revokedAt }
         },
         { returnDocument: 'after' }
     )
-    await invalidateAuthUserCache(req.user._id)
+    await invalidateAuthUserCache(req.user._id, revokedAt.getTime())
 
     const clearOpts = buildCookieOptions(req)
 
@@ -369,48 +371,97 @@ export const logoutUser = asyncHandler(async (req, res) => {
         .json(new ApiResponse(200, {}, "User logged out successfully"))
 })
 
+const LEGACY_PLAINTEXT_REFRESH_CUTOFF_MS = new Date("2027-01-31T23:59:59Z").getTime()
+
 export const refreshAccessToken = asyncHandler(async (req, res) => {
     const incomingRefreshToken = req.cookies?.refreshToken || req.body?.refreshToken
-    if (!incomingRefreshToken) {
+    if (!incomingRefreshToken || typeof incomingRefreshToken !== "string") {
         throw new ApiError(401, "Refresh token is missing")
     }
 
     try {
-        const decodedToken = jwt.verify(incomingRefreshToken, process.env.REFRESH_TOKEN_SECRET)
-        const user = await User.findById(decodedToken?._id).select("+refreshToken")
-        if (!user || user.status === "suspended" || user.accountStatus !== "active") {
+        const decodedToken = jwt.verify(incomingRefreshToken, process.env.REFRESH_TOKEN_SECRET, { algorithms: ["HS256"] })
+        if (!decodedToken?._id || decodedToken?.typ === "access") {
             throw new ApiError(401, "Invalid refresh token")
         }
 
-        if (incomingRefreshToken !== user.refreshToken) {
+        const existingUser = await User.findById(decodedToken._id).select("status accountStatus tokensValidAfter").lean()
+        if (!existingUser || existingUser.status === "suspended" || existingUser.accountStatus !== "active") {
+            throw new ApiError(401, "Invalid refresh token")
+        }
+
+        if (existingUser.tokensValidAfter) {
+            const validAfterMs = new Date(existingUser.tokensValidAfter).getTime()
+            const tokenIssuedMs = typeof decodedToken?.iatMs === "number"
+                ? decodedToken.iatMs
+                : (typeof decodedToken?.iat === "number" ? decodedToken.iat * 1000 : 0)
+            if (Number.isFinite(validAfterMs) && tokenIssuedMs <= validAfterMs) {
+                throw new ApiError(401, "Refresh token has been revoked")
+            }
+        }
+
+        const incomingHash = hashToken(incomingRefreshToken)
+        const allowLegacyPlaintext = Date.now() <= LEGACY_PLAINTEXT_REFRESH_CUTOFF_MS
+        const rotatedRefreshToken = jwt.sign(
+            {
+                _id: decodedToken._id,
+                email: decodedToken.email,
+                typ: "refresh",
+                iatMs: Date.now()
+            },
+            process.env.REFRESH_TOKEN_SECRET,
+            { expiresIn: process.env.REFRESH_TOKEN_EXPIRY || "7d", algorithm: "HS256" }
+        )
+        const rotatedRefreshHash = hashToken(rotatedRefreshToken)
+
+        // Atomic single-use rotation FIRST, then mint access token from fresh DB document (no stale-role race)
+        const tokenFilter = allowLegacyPlaintext
+            ? { $or: [{ refreshToken: incomingHash }, { refreshToken: incomingRefreshToken }] }
+            : { refreshToken: incomingHash }
+
+        const rotated = await User.findOneAndUpdate(
+            {
+                _id: decodedToken._id,
+                status: { $ne: "suspended" },
+                accountStatus: "active",
+                ...tokenFilter
+            },
+            { $set: { refreshToken: rotatedRefreshHash } },
+            { new: true }
+        ).select("-password -refreshToken")
+
+        if (!rotated) {
+            // Reuse or post-logout replay detected: revoke entire session family
+            const revokedAt = new Date()
+            await User.findByIdAndUpdate(decodedToken._id, {
+                $unset: { refreshToken: 1 },
+                $set: { tokensValidAfter: revokedAt }
+            })
+            await invalidateAuthUserCache(decodedToken._id, revokedAt.getTime())
             throw new ApiError(401, "Refresh token is expired or used")
         }
 
-        const newAccessToken = user.generateAccessToken()
-        const newRefreshToken = user.generateRefreshToken()
-
-        user.refreshToken = newRefreshToken
-        await user.save({ validateBeforeSave: false })
-
+        const rotatedAccessToken = rotated.generateAccessToken()
         const accessOpts = buildCookieOptions(req, 60 * 60 * 1000)
         const refreshOpts = buildCookieOptions(req, 7 * 24 * 60 * 60 * 1000)
 
         return res
             .status(200)
-            .cookie("accessToken", newAccessToken, accessOpts)
-            .cookie("token", newAccessToken, accessOpts)
-            .cookie("refreshToken", newRefreshToken, refreshOpts)
+            .cookie("accessToken", rotatedAccessToken, accessOpts)
+            .cookie("token", rotatedAccessToken, accessOpts)
+            .cookie("refreshToken", rotatedRefreshToken, refreshOpts)
             .json(
                 new ApiResponse(
                     200,
                     {
-                        accessToken: newAccessToken,
-                        refreshToken: newRefreshToken
+                        accessToken: rotatedAccessToken,
+                        refreshToken: rotatedRefreshToken
                     },
                     "Access token refreshed successfully"
                 )
             )
     } catch (error) {
+        if (error instanceof ApiError) throw error
         throw new ApiError(401, error?.message || "Invalid refresh token")
     }
 })
@@ -569,14 +620,19 @@ export const changeCurrentPassword = asyncHandler(async (req, res) => {
     if (!isPasswordCorrect) {
         throw new ApiError(400, "Invalid old password")
     }
+    const revokedAt = new Date()
     user.password = newPassword
-    user.tokensValidAfter = new Date()
+    user.tokensValidAfter = revokedAt
     user.refreshToken = undefined
     await user.save()
-    await invalidateAuthUserCache(user._id)
-    return res.status(200).json(
-        new ApiResponse(200, {}, "Password changed successfully")
-    )
+    await invalidateAuthUserCache(user._id, revokedAt.getTime())
+    const clearOpts = buildCookieOptions(req)
+    return res
+        .status(200)
+        .clearCookie("accessToken", clearOpts)
+        .clearCookie("token", clearOpts)
+        .clearCookie("refreshToken", clearOpts)
+        .json(new ApiResponse(200, {}, "Password changed successfully"))
 })
 
 export const forgotPassword = asyncHandler(async (req, res) => {
@@ -634,36 +690,42 @@ export const sendPasswordResetOtp = asyncHandler(async (req, res) => {
     }
     const { email } = value
 
-    const user = await User.findOne({ email })
-    if (!user || user.accountStatus !== "active") {
-        return res.status(200).json(
-            new ApiResponse(
-                200,
-                {
-                    cooldownSeconds: OTP_SEND_COOLDOWN_SECONDS,
-                    expiryMinutes: 10
-                },
-                "If an active account with that email exists, a password reset OTP has been sent."
-            )
-        )
-    }
-
     const cooldownKey = `reset_otp_cooldown:${email}`
     const sendCountKey = `reset_otp_count:${email}`
     const otpKey = `reset_otp:${email}`
     const attemptKey = `reset_otp_attempts:${email}`
 
-    const hasCooldown = await getCache(cooldownKey)
-    if (hasCooldown) {
+    // Apply atomic cooldown & send-count BEFORE checking account existence (prevents enumeration)
+    const gotCooldown = await setCacheNx(cooldownKey, "1", OTP_SEND_COOLDOWN_SECONDS)
+    if (!gotCooldown) {
         throw new ApiError(429, `Please wait ${OTP_SEND_COOLDOWN_SECONDS} seconds before requesting another OTP.`)
     }
 
-    const sentCount = Number(await getCache(sendCountKey) || 0)
-    if (sentCount >= MAX_OTP_SENDS_PER_WINDOW) {
+    const sentCount = await incrCache(sendCountKey, OTP_SEND_WINDOW_SECONDS)
+    if (sentCount === null || sentCount > MAX_OTP_SENDS_PER_WINDOW) {
         throw new ApiError(
             429,
             `OTP send limit reached (max ${MAX_OTP_SENDS_PER_WINDOW} OTPs per 15 minutes). Please check your inbox/spam or try again later.`
         )
+    }
+
+    const unifiedResetResponse = () =>
+        res.status(200).json(
+            new ApiResponse(
+                200,
+                {
+                    cooldownSeconds: OTP_SEND_COOLDOWN_SECONDS,
+                    expiryMinutes: 10,
+                    remainingSends: Math.max(0, MAX_OTP_SENDS_PER_WINDOW - sentCount)
+                },
+                "If an active account with that email exists, a password reset OTP has been sent."
+            )
+        )
+
+    const user = await User.findOne({ email })
+    if (!user || user.accountStatus !== "active") {
+        hashOtp(`reset:${email}`, "000000")
+        return unifiedResetResponse()
     }
 
     const otp = crypto.randomInt(100000, 999999).toString()
@@ -671,14 +733,11 @@ export const sendPasswordResetOtp = asyncHandler(async (req, res) => {
 
     const cached = await setCache(otpKey, otpHash, RESET_OTP_TTL_SECONDS)
     if (!cached) {
+        await deleteCache(cooldownKey)
         throw new ApiError(500, "Unable to save reset session in Redis. Please try again.")
     }
 
-    await Promise.all([
-        setCache(attemptKey, "0", RESET_OTP_TTL_SECONDS),
-        setCache(cooldownKey, "1", OTP_SEND_COOLDOWN_SECONDS),
-        setCache(sendCountKey, String(sentCount + 1), OTP_SEND_WINDOW_SECONDS)
-    ])
+    await setCache(attemptKey, "0", RESET_OTP_TTL_SECONDS)
 
     const emailResult = await sendDirectEmail({
         to: user.email,
@@ -691,27 +750,11 @@ export const sendPasswordResetOtp = asyncHandler(async (req, res) => {
         await Promise.all([
             deleteCache(otpKey),
             deleteCache(attemptKey),
-            deleteCache(cooldownKey),
-            sentCount > 0 ? setCache(sendCountKey, String(sentCount), OTP_SEND_WINDOW_SECONDS) : deleteCache(sendCountKey)
+            deleteCache(cooldownKey)
         ])
-        const errDetails = emailResult?.error || "Unable to send password reset OTP"
-        const friendlyErr = /authorised_ips|unrecognised IP/i.test(errDetails)
-            ? "Email provider blocked this server IP. Disable IP restriction in Brevo (Security > Authorised IPs)."
-            : "Failed to deliver password reset OTP right now. Please try again shortly."
-        throw new ApiError(502, friendlyErr)
     }
 
-    return res.status(200).json(
-        new ApiResponse(
-            200,
-            {
-                cooldownSeconds: OTP_SEND_COOLDOWN_SECONDS,
-                expiryMinutes: 10,
-                remainingSends: Math.max(0, MAX_OTP_SENDS_PER_WINDOW - (sentCount + 1))
-            },
-            "6-digit password reset OTP sent to your email."
-        )
-    )
+    return unifiedResetResponse()
 })
 
 export const resetPasswordWithOtp = asyncHandler(async (req, res) => {
@@ -724,44 +767,42 @@ export const resetPasswordWithOtp = asyncHandler(async (req, res) => {
     const otpKey = `reset_otp:${email}`
     const attemptKey = `reset_otp_attempts:${email}`
 
-    const attempts = Number(await getCache(attemptKey) || 0)
-    if (attempts >= MAX_OTP_ATTEMPTS) {
+    // Atomic attempt reservation BEFORE comparing OTP (eliminates TOCTOU race)
+    const attemptNum = await incrCache(attemptKey, RESET_OTP_TTL_SECONDS)
+    if (attemptNum === null || attemptNum > MAX_OTP_ATTEMPTS) {
         await Promise.all([deleteCache(otpKey), deleteCache(attemptKey)])
         throw new ApiError(429, "Too many failed OTP attempts. Please request a new password reset OTP.")
     }
 
     const cachedHash = await getCache(otpKey)
-    if (!cachedHash) {
-        throw new ApiError(400, "Password reset OTP has expired or was not requested.")
-    }
-
-    const cachedStr = String(cachedHash)
+    const cachedStr = String(cachedHash || "")
     const providedHash = hashOtp(`reset:${email}`, otp)
-    if (
-        cachedStr.length !== providedHash.length ||
-        !crypto.timingSafeEqual(Buffer.from(cachedStr, "utf8"), Buffer.from(providedHash, "utf8"))
-    ) {
-        const nextAttempts = attempts + 1
-        if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+    const isMatch =
+        Boolean(cachedHash) &&
+        cachedStr.length === providedHash.length &&
+        crypto.timingSafeEqual(Buffer.from(cachedStr, "utf8"), Buffer.from(providedHash, "utf8"))
+
+    if (!isMatch) {
+        if (attemptNum >= MAX_OTP_ATTEMPTS) {
             await Promise.all([deleteCache(otpKey), deleteCache(attemptKey)])
             throw new ApiError(429, "Too many failed OTP attempts. Please request a new password reset OTP.")
         }
-        await setCache(attemptKey, String(nextAttempts), RESET_OTP_TTL_SECONDS)
-        throw new ApiError(400, `Invalid OTP. ${MAX_OTP_ATTEMPTS - nextAttempts} attempt(s) remaining.`)
+        throw new ApiError(400, `Invalid or expired OTP. ${MAX_OTP_ATTEMPTS - attemptNum} attempt(s) remaining.`)
     }
 
     const user = await User.findOne({ email }).select("+password")
     if (!user) {
-        throw new ApiError(404, "User account not found")
+        throw new ApiError(400, "Invalid or expired OTP.")
     }
 
+    const revokedAt = new Date()
     user.password = password
     user.resetPasswordToken = undefined
     user.resetPasswordExpiry = undefined
-    user.tokensValidAfter = new Date()
+    user.tokensValidAfter = revokedAt
     user.refreshToken = undefined
     await user.save({ validateBeforeSave: false })
-    await invalidateAuthUserCache(user._id)
+    await invalidateAuthUserCache(user._id, revokedAt.getTime())
 
     await Promise.all([
         deleteCache(otpKey),
@@ -769,9 +810,13 @@ export const resetPasswordWithOtp = asyncHandler(async (req, res) => {
         deleteCache(`reset_otp_cooldown:${email}`)
     ])
 
-    return res.status(200).json(
-        new ApiResponse(200, {}, "Password reset successfully! You can now sign in with your new password.")
-    )
+    const clearOpts = buildCookieOptions(req)
+    return res
+        .status(200)
+        .clearCookie("accessToken", clearOpts)
+        .clearCookie("token", clearOpts)
+        .clearCookie("refreshToken", clearOpts)
+        .json(new ApiResponse(200, {}, "Password reset successfully! You can now sign in with your new password."))
 })
 
 export const resetPassword = asyncHandler(async (req, res) => {
@@ -799,17 +844,22 @@ export const resetPassword = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Token is invalid or has expired")
     }
 
+    const revokedAt = new Date()
     user.password = password
     user.resetPasswordToken = undefined
     user.resetPasswordExpiry = undefined
-    user.tokensValidAfter = new Date()
+    user.tokensValidAfter = revokedAt
     user.refreshToken = undefined
     await user.save({ validateBeforeSave: false })
-    await invalidateAuthUserCache(user._id)
+    await invalidateAuthUserCache(user._id, revokedAt.getTime())
 
-    return res.status(200).json(
-        new ApiResponse(200, {}, "Password has been reset successfully")
-    )
+    const clearOpts = buildCookieOptions(req)
+    return res
+        .status(200)
+        .clearCookie("accessToken", clearOpts)
+        .clearCookie("token", clearOpts)
+        .clearCookie("refreshToken", clearOpts)
+        .json(new ApiResponse(200, {}, "Password has been reset successfully"))
 })
 
 export const onboardCoordinator = asyncHandler(async (req, res) => {
@@ -834,16 +884,35 @@ export const onboardCoordinator = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invitation has expired")
     }
 
-    if (coordinatorInvite.attempts >= 5) {
-        coordinatorInvite.invitationStatus = "revoked"
-        await coordinatorInvite.save()
+    const reservedInvite = await Coordinator.findOneAndUpdate(
+        {
+            _id: coordinatorInvite._id,
+            invitationStatus: "pending",
+            attempts: { $lt: 5 }
+        },
+        { $inc: { attempts: 1 } },
+        { new: true }
+    ).select("+invitationCode")
+
+    if (!reservedInvite) {
+        await Coordinator.updateOne({ _id: coordinatorInvite._id }, { $set: { invitationStatus: "revoked" } })
         throw new ApiError(403, "Maximum verification attempts exceeded. Invitation revoked.")
     }
 
     const hashedInputCode = hashToken(invitationCode)
-    if (coordinatorInvite.invitationCode !== hashedInputCode && coordinatorInvite.invitationCode !== invitationCode) {
-        coordinatorInvite.attempts += 1
-        await coordinatorInvite.save()
+    const safeEqualStr = (a, b) => {
+        const bufA = Buffer.from(String(a || ""), "utf8")
+        const bufB = Buffer.from(String(b || ""), "utf8")
+        return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB)
+    }
+    // Only accept SHA-256 hash comparison; never accept raw stored hash directly
+    const isCodeMatch = safeEqualStr(reservedInvite.invitationCode, hashedInputCode)
+
+    if (!isCodeMatch) {
+        if (reservedInvite.attempts >= 5) {
+            await Coordinator.updateOne({ _id: reservedInvite._id }, { $set: { invitationStatus: "revoked" } })
+            throw new ApiError(403, "Maximum verification attempts exceeded. Invitation revoked.")
+        }
         throw new ApiError(400, "Invalid invitation code")
     }
 
@@ -879,7 +948,7 @@ export const createPrivilegedUser = asyncHandler(async (req, res) => {
         $or: [{ email }, { phonenumber }]
     })
     if (existingUser) {
-        throw new ApiError(409, "User with this email or phone number already exists.")
+        throw new ApiError(409, "Unable to complete registration with the provided details.")
     }
 
     const created = await User.create({

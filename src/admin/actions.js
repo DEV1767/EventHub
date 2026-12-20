@@ -73,6 +73,31 @@ export const ACTIONS = Object.freeze({
         requiresOtp: true,
         describe: (target) => `Clear all request logs (${target?.includePinned ? "including pinned" : "excluding pinned"})`
     },
+    "logs.purgeDb": {
+        key: "logs.purgeDb",
+        requiresOtp: true,
+        describe: (target) => `Purge logs database (${formatTargetLabel(target)})`
+    },
+    "user.subscription": {
+        key: "user.subscription",
+        requiresOtp: true,
+        describe: (target) => `Update subscription for ${formatTargetLabel(target)}`
+    },
+    "user.wallet": {
+        key: "user.wallet",
+        requiresOtp: true,
+        describe: (target) => `Adjust wallet balance for ${formatTargetLabel(target)}`
+    },
+    "event.subscription": {
+        key: "event.subscription",
+        requiresOtp: true,
+        describe: (target) => `Update subscription for ${formatTargetLabel(target)}`
+    },
+    "ops.billing.update": {
+        key: "ops.billing.update",
+        requiresOtp: true,
+        describe: (target) => `Update platform billing config (${formatTargetLabel(target)})`
+    },
     "selftest.dangerous": {
         key: "selftest.dangerous",
         requiresOtp: true,
@@ -87,22 +112,22 @@ export const ACTIONS = Object.freeze({
     },
     "user.suspend": {
         key: "user.suspend",
-        requiresOtp: false,
+        requiresOtp: true,
         describe: (target) => `Suspend ${formatTargetLabel(target)}`
     },
     "user.restrict": {
         key: "user.restrict",
-        requiresOtp: false,
+        requiresOtp: true,
         describe: (target) => `Restrict ${formatTargetLabel(target)}`
     },
     "user.unsuspend": {
         key: "user.unsuspend",
-        requiresOtp: false,
+        requiresOtp: true,
         describe: (target) => `Unsuspend ${formatTargetLabel(target)}`
     },
     "user.forceLogout": {
         key: "user.forceLogout",
-        requiresOtp: false,
+        requiresOtp: true,
         describe: (target) => `Force logout ${formatTargetLabel(target)}`
     },
     "ip.unblock": {
@@ -112,7 +137,7 @@ export const ACTIONS = Object.freeze({
     },
     "log.deleteOne": {
         key: "log.deleteOne",
-        requiresOtp: false,
+        requiresOtp: true,
         describe: (target) => `Delete single request log ${formatTargetLabel(target)}`
     },
     "log.pin": {
@@ -142,7 +167,7 @@ export const ACTIONS = Object.freeze({
     },
     "switch.toggle": {
         key: "switch.toggle",
-        requiresOtp: false,
+        requiresOtp: true,
         describe: (target) => `Toggle system switch ${formatTargetLabel(target)}`
     },
     "record.update": {
@@ -152,7 +177,7 @@ export const ACTIONS = Object.freeze({
     },
     "record.restore": {
         key: "record.restore",
-        requiresOtp: false,
+        requiresOtp: true,
         describe: (target) => `Restore soft-deleted ${formatTargetLabel(target)}`
     },
     "event.recount": {
@@ -167,7 +192,7 @@ export const ACTIONS = Object.freeze({
     },
     "registration.confirmStuck": {
         key: "registration.confirmStuck",
-        requiresOtp: false,
+        requiresOtp: true,
         describe: (target) => `Confirm stuck registration ${formatTargetLabel(target)}`
     },
     "whitelist.add": {

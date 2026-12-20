@@ -7,20 +7,26 @@ import asyncHandler from "../utils/asyncHandler.js"
 
 const BLOCK_USER_PREFIX = "block:user:"
 const AUTH_USER_PREFIX = "auth:user:"
+const AUTH_REVOKED_PREFIX = "auth:revoked:"
 
 const getAuthUserCacheTtlSec = () => {
     const parsed = Number(process.env.AUTH_USER_CACHE_TTL_SEC)
     return Number.isFinite(parsed) && parsed >= 10 ? Math.floor(parsed) : 60
 }
 
-export const invalidateAuthUserCache = async (userId) => {
+export const invalidateAuthUserCache = async (userId, revokedAtMs = Date.now()) => {
     if (!userId) return
     try {
+        await ConnectRedis()
         if (redisClient.isOpen) {
-            await redisClient.del(`${AUTH_USER_PREFIX}${userId}`)
+            const markerTtl = Math.max(120, getAuthUserCacheTtlSec() * 2)
+            await Promise.all([
+                redisClient.del(`${AUTH_USER_PREFIX}${userId}`),
+                redisClient.set(`${AUTH_REVOKED_PREFIX}${userId}`, String(revokedAtMs), { EX: markerTtl })
+            ])
         }
     } catch {
-        // Non-fatal cache invalidation
+        // DB tokensValidAfter remains authoritative when Redis is unreachable
     }
 }
 
@@ -57,27 +63,29 @@ export const verifyJWT = asyncHandler(async (req, res, next) => {
 
     let decodeToken
     try {
-        decodeToken = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET)
+        decodeToken = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET, { algorithms: ["HS256"] })
     } catch (error) {
         throw new ApiError(401, "Invalid or expired access token")
     }
 
     const userId = decodeToken?._id ? String(decodeToken._id) : ""
-    if (!userId) {
+    if (!userId || decodeToken?.typ === "refresh") {
         throw new ApiError(401, "Invalid or inactive user session")
     }
 
     let user = null
     let redisBlock = null
+    let redisRevokedMs = 0
     let redisAvailable = false
 
     try {
         await ConnectRedis()
         if (redisClient.isOpen) {
             redisAvailable = true
-            const [rawUser, rawBlock] = await redisClient.mGet([
+            const [rawUser, rawBlock, rawRevoked] = await redisClient.mGet([
                 `${AUTH_USER_PREFIX}${userId}`,
-                `${BLOCK_USER_PREFIX}${userId}`
+                `${BLOCK_USER_PREFIX}${userId}`,
+                `${AUTH_REVOKED_PREFIX}${userId}`
             ])
             if (rawUser) {
                 try {
@@ -96,10 +104,24 @@ export const verifyJWT = asyncHandler(async (req, res, next) => {
                     redisBlock = { status: rawBlock, ref: "" }
                 }
             }
+            if (rawRevoked) {
+                const parsedRevoked = Number(rawRevoked)
+                if (Number.isFinite(parsedRevoked)) {
+                    redisRevokedMs = parsedRevoked
+                }
+            }
         }
     } catch (redisErr) {
         redisAvailable = false
         console.error("[auth] Redis auth/block check failed:", redisErr?.message)
+    }
+
+    const tokenIssuedMs = typeof decodeToken?.iatMs === "number"
+        ? decodeToken.iatMs
+        : (typeof decodeToken?.iat === "number" ? decodeToken.iat * 1000 : 0)
+
+    if (redisRevokedMs > 0 && tokenIssuedMs <= redisRevokedMs) {
+        throw new ApiError(401, "Session has been invalidated. Please log in again.")
     }
 
     if (!user) {
@@ -107,16 +129,17 @@ export const verifyJWT = asyncHandler(async (req, res, next) => {
         if (!user) {
             throw new ApiError(401, "Invalid or inactive user session")
         }
-        if (redisAvailable && redisClient.isOpen) {
+        // Never repopulate stale cache if a revocation marker exists for this user
+        if (redisAvailable && redisClient.isOpen && redisRevokedMs === 0) {
             redisClient
                 .set(`${AUTH_USER_PREFIX}${userId}`, JSON.stringify(user), { EX: getAuthUserCacheTtlSec() })
                 .catch(() => {})
         }
     }
 
-    if (user.tokensValidAfter && decodeToken?.iat) {
-        const validAfterSec = Math.floor(new Date(user.tokensValidAfter).getTime() / 1000)
-        if (Number.isFinite(validAfterSec) && decodeToken.iat < validAfterSec) {
+    if (user.tokensValidAfter) {
+        const validAfterMs = new Date(user.tokensValidAfter).getTime()
+        if (Number.isFinite(validAfterMs) && tokenIssuedMs <= validAfterMs) {
             throw new ApiError(401, "Session has been invalidated. Please log in again.")
         }
     }
@@ -203,30 +226,90 @@ export const blockRestrictedIfLoggedIn = async (req, res, next) => {
         if (!token || token === "undefined" || token === "null") {
             return next()
         }
-        const decoded = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET)
-        if (!decoded?._id) return next()
+        const decoded = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET, { algorithms: ["HS256"] })
+        if (!decoded?._id || decoded?.typ === "refresh") return next()
 
-        req.optionalUser = {
-            _id: String(decoded._id),
-            role: decoded.role || "student"
-        }
+        const userId = String(decoded._id)
+        const tokenIssuedMs = typeof decoded?.iatMs === "number"
+            ? decoded.iatMs
+            : (typeof decoded?.iat === "number" ? decoded.iat * 1000 : 0)
 
-        await ConnectRedis()
-        if (redisClient.isOpen) {
-            const raw = await redisClient.get(`${BLOCK_USER_PREFIX}${decoded._id}`)
-            if (raw) {
-                let parsed
-                try { parsed = JSON.parse(raw) } catch { parsed = { status: raw } }
-                if (parsed.status === "suspended") {
-                    return next(new ApiError(403, "Account suspended", [], "", { code: "ACCOUNT_SUSPENDED", ref: parsed.ref || "" }))
+        let user = null
+        let redisBlock = null
+        let redisRevokedMs = 0
+        let redisAvailable = false
+
+        try {
+            await ConnectRedis()
+            if (redisClient.isOpen) {
+                redisAvailable = true
+                const [rawUser, rawBlock, rawRevoked] = await redisClient.mGet([
+                    `${AUTH_USER_PREFIX}${userId}`,
+                    `${BLOCK_USER_PREFIX}${userId}`,
+                    `${AUTH_REVOKED_PREFIX}${userId}`
+                ])
+                if (rawUser) {
+                    try {
+                        const parsed = JSON.parse(rawUser)
+                        if (parsed && parsed._id) user = parsed
+                    } catch {
+                        user = null
+                    }
                 }
-                if (parsed.status === "restricted" && (!parsed.until || Date.now() <= new Date(parsed.until).getTime())) {
-                    return next(new ApiError(403, "Account restricted", [], "", { code: "ACCOUNT_RESTRICTED", ref: parsed.ref || "" }))
+                if (rawBlock) {
+                    try { redisBlock = JSON.parse(rawBlock) } catch { redisBlock = { status: rawBlock } }
+                }
+                if (rawRevoked) {
+                    const parsedRevoked = Number(rawRevoked)
+                    if (Number.isFinite(parsedRevoked)) redisRevokedMs = parsedRevoked
                 }
             }
+        } catch {
+            redisAvailable = false
+        }
+
+        if (redisRevokedMs > 0 && tokenIssuedMs <= redisRevokedMs) {
+            return next()
+        }
+
+        if (!user) {
+            user = await User.findById(userId)
+                .select("role collegename status accountStatus statusUntil statusRef tokensValidAfter")
+                .lean()
+                .catch(() => null)
+        }
+        if (!user) return next()
+
+        if (user.tokensValidAfter) {
+            const validAfterMs = new Date(user.tokensValidAfter).getTime()
+            if (Number.isFinite(validAfterMs) && tokenIssuedMs <= validAfterMs) {
+                return next()
+            }
+        }
+
+        if (redisAvailable && redisBlock) {
+            if (redisBlock.status === "suspended") {
+                return next(new ApiError(403, "Account suspended", [], "", { code: "ACCOUNT_SUSPENDED", ref: redisBlock.ref || "" }))
+            }
+            if (redisBlock.status === "restricted" && (!redisBlock.until || Date.now() <= new Date(redisBlock.until).getTime())) {
+                return next(new ApiError(403, "Account restricted", [], "", { code: "ACCOUNT_RESTRICTED", ref: redisBlock.ref || "" }))
+            }
+        } else if (!redisAvailable) {
+            if (user.status === "suspended" || user.accountStatus === "suspended") {
+                return next(new ApiError(403, "Account suspended", [], "", { code: "ACCOUNT_SUSPENDED", ref: user.statusRef || "" }))
+            }
+            if (user.status === "restricted" && (!user.statusUntil || Date.now() <= new Date(user.statusUntil).getTime())) {
+                return next(new ApiError(403, "Account restricted", [], "", { code: "ACCOUNT_RESTRICTED", ref: user.statusRef || "" }))
+            }
+        }
+
+        req.optionalUser = {
+            _id: userId,
+            role: user.role || decoded.role || "student",
+            collegename: user.collegename || ""
         }
     } catch {
-        // Fail open for unauthenticated/invalid optional tokens on public endpoints
+        // Invalid/expired optional tokens remain anonymous on public endpoints
     }
     return next()
 }

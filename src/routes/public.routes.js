@@ -16,19 +16,20 @@ router.post("/inquiries", inquiryRateLimiter, submitPublicInquiryHandler)
 router.post("/bookings", inquiryRateLimiter, submitPublicInquiryHandler)
 router.post("/book-call", inquiryRateLimiter, submitPublicInquiryHandler)
 router.post("/issues", blockRestrictedIfLoggedIn, inquiryRateLimiter, uploadImage.single("screenshot"), submitIssueReport)
-router.post("/issues/auto", blockRestrictedIfLoggedIn, apiRateLimiter, submitAutoErrorReport)
+router.post("/issues/auto", blockRestrictedIfLoggedIn, inquiryRateLimiter, submitAutoErrorReport)
 
 router.get("/qr-pass.png", apiRateLimiter, async (req, res, next) => {
     try {
-        const { tid, reg, eid, sig } = req.query || {}
+        const { tid, reg, eid, exp, sig } = req.query || {}
         const verification = verifyQrPayload({
             tid: String(tid || ""),
             reg: String(reg || ""),
             eid: String(eid || ""),
+            exp: exp !== undefined ? Number(exp) : undefined,
             sig: String(sig || "")
         })
         if (!verification.isValid) {
-            return res.status(403).json({ success: false, message: "Invalid QR pass signature" })
+            return res.status(403).json({ success: false, message: "Invalid or expired QR pass signature" })
         }
         const pngBuffer = await QRCode.toBuffer(JSON.stringify(verification.data), {
             type: "png",
@@ -38,7 +39,7 @@ router.get("/qr-pass.png", apiRateLimiter, async (req, res, next) => {
             color: { dark: "#000000", light: "#ffffff" }
         })
         res.setHeader("Content-Type", "image/png")
-        res.setHeader("Cache-Control", "public, max-age=31536000, immutable")
+        res.setHeader("Cache-Control", "public, max-age=300")
         return res.status(200).send(pngBuffer)
     } catch (err) {
         return next(new ApiError(500, "Failed to render QR pass"))

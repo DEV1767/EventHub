@@ -21,6 +21,7 @@ import { generateRegistrationQR } from "../utils/qr.js"
 import { deleteCache, deleteCachePattern, setCache } from "../utils/redis.helpers.js"
 import { deletFromCloudinary } from "../utils/cloudinary.js"
 import { invalidateEventRagCache } from "../services/nodeRagService.js"
+import { invalidateAuthUserCache } from "../middlewares/auth.middleware.js"
 import crypto from "crypto"
 import {
     clearUserCache,
@@ -42,10 +43,10 @@ const MODEL_MAP = {
 }
 
 const FINANCIAL_FIELDS_BY_TYPE = {
-    events: new Set(["registrationFee", "budget"]),
+    events: new Set(["registrationFee", "budget", "freeTeamLimit", "unlockedTeamQuota", "isSubscriptionFree", "commissionRatePercent"]),
     registrations: new Set(["paymentStatus", "registrationStatus", "amountPaid", "transactionId", "paymentMethod", "finalPayment"]),
     expenses: new Set(["approvalStatus", "approvedAmount", "requestedAmount", "paymentStatus", "settlementTransactionId"]),
-    users: new Set([])
+    users: new Set(["isVerified"])
 }
 
 const PATCH_SCHEMAS = {
@@ -495,6 +496,7 @@ export const softDeleteAdminRecord = asyncHandler(async (req, res) => {
                 doc.statusChangedAt = new Date()
                 doc.statusRef = ref
                 doc.refreshToken = undefined
+                doc.tokensValidAfter = new Date()
             }
 
             await doc.save({ validateBeforeSave: false })
@@ -736,6 +738,7 @@ export const executeBulkAdminAction = asyncHandler(async (req, res) => {
                             doc.status = "suspended"
                             doc.accountStatus = "suspended"
                             doc.refreshToken = undefined
+                            doc.tokensValidAfter = new Date()
                             doc.statusRef = doc.statusRef || generateStatusRef("BLK")
                             await setUserBlockInRedis({ userId: id, status: "suspended", ref: doc.statusRef })
                         }
@@ -753,6 +756,7 @@ export const executeBulkAdminAction = asyncHandler(async (req, res) => {
                         doc.statusReason = reason || "Bulk suspended"
                         doc.statusRef = ref
                         doc.refreshToken = undefined
+                        doc.tokensValidAfter = new Date()
                         await doc.save({ validateBeforeSave: false })
                         await setUserBlockInRedis({ userId: id, status: "suspended", ref })
                     } else if (operation === "unsuspend" && typeKey === "users") {
@@ -861,6 +865,8 @@ export const forceLogoutUser = asyncHandler(async (req, res) => {
                 { new: true }
             ).lean()
             if (!updated) throw new ApiError(404, "User not found")
+            await invalidateAuthUserCache(id)
+            await clearUserCache(id)
             return { forcedLogout: true, id }
         },
         getAfter: async (r) => r
@@ -906,7 +912,10 @@ export const triggerUserPasswordReset = asyncHandler(async (req, res) => {
     const resetToken = user.generateTemporaryToken()
     await user.save({ validateBeforeSave: false })
 
-    const frontendBase = (process.env.FRONTEND_URL || process.env.CORS_ORIGIN || "http://localhost:5173").replace(/\/$/, "")
+    const frontendBase = String(process.env.FRONTEND_URL || process.env.CORS_ORIGIN || "http://localhost:5173")
+        .split(",")[0]
+        .trim()
+        .replace(/\/$/, "")
     const resetUrl = `${frontendBase}/reset-password/${resetToken}`
 
     const emailRes = await sendDirectEmail({

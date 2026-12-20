@@ -19,7 +19,7 @@ import {
     uploadEventDocument,
     syncEventToAi
 } from "../controllers/event.controllers.js"
-import { verifyJWT, authorizeRoles, blockRestricted } from "../middlewares/auth.middleware.js";
+import { verifyJWT, authorizeRoles, blockRestricted, blockRestrictedIfLoggedIn } from "../middlewares/auth.middleware.js";
 import { upload, uploadPdf } from "../middlewares/multer.middlewares.js"
 import { uploadRateLimiter, aiOpsRateLimiter, analyticsRateLimiter, authRateLimiter } from "../middlewares/rateLimiter.middlewares.js";
 import { checkUploadSwitch } from "../middlewares/opsGuards.middleware.js";
@@ -38,7 +38,7 @@ router.route("/")
     .post(verifyJWT, blockRestricted, checkUploadSwitch, authorizeRoles("faculty", "admin"), uploadRateLimiter, eventUploadFields, createEvent)
 
 router.route("/:id")
-    .get(getEventById)
+    .get(blockRestrictedIfLoggedIn, getEventById)
     .put(verifyJWT, blockRestricted, authorizeRoles("faculty", "admin"), checkUploadSwitch, uploadRateLimiter, eventUploadFields, updateEvent)
     .delete(verifyJWT, blockRestricted, authorizeRoles("faculty", "admin"), deleteEvent)
 
@@ -65,7 +65,7 @@ router.route("/:id/coordinators/:coordinatorId/permissions")
     .patch(verifyJWT, blockRestricted, authRateLimiter, updateCoordinatorPermissions)
 
 router.route("/:id/mentors")
-    .get(getEventMentors)
+    .get(blockRestrictedIfLoggedIn, getEventMentors)
     .post(verifyJWT, blockRestricted, authRateLimiter, assignMentor)
 
 router.route("/:id/mentors/:mentorId")
@@ -75,6 +75,6 @@ router.route("/:id/ai-documents")
     .post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadPdf.single("document"), uploadEventDocument)
 
 router.route("/:id/ai-sync")
-    .post(verifyJWT, aiOpsRateLimiter, syncEventToAi)
+    .post(verifyJWT, blockRestricted, aiOpsRateLimiter, syncEventToAi)
 
 export default router;

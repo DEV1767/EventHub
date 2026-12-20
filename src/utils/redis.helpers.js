@@ -79,6 +79,34 @@ export const checkCacheExists = async (key) => {
     }
 }
 
+export const incrCache = async (key, ttlInSeconds = null) => {
+    try {
+        await ensureConnection()
+        const count = await redisClient.incr(key)
+        if (count === 1 && ttlInSeconds) {
+            await redisClient.expire(key, ttlInSeconds)
+        }
+        return count
+    } catch (error) {
+        console.error(`Redis incrCache failed for key [${key}]:`, error.message)
+        return null
+    }
+}
+
+export const setCacheNx = async (key, value, ttlInSeconds = null) => {
+    try {
+        await ensureConnection()
+        const stringValue = typeof value === "object" ? JSON.stringify(value) : String(value)
+        const opts = { NX: true }
+        if (ttlInSeconds) opts.EX = ttlInSeconds
+        const result = await redisClient.set(key, stringValue, opts)
+        return result === "OK"
+    } catch (error) {
+        console.error(`Redis setCacheNx failed for key [${key}]:`, error.message)
+        return false
+    }
+}
+
 export default {
     setCache,
     getCache,

@@ -11,6 +11,41 @@ import asyncHandler from "../utils/asyncHandler.js"
 import { flushLogBuffer } from "../services/logFlush.service.js"
 import { recordEmailDelivery, resolveNotificationRecipient } from "../services/emailLog.service.js"
 import { buildHallPassAttachments } from "../services/hallPassEmail.service.js"
+import redisClient, { ConnectRedis } from "../config/redis.js"
+
+const QSTASH_DEDUP_TTL_SEC = 86400
+
+const acquireQStashLock = async (messageId, scope = "notif") => {
+    // Fail closed: require message ID and live Redis dedup store to prevent replay
+    if (!messageId || typeof messageId !== "string" || !messageId.trim()) {
+        throw new ApiError(400, "Missing QStash message ID header")
+    }
+    try {
+        await ConnectRedis()
+        if (!redisClient.isOpen) {
+            throw new ApiError(503, "Webhook deduplication store temporarily unavailable")
+        }
+        const res = await redisClient.set(`qstash:dedup:${scope}:${messageId.trim()}`, "1", {
+            NX: true,
+            EX: QSTASH_DEDUP_TTL_SEC
+        })
+        return res === "OK"
+    } catch (err) {
+        if (err instanceof ApiError) throw err
+        throw new ApiError(503, "Webhook deduplication store temporarily unavailable")
+    }
+}
+
+const releaseQStashLock = async (messageId, scope = "notif") => {
+    if (!messageId) return
+    try {
+        if (redisClient.isOpen) {
+            await redisClient.del(`qstash:dedup:${scope}:${messageId}`)
+        }
+    } catch {
+        // Non-fatal
+    }
+}
 
 const verifyQStashRequest = async (req) => {
     const signature = req.headers["upstash-signature"]
@@ -56,6 +91,16 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
     const retryCount = Math.max(0, parseInt(req.headers["upstash-retried"] || "0", 10) || 0)
     const qstashMessageId = String(req.headers["upstash-message-id"] || "")
     const recipient = resolveNotificationRecipient(payload)
+
+    const acquired = await acquireQStashLock(qstashMessageId, "notif")
+    if (!acquired) {
+        return res.status(200).json(
+            new ApiResponse(200, { duplicate: true }, "Duplicate QStash webhook ignored")
+        )
+    }
+
+    let emailDispatched = false
+    try {
 
     let mailResult = { success: true }
     let handledEmail = true
@@ -164,21 +209,44 @@ export const handleQStashNotification = asyncHandler(async (req, res) => {
         })
     }
 
+    if (handledEmail && mailResult?.success !== false) {
+        emailDispatched = true
+    }
+
     if (mailResult && mailResult.success === false) {
+        await releaseQStashLock(qstashMessageId, "notif")
         throw new ApiError(502, mailResult.error || "Email delivery failed inside webhook")
     }
 
     return res.status(200).json(
         new ApiResponse(200, {}, "Webhook processed successfully")
     )
+    } catch (err) {
+        if (!emailDispatched) {
+            await releaseQStashLock(qstashMessageId, "notif")
+        }
+        throw err
+    }
 })
 
 export const handleLogFlushWebhook = asyncHandler(async (req, res) => {
     await verifyQStashRequest(req)
 
-    const result = await flushLogBuffer()
+    const qstashMessageId = String(req.headers["upstash-message-id"] || "")
+    const acquired = await acquireQStashLock(qstashMessageId, "logflush")
+    if (!acquired) {
+        return res.status(200).json(
+            new ApiResponse(200, { duplicate: true }, "Duplicate QStash log flush ignored")
+        )
+    }
 
-    return res.status(200).json(
-        new ApiResponse(200, result, "Log buffer flush completed")
-    )
+    try {
+        const result = await flushLogBuffer()
+        return res.status(200).json(
+            new ApiResponse(200, result, "Log buffer flush completed")
+        )
+    } catch (err) {
+        await releaseQStashLock(qstashMessageId, "logflush")
+        throw err
+    }
 })
