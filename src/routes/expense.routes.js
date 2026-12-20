@@ -40,7 +40,7 @@ router.route("/:expenseId/ocr")
     .patch(verifyInternalSignatureOrAdmin, updateExpenseOcrData)
 
 router.route("/:expenseId/run-ocr")
-    .post(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, runExpenseOcrNow)
+    .post(verifyJWT, blockRestricted, authorizeRoles("admin"), paymentRateLimiter, runExpenseOcrNow)
 
 router.route("/:expenseId/settlement-bank")
     .get(verifyJWT, getExpenseSettlementBankDetails)

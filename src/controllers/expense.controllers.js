@@ -155,9 +155,21 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
                     requestedAmount: expense.requestedAmount
                 }
             }))
+        } else {
+            // Fallback: run OCR automatically in background without blocking the upload response
+            setImmediate(() => {
+                processExpenseOcrRecord(expense._id).catch((err) => {
+                    console.error("Background auto-OCR failed:", err?.message || err)
+                })
+            })
         }
     } catch (queueErr) {
-        console.error("OCR queue dispatch skipped:", queueErr?.message)
+        console.error("OCR queue dispatch failed, falling back to direct background OCR:", queueErr?.message)
+        setImmediate(() => {
+            processExpenseOcrRecord(expense._id).catch((err) => {
+                console.error("Background auto-OCR failed:", err?.message || err)
+            })
+        })
     }
 
     await Promise.all([
@@ -663,31 +675,24 @@ export const getExpenseSettlementBankDetails = asyncHandler(async (req, res) => 
     )
 })
 
-export const runExpenseOcrNow = asyncHandler(async (req, res) => {
-    const { expenseId } = req.params
-    if (!mongoose.isValidObjectId(expenseId)) {
-        throw new ApiError(400, "Invalid expense ID")
+export const processExpenseOcrRecord = async (expenseId, { force = false } = {}) => {
+    const baseFilter = {
+        _id: expenseId,
+        isDeleted: { $ne: true },
+        "bill.url": { $exists: true, $nin: ["", null] }
     }
+    const filter = force
+        ? baseFilter
+        : { ...baseFilter, aiProcessingStatus: { $in: ["pending", "failed"] } }
 
-    const expense = await Expense.findById(expenseId)
-    if (!expense || expense.isDeleted) {
-        throw new ApiError(404, "Expense claim not found")
+    const expense = await Expense.findOneAndUpdate(
+        filter,
+        { $set: { aiProcessingStatus: "processing" } },
+        { new: true }
+    )
+    if (!expense) {
+        return null
     }
-
-    const isAdmin = req.user.role === "admin"
-    const isAssignedOrganiser =
-        ["organiser", "admin"].includes(req.user.role) &&
-        expense.organiserId?.toString() === req.user._id.toString()
-    if (!isAdmin && !isAssignedOrganiser) {
-        throw new ApiError(403, "Only the assigned organiser or admin can run OCR on this expense")
-    }
-
-    if (!expense.bill?.url) {
-        throw new ApiError(400, "No bill document attached to this expense claim")
-    }
-
-    expense.aiProcessingStatus = "processing"
-    await expense.save()
 
     try {
         const result = await analyzeBillCorrectness({
@@ -755,13 +760,43 @@ export const runExpenseOcrNow = asyncHandler(async (req, res) => {
             extractedText: result.extracted_text || ""
         }
         await expense.save()
-
-        return res.status(200).json(
-            new ApiResponse(200, expense, "Bill correctness OCR completed")
-        )
+        return expense
     } catch (err) {
         expense.aiProcessingStatus = "failed"
         await expense.save().catch(() => {})
+        throw err
+    }
+}
+
+export const runExpenseOcrNow = asyncHandler(async (req, res) => {
+    const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
+
+    const existing = await Expense.findById(expenseId)
+    if (!existing || existing.isDeleted) {
+        throw new ApiError(404, "Expense claim not found")
+    }
+
+    const isAdmin = req.user.role === "admin"
+    const isAssignedOrganiser =
+        ["organiser", "admin"].includes(req.user.role) &&
+        existing.organiserId?.toString() === req.user._id.toString()
+    if (!isAdmin && !isAssignedOrganiser) {
+        throw new ApiError(403, "Only the assigned organiser or admin can run OCR on this expense")
+    }
+
+    if (!existing.bill?.url) {
+        throw new ApiError(400, "No bill document attached to this expense claim")
+    }
+
+    try {
+        const updated = await processExpenseOcrRecord(existing._id, { force: true })
+        return res.status(200).json(
+            new ApiResponse(200, updated, "Bill correctness OCR completed")
+        )
+    } catch (err) {
         console.error("Manual expense OCR failed:", err?.message || err)
         throw new ApiError(502, "OCR service is currently unavailable or unable to read this bill. Please try again.")
     }
