@@ -12,6 +12,7 @@ import { findEventSafely } from "./ai.controllers.js"
 import { isSameCollege } from "../utils/accessControl.js"
 import { deleteCache, deleteCachePattern } from "../utils/redis.helpers.js"
 import { invalidateCollegeAnalyticsCaches } from "./analytics.controllers.js"
+import { analyzeBillCorrectness } from "../utils/aiClient.js"
 
 export const submitExpenseClaim = asyncHandler(async (req, res) => {
     const { eventId } = req.params
@@ -660,4 +661,108 @@ export const getExpenseSettlementBankDetails = asyncHandler(async (req, res) => 
             bankName: cb.bankName || ""
         }, "Coordinator settlement bank details retrieved")
     )
+})
+
+export const runExpenseOcrNow = asyncHandler(async (req, res) => {
+    const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
+
+    const expense = await Expense.findById(expenseId)
+    if (!expense || expense.isDeleted) {
+        throw new ApiError(404, "Expense claim not found")
+    }
+
+    const isAdmin = req.user.role === "admin"
+    const isAssignedOrganiser =
+        ["organiser", "admin"].includes(req.user.role) &&
+        expense.organiserId?.toString() === req.user._id.toString()
+    if (!isAdmin && !isAssignedOrganiser) {
+        throw new ApiError(403, "Only the assigned organiser or admin can run OCR on this expense")
+    }
+
+    if (!expense.bill?.url) {
+        throw new ApiError(400, "No bill document attached to this expense claim")
+    }
+
+    expense.aiProcessingStatus = "processing"
+    await expense.save()
+
+    try {
+        const result = await analyzeBillCorrectness({
+            billUrl: expense.bill.url,
+            eventId: expense.eventId,
+            expenseId: expense._id,
+            requestedAmount: expense.requestedAmount
+        })
+
+        const details = result.invoice_details || {}
+        expense.aiProcessingStatus = "completed"
+        expense.aiConfidence = Math.max(
+            0,
+            Math.min(1, Number(result.ai_confidence ?? ((result.correctness_score || 0) / 100)))
+        )
+        expense.invoiceDetails = {
+            vendorName: details.vendorName || "",
+            invoiceNumber: details.invoiceNumber || "",
+            invoiceDate: details.invoiceDate ? new Date(details.invoiceDate) : undefined,
+            items: Array.isArray(details.items) ? details.items : [],
+            subtotal: Number(details.subtotal) || 0,
+            gst: Number(details.gst) || 0,
+            totalAmount: Number(details.totalAmount) || 0,
+            currency: details.currency || "INR"
+        }
+        expense.billAnalysis = {
+            correctnessScore: Math.max(0, Math.min(100, Number(result.correctness_score) || 0)),
+            rawScore: Math.max(0, Math.min(100, Number(result.raw_score) || 0)),
+            penaltyPoints: Number(result.penalty_points) || 0,
+            confidenceLevel: result.confidence_level || "UNREADABLE",
+            summary: result.summary || "",
+            hasWarnings: Boolean(result.has_warnings),
+            checks: Array.isArray(result.checks)
+                ? result.checks.map((c) => ({
+                    key: c.key,
+                    label: c.label,
+                    points: c.points,
+                    maxPoints: c.max_points,
+                    status: c.status,
+                    detail: c.detail
+                }))
+                : [],
+            penalties: Array.isArray(result.penalties) ? result.penalties : [],
+            duplicateCheck: result.duplicate_check
+                ? {
+                    potentialDuplicate: Boolean(result.duplicate_check.potential_duplicate),
+                    matchPercentage: Number(result.duplicate_check.match_percentage) || 0,
+                    sharedBillId: result.duplicate_check.shared_bill_id || null,
+                    matchedExpenseId: result.duplicate_check.matched_expense_id || null,
+                    reason: result.duplicate_check.reason || ""
+                }
+                : undefined,
+            amountCheck: result.amount_check
+                ? {
+                    requestedAmount: Number(result.amount_check.requested_amount) || 0,
+                    extractedAmount: Number(result.amount_check.extracted_amount) || 0,
+                    discrepancy: Number(result.amount_check.discrepancy) || 0,
+                    matches: Boolean(result.amount_check.matches)
+                }
+                : undefined,
+            gstin: result.gstin || null,
+            phone: result.phone || null,
+            sourceType: result.source_type || "",
+            ocrTimeSeconds: Number(result.ocr_time_seconds) || 0,
+            extractedText: result.extracted_text || ""
+        }
+        await expense.save()
+
+        return res.status(200).json(
+            new ApiResponse(200, expense, "Bill correctness OCR completed")
+        )
+    } catch (err) {
+        expense.aiProcessingStatus = "failed"
+        await expense.save().catch(() => {})
+        console.error("Manual expense OCR failed:", err?.message || err)
+        throw new ApiError(502, "OCR service is currently unavailable or unable to read this bill. Please try again.")
+    }
 })

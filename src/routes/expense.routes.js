@@ -6,6 +6,7 @@ import {
     approveOrRejectExpense,
     settleExpensePayment,
     updateExpenseOcrData,
+    runExpenseOcrNow,
     getExpenseById,
     getExpenseSettlementBankDetails
 } from "../controllers/expense.controllers.js"
@@ -37,6 +38,9 @@ router.route("/:expenseId/settle")
 
 router.route("/:expenseId/ocr")
     .patch(verifyInternalSignatureOrAdmin, updateExpenseOcrData)
+
+router.route("/:expenseId/run-ocr")
+    .post(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, runExpenseOcrNow)
 
 router.route("/:expenseId/settlement-bank")
     .get(verifyJWT, getExpenseSettlementBankDetails)
