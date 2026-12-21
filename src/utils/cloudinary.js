@@ -41,7 +41,24 @@ export const deletFromCloudinary=async(publicId,resource_type="image")=>{
     }
 }
 
+export const getSignedCloudinaryDownloadUrl = ({ url = "", publicId = "", format = "pdf", attachment = true } = {}) => {
+    try {
+        if (!publicId) return url || null
+        const isRaw = /\/raw\/upload\//i.test(String(url || ""))
+        const resourceType = isRaw ? "raw" : "image"
+        const ext = isRaw ? "" : String(format || "pdf").replace(/^\./, "").toLowerCase()
+        return cloudinary.utils.private_download_url(publicId, ext, {
+            resource_type: resourceType,
+            type: "upload",
+            attachment: Boolean(attachment)
+        })
+    } catch {
+        return url || null
+    }
+}
+
 export default{
     uploadOnCloudinary,
-    deletFromCloudinary
+    deletFromCloudinary,
+    getSignedCloudinaryDownloadUrl
 }

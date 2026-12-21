@@ -12,6 +12,7 @@ import { blockRestrictedIfLoggedIn } from "../middlewares/auth.middleware.js"
 import { uploadImage } from "../middlewares/multer.middlewares.js"
 import { verifyQrPayload } from "../utils/qr.js"
 import { ApiError } from "../utils/apiHandler.js"
+import { getSignedCloudinaryDownloadUrl } from "../utils/cloudinary.js"
 
 const router = Router()
 
@@ -172,6 +173,65 @@ router.get("/event-preview/:eventId", apiRateLimiter, async (req, res, next) => 
         return res.status(200).send(html)
     } catch (err) {
         return next(err)
+    }
+})
+
+router.get("/events/:eventId/rulebook", apiRateLimiter, async (req, res, next) => {
+    try {
+        const { eventId } = req.params
+        if (!mongoose.isValidObjectId(eventId)) {
+            return next(new ApiError(400, "Invalid event ID"))
+        }
+
+        const event = await Event.findOne({
+            _id: eventId,
+            status: { $ne: "Deleted" },
+            isDeleted: { $ne: true }
+        }).select("title rulebookDocument").lean()
+
+        const doc = event?.rulebookDocument
+        if (!doc?.url) {
+            return next(new ApiError(404, "Rulebook PDF not found for this event"))
+        }
+
+        const rawName = String(doc.originalName || `${event.title || "event"}-rulebook.pdf`)
+            .replace(/[\r\n"\\/]+/g, "_")
+            .replace(/[^A-Za-z0-9._() -]/g, "_")
+            .trim()
+        const safeFilename = rawName.toLowerCase().endsWith(".pdf") ? rawName : `${rawName || "rulebook"}.pdf`
+
+        const isCloudinary = /^https?:\/\/res\.cloudinary\.com\//i.test(doc.url)
+        const fetchUrl = isCloudinary && doc.public_id
+            ? getSignedCloudinaryDownloadUrl({
+                url: doc.url,
+                publicId: doc.public_id,
+                format: "pdf",
+                attachment: true
+            })
+            : doc.url
+
+        const upstream = await fetch(fetchUrl, { method: "GET" })
+        if (!upstream.ok) {
+            return next(new ApiError(502, "Unable to retrieve rulebook PDF from storage"))
+        }
+
+        const contentLength = Number(upstream.headers.get("content-length") || 0)
+        if (contentLength > 10 * 1024 * 1024) {
+            return next(new ApiError(413, "Rulebook PDF exceeds download size limit"))
+        }
+
+        const pdfBuffer = Buffer.from(await upstream.arrayBuffer())
+        if (pdfBuffer.length > 10 * 1024 * 1024) {
+            return next(new ApiError(413, "Rulebook PDF exceeds download size limit"))
+        }
+
+        res.setHeader("Content-Type", "application/pdf")
+        res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`)
+        res.setHeader("X-Content-Type-Options", "nosniff")
+        res.setHeader("Cache-Control", "public, max-age=300")
+        return res.status(200).send(pdfBuffer)
+    } catch (err) {
+        return next(new ApiError(500, err?.message || "Failed to download rulebook PDF"))
     }
 })
 
