@@ -24,6 +24,7 @@ router.post("/issues", blockRestrictedIfLoggedIn, inquiryRateLimiter, uploadImag
 router.post("/issues/auto", blockRestrictedIfLoggedIn, inquiryRateLimiter, submitAutoErrorReport)
 
 const SITE_OG_BANNER_PATH = path.resolve("public/og-banner.jpg")
+const HOST_OG_BANNER_PATH = path.resolve("public/og-host-banner.jpg")
 
 const escapeHtml = (val = "") =>
     String(val)
@@ -96,6 +97,29 @@ router.get("/og-banner.jpg", (_req, res) => {
     res.setHeader("Content-Type", "image/jpeg")
     res.setHeader("Cache-Control", "public, max-age=86400")
     return res.sendFile(SITE_OG_BANNER_PATH)
+})
+
+router.get("/og-host-banner.jpg", (_req, res) => {
+    if (!fs.existsSync(HOST_OG_BANNER_PATH)) {
+        return res.status(404).end()
+    }
+    res.setHeader("Content-Type", "image/jpeg")
+    res.setHeader("Cache-Control", "public, max-age=86400")
+    return res.sendFile(HOST_OG_BANNER_PATH)
+})
+
+router.get("/host-preview", apiRateLimiter, (req, res) => {
+    const { frontendUrl, appUrl } = getBaseUrls(req)
+    const html = buildOgHtml({
+        title: "Host Your Campus Event | EventHub",
+        description: "Launch events at ₹0 upfront, collect fees straight into your UPI via Shareable QR, screen PPTs, automate student Q&A with AI, and verify gate & meal passes in seconds.",
+        imageUrl: `${appUrl}/api/v1/public/og-host-banner.jpg`,
+        pageUrl: `${frontendUrl}/host`,
+        redirectUrl: `${frontendUrl}/host`
+    })
+    res.setHeader("Content-Type", "text/html; charset=utf-8")
+    res.setHeader("Cache-Control", "public, max-age=300")
+    return res.status(200).send(html)
 })
 
 router.get("/site-preview", apiRateLimiter, (req, res) => {
