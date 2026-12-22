@@ -3,6 +3,7 @@ import {
     sendRegistrationOTP,
     verifyRegistrationOTP,
     registerUser,
+    registerOrganiser,
     loginUser,
     logoutUser,
     refreshAccessToken,
@@ -28,6 +29,7 @@ const router = Router()
 router.route("/send-otp").post(otpSendRateLimiter, sendRegistrationOTP)
 router.route("/verify-otp").post(authRateLimiter, verifyRegistrationOTP)
 router.route("/register").post(authRateLimiter, registerUser)
+router.route("/register-organiser").post(authRateLimiter, checkUploadSwitch, uploadRateLimiter, uploadImageOrPdf.single("idProof"), registerOrganiser)
 router.route("/login").post(loginRateLimiter, loginUser)
 router.route("/refresh-token").post(authRateLimiter, refreshAccessToken)
 router.route("/forgot-password").post(authRateLimiter, forgotPassword)

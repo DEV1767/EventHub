@@ -51,6 +51,11 @@ const Userschema = new mongoose.Schema({
         type: String,
         trim: true
     },
+    employeeId: {
+        type: String,
+        trim: true,
+        default: ""
+    },
     profilePicture: {
         url: {
             type: String,

@@ -25,6 +25,17 @@ export const RegisterUserSchema = joi.object({
     otp: joi.string().trim().length(6).pattern(/^[0-9]{6}$/).required()
 }).unknown(false)
 
+export const RegisterOrganiserSchema = joi.object({
+    name: joi.string().trim().min(2).max(50).required(),
+    email: joi.string().trim().lowercase().email().required(),
+    phonenumber: joi.string().trim().pattern(phoneRegex).required(),
+    collegename: joi.string().min(2).max(100).trim().lowercase().required(),
+    password: joi.string().trim().min(6).max(64).required(),
+    department: joi.string().trim().max(50).allow("").optional(),
+    employeeId: joi.string().trim().min(2).max(50).required(),
+    otp: joi.string().trim().length(6).pattern(/^[0-9]{6}$/).required()
+}).unknown(false)
+
 export const CreateStaffUserSchema = joi.object({
     name: joi.string().trim().min(2).max(50).required(),
     email: joi.string().trim().lowercase().email().required(),
@@ -204,6 +215,7 @@ export const createEventSchema = joi.object({
 
 export default {
     RegisterUserSchema,
+    RegisterOrganiserSchema,
     LoginUserSchema,
     UpdateUserProfileSchema,
     changePasswordSchema,

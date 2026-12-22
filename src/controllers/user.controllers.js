@@ -1,3 +1,4 @@
+import fs from "fs"
 import jwt from "jsonwebtoken"
 import crypto from "crypto"
 import User from "../models/user.models.js"
@@ -16,6 +17,7 @@ import {
      SendOtpSchema,
      VerifyOtpSchema,
      RegisterUserSchema,
+     RegisterOrganiserSchema,
      CreateStaffUserSchema,
      LoginUserSchema,
      UpdateUserProfileSchema,
@@ -935,6 +937,87 @@ export const onboardCoordinator = asyncHandler(async (req, res) => {
     return res.status(200).json(
         new ApiResponse(200, {}, "Coordinator onboarded and verified successfully")
     )
+})
+
+export const registerOrganiser = asyncHandler(async (req, res) => {
+    const uploadedPath = req.file?.path || ""
+    const cleanupTempFile = () => {
+        if (uploadedPath && fs.existsSync(uploadedPath)) {
+            fs.unlinkSync(uploadedPath)
+        }
+    }
+
+    try {
+        const { error, value } = RegisterOrganiserSchema.validate(req.body)
+        if (error) {
+            cleanupTempFile()
+            throw new ApiError(400, error.details[0].message)
+        }
+
+        if (!uploadedPath) {
+            throw new ApiError(400, "Valid Organiser ID proof (image or PDF) is required")
+        }
+
+        const { name, email, phonenumber, collegename, password, department, employeeId, otp } = value
+
+        // Verify email OTP (same flow as student signup)
+        const verifiedHash = await getCache(`otp_verified:${email}`)
+        if (verifiedHash) {
+            const providedHash = hashOtp(email, otp)
+            const cachedBuf = Buffer.from(String(verifiedHash), "utf8")
+            const providedBuf = Buffer.from(providedHash, "utf8")
+            const isMatch = cachedBuf.length === providedBuf.length && crypto.timingSafeEqual(cachedBuf, providedBuf)
+            if (!isMatch) {
+                await verifyStoredOtpOrThrow(email, otp)
+            }
+        } else {
+            await verifyStoredOtpOrThrow(email, otp)
+        }
+
+        const existingUser = await User.findOne({
+            $or: [{ email }, { phonenumber }]
+        })
+        if (existingUser) {
+            cleanupTempFile()
+            throw new ApiError(409, "Unable to complete registration with the provided details.")
+        }
+
+        const uploadedId = await uploadOnCloudinary(uploadedPath, "eventhub/organiser-ids")
+        if (!uploadedId?.url) {
+            cleanupTempFile()
+            throw new ApiError(502, "Failed to upload ID proof. Please try again.")
+        }
+
+        const created = await User.create({
+            name,
+            email,
+            phonenumber,
+            collegename,
+            password,
+            role: "organiser",
+            department: department || "",
+            employeeId: employeeId || "",
+            idCard: {
+                url: uploadedId.url,
+                public_id: uploadedId.public_id
+            },
+            isVerified: true
+        })
+
+        await Promise.all([
+            deleteCache(`otp:${email}`),
+            deleteCache(`otp_verified:${email}`),
+            deleteCache(`otp_attempts:${email}`)
+        ])
+
+        const safeUser = await User.findById(created._id).select("-password -refreshToken")
+        return res.status(201).json(
+            new ApiResponse(201, safeUser, "Organiser account created successfully. You can now sign in!")
+        )
+    } catch (err) {
+        cleanupTempFile()
+        throw err
+    }
 })
 
 export const createPrivilegedUser = asyncHandler(async (req, res) => {
