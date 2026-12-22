@@ -1108,12 +1108,22 @@ export const updateEvent = asyncHandler(async (req, res) => {
                     }))
                 : []
 
-            event.budget = {
-                totalAllocated,
-                totalSpent,
-                categories
+            // Guard against stale/public-serialized edit forms silently wiping an existing budget to 0
+            const wouldSilentlyWipe =
+                (event.budget?.totalAllocated || 0) > 0 &&
+                totalAllocated === 0 &&
+                categories.length === 0 &&
+                req.body.clearBudget !== "true" &&
+                req.body.budgetDirty !== "true"
+
+            if (!wouldSilentlyWipe) {
+                event.budget = {
+                    totalAllocated,
+                    totalSpent,
+                    categories
+                }
+                event.markModified("budget")
             }
-            event.markModified("budget")
         }
     }
 
