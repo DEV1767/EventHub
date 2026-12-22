@@ -4,7 +4,7 @@ const DEFAULT_ORIGINS = [
 ];
 
 const DEFAULT_ALLOWED_ORIGINS = [
-  "https://eventhub-eight-delta.vercel.app",
+  "https://eventhub--web.vercel.app",
   "https://eventhubadmin.vercel.app"
 ];
 

@@ -47,7 +47,7 @@ const formatCloudinaryOgImage = (rawUrl = "") => {
 }
 
 const getBaseUrls = (req) => {
-    const frontendUrl = (process.env.FRONTEND_URL || "https://eventhub-eight-delta.vercel.app").replace(/\/+$/, "")
+    const frontendUrl = (process.env.FRONTEND_URL || "https://eventhub--web.vercel.app").replace(/\/+$/, "")
     const appUrl = (
         process.env.APP_URL ||
         `${req.protocol}://${req.get("host")}`

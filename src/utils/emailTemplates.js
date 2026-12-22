@@ -25,11 +25,11 @@ const formatDetailRows = (rows = []) =>
         .join("")
 
 const getFrontendBaseUrl = () => {
-    const raw = (process.env.FRONTEND_URL || process.env.CORS_ORIGIN || "https://eventhub-eight-delta.vercel.app")
+    const raw = (process.env.FRONTEND_URL || process.env.CORS_ORIGIN || "https://eventhub--web.vercel.app")
         .split(",")[0]
         .trim()
         .replace(/\/$/, "")
-    return /^https?:\/\//i.test(raw) ? raw : "https://eventhub-eight-delta.vercel.app"
+    return /^https?:\/\//i.test(raw) ? raw : "https://eventhub--web.vercel.app"
 }
 
 const getBrandLogoUrl = () => {
@@ -37,7 +37,7 @@ const getBrandLogoUrl = () => {
     const base = getFrontendBaseUrl()
     return /^https:\/\//i.test(base)
         ? `${base}/eventhub-logo.png`
-        : "https://eventhub-eight-delta.vercel.app/eventhub-logo.png"
+        : "https://eventhub--web.vercel.app/eventhub-logo.png"
 }
 
 const renderEmailLayout = ({
