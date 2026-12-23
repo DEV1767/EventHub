@@ -206,6 +206,18 @@ export const verifyRegistrationOTP = asyncHandler(async (req, res) => {
     )
 })
 
+const buildDuplicateAccountMessage = (existingUser, email, phonenumber) => {
+    const emailMatches = existingUser.email === email
+    const phoneMatches = existingUser.phonenumber === phonenumber
+    if (emailMatches && phoneMatches) {
+        return "An account already exists with this email and phone number. Please log in instead."
+    }
+    if (emailMatches) {
+        return "An account already exists with this email address. Please log in instead."
+    }
+    return "An account already exists with this phone number. Please use a different number or log in."
+}
+
 export const registerUser = asyncHandler(async (req, res) => {
     const { error, value } = RegisterUserSchema.validate(req.body)
     if (error) {
@@ -233,7 +245,7 @@ export const registerUser = asyncHandler(async (req, res) => {
     })
 
     if (existingUser) {
-        throw new ApiError(409, "Unable to complete registration with the provided details.")
+        throw new ApiError(409, buildDuplicateAccountMessage(existingUser, email, phonenumber))
     }
 
     const user = await User.create({
@@ -979,7 +991,7 @@ export const registerOrganiser = asyncHandler(async (req, res) => {
         })
         if (existingUser) {
             cleanupTempFile()
-            throw new ApiError(409, "Unable to complete registration with the provided details.")
+            throw new ApiError(409, buildDuplicateAccountMessage(existingUser, email, phonenumber))
         }
 
         const uploadedId = await uploadOnCloudinary(uploadedPath, "eventhub/organiser-ids")
@@ -1031,7 +1043,7 @@ export const createPrivilegedUser = asyncHandler(async (req, res) => {
         $or: [{ email }, { phonenumber }]
     })
     if (existingUser) {
-        throw new ApiError(409, "Unable to complete registration with the provided details.")
+        throw new ApiError(409, buildDuplicateAccountMessage(existingUser, email, phonenumber))
     }
 
     const created = await User.create({
