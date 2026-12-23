@@ -28,7 +28,7 @@ router.route("/events/:eventId/claim")
     .post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImageOrPdf.single("bill"), submitExpenseClaim)
 
 router.route("/:expenseId/pre-approval")
-    .patch(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), decidePreApprovalRequest)
+    .patch(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, decidePreApprovalRequest)
 
 router.route("/:expenseId/upload-bill")
     .post(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImageOrPdf.single("bill"), uploadBillForApprovedRequest)
@@ -43,7 +43,7 @@ router.route("/:expenseId")
     .get(verifyJWT, getExpenseById)
 
 router.route("/:expenseId/decision")
-    .patch(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), approveOrRejectExpense)
+    .patch(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, approveOrRejectExpense)
 
 router.route("/:expenseId/settle")
     .patch(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, settleExpensePayment)

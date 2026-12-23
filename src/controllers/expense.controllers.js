@@ -4,7 +4,7 @@ import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
-import { uploadOnCloudinary } from "../utils/cloudinary.js"
+import { uploadOnCloudinary, deletFromCloudinary } from "../utils/cloudinary.js"
 import { qstashClient } from "../config/qstash.js"
 import { timed } from "../utils/requestContext.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
@@ -145,9 +145,9 @@ export const submitPurchaseRequest = asyncHandler(async (req, res) => {
         coordinatorId: req.user._id,
         organiserId: event.createdBy,
         collegename: event.collegename,
-        title: String(title).trim(),
+        title: String(title).trim().slice(0, 120),
         category: category || "Other",
-        otherCategoryDetails: otherCategoryDetails || "",
+        otherCategoryDetails: typeof otherCategoryDetails === "string" ? otherCategoryDetails.trim().slice(0, 200) : "",
         categoryId: categoryDoc?._id,
         assignedApproverRole: "organiser",
         requestedAmount: cleanAmount,
@@ -199,24 +199,55 @@ export const decidePreApprovalRequest = asyncHandler(async (req, res) => {
         if (cleanReason.length < 3) {
             throw new ApiError(400, "Please provide a clear rejection reason (at least 3 characters)")
         }
-        expense.preApprovalStatus = "rejected"
-        expense.preApprovalRejectionReason = cleanReason.slice(0, 500)
-        expense.rejectionReason = cleanReason.slice(0, 500)
-        expense.approvalStatus = "rejected"
-        expense.preApprovedBy = req.user._id
-        expense.preApprovedAt = new Date()
-        await expense.save()
-        return res.status(200).json(new ApiResponse(200, expense, "Purchase request rejected"))
+        const safeReason = cleanReason.slice(0, 500)
+        const updated = await Expense.findOneAndUpdate(
+            {
+                _id: expenseId,
+                isDeleted: { $ne: true },
+                requestStage: "pre_approval",
+                preApprovalStatus: "pending"
+            },
+            {
+                $set: {
+                    preApprovalStatus: "rejected",
+                    preApprovalRejectionReason: safeReason,
+                    rejectionReason: safeReason,
+                    approvalStatus: "rejected",
+                    preApprovedBy: req.user._id,
+                    preApprovedAt: new Date()
+                }
+            },
+            { new: true }
+        )
+        if (!updated) {
+            throw new ApiError(409, "Purchase request has already been processed")
+        }
+        return res.status(200).json(new ApiResponse(200, updated, "Purchase request rejected"))
     }
 
-    expense.preApprovalStatus = "approved"
-    expense.preApprovalRejectionReason = ""
-    expense.preApprovedBy = req.user._id
-    expense.preApprovedAt = new Date()
-    await expense.save()
+    const updated = await Expense.findOneAndUpdate(
+        {
+            _id: expenseId,
+            isDeleted: { $ne: true },
+            requestStage: "pre_approval",
+            preApprovalStatus: "pending"
+        },
+        {
+            $set: {
+                preApprovalStatus: "approved",
+                preApprovalRejectionReason: "",
+                preApprovedBy: req.user._id,
+                preApprovedAt: new Date()
+            }
+        },
+        { new: true }
+    )
+    if (!updated) {
+        throw new ApiError(409, "Purchase request has already been processed")
+    }
 
     return res.status(200).json(
-        new ApiResponse(200, expense, "Purchase request approved. Coordinator can now upload the bill.")
+        new ApiResponse(200, updated, "Purchase request approved. Coordinator can now upload the bill.")
     )
 })
 
@@ -243,6 +274,18 @@ export const uploadBillForApprovedRequest = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Bill upload is only unlocked after the organiser approves the purchase request")
     }
 
+    const event = await Event.findById(expense.eventId).select("collegename status registrationStatus endDate").lean()
+    if (!event || event.status === "Deleted") {
+        throw new ApiError(404, "Associated event not found")
+    }
+    const isEnded =
+        ["Completed", "Cancelled"].includes(event.status) ||
+        event.registrationStatus === "Closed" ||
+        Boolean(event.endDate && Date.now() > new Date(event.endDate).getTime())
+    if (isEnded && !isAssignedOrganiser && !isAdmin) {
+        throw new ApiError(403, "This event has concluded. Coordinator bill uploads are closed.")
+    }
+
     const billPath = req.file?.path || req.files?.bill?.[0]?.path
     if (!billPath) {
         throw new ApiError(400, "Bill receipt (image or PDF) is required")
@@ -262,31 +305,47 @@ export const uploadBillForApprovedRequest = asyncHandler(async (req, res) => {
         throw new ApiError(500, "Failed to upload bill receipt")
     }
 
-    expense.bill = {
-        url: uploadRes.url,
-        public_id: uploadRes.public_id,
-        fileType: isPdf ? "pdf" : "image"
+    const updatedExpense = await Expense.findOneAndUpdate(
+        {
+            _id: expenseId,
+            isDeleted: { $ne: true },
+            requestStage: "pre_approval",
+            preApprovalStatus: "approved"
+        },
+        {
+            $set: {
+                bill: {
+                    url: uploadRes.url,
+                    public_id: uploadRes.public_id,
+                    fileType: isPdf ? "pdf" : "image"
+                },
+                requestedAmount: cleanAmount,
+                coordinatorUpiId: trimmedUpi,
+                coordinatorBankDetails: parsedCoordBank,
+                requestStage: "claim_submitted",
+                approvalStatus: "pending",
+                rejectionReason: "",
+                aiProcessingStatus: "pending",
+                paymentStatus: "not_paid"
+            }
+        },
+        { new: true }
+    )
+    if (!updatedExpense) {
+        // Concurrent upload won the race — clean up orphaned Cloudinary file
+        await deletFromCloudinary(uploadRes.public_id, isPdf ? "raw" : "image").catch(() => {})
+        throw new ApiError(409, "A bill has already been uploaded for this purchase request")
     }
-    expense.requestedAmount = cleanAmount
-    expense.coordinatorUpiId = trimmedUpi
-    expense.coordinatorBankDetails = parsedCoordBank
-    expense.requestStage = "claim_submitted"
-    expense.approvalStatus = "pending"
-    expense.rejectionReason = ""
-    expense.aiProcessingStatus = "pending"
-    expense.paymentStatus = "not_paid"
-    await expense.save()
 
-    await dispatchExpenseOcr(expense)
+    await dispatchExpenseOcr(updatedExpense)
 
-    const event = await Event.findById(expense.eventId).select("collegename").lean()
     await Promise.all([
-        deleteCache(`analytics:event:${expense.eventId}`),
-        invalidateCollegeAnalyticsCaches(event?.collegename || expense.collegename, expense.eventId)
+        deleteCache(`analytics:event:${updatedExpense.eventId}`),
+        invalidateCollegeAnalyticsCaches(event?.collegename || updatedExpense.collegename, updatedExpense.eventId)
     ]).catch(() => {})
 
     return res.status(200).json(
-        new ApiResponse(200, expense, "Bill uploaded successfully and queued for automatic verification")
+        new ApiResponse(200, updatedExpense, "Bill uploaded successfully and queued for automatic verification")
     )
 })
 
