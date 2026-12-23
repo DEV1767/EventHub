@@ -55,21 +55,46 @@ const ExpenseSchema = new mongoose.Schema({
 
         url: {
             type: String,
-            required: true
+            default: ""
         },
 
         public_id: {
             type: String,
-            required: true
+            default: ""
         },
 
         fileType: {
             type: String,
-            enum: ["image", "pdf"],
-            required: true
+            enum: ["image", "pdf"]
         }
 
     },
+    requestStage: {
+        type: String,
+        enum: ["pre_approval", "claim_submitted"],
+        default: "claim_submitted",
+        index: true
+    },
+    preApprovalStatus: {
+        type: String,
+        enum: ["pending", "approved", "rejected"],
+        default: "approved"
+    },
+    preApprovalNote: {
+        type: String,
+        trim: true,
+        default: ""
+    },
+    preApprovalRejectionReason: {
+        type: String,
+        trim: true,
+        default: ""
+    },
+    preApprovedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User"
+    },
+    preApprovedAt: Date,
     invoiceDetails: {
 
         vendorName: {

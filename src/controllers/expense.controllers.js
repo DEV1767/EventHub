@@ -14,62 +14,7 @@ import { deleteCache, deleteCachePattern } from "../utils/redis.helpers.js"
 import { invalidateCollegeAnalyticsCaches } from "./analytics.controllers.js"
 import { analyzeBillCorrectness } from "../utils/aiClient.js"
 
-export const submitExpenseClaim = asyncHandler(async (req, res) => {
-    const { eventId } = req.params
-    const {
-        title,
-        category,
-        otherCategoryDetails,
-        requestedAmount,
-        assignedApproverRole,
-        coordinatorUpiId,
-        coordinatorBankDetails
-    } = req.body
-
-    const event = await findEventSafely(eventId)
-    if (!event) {
-        throw new ApiError(404, "Event not found")
-    }
-
-    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
-    const isAdmin = req.user.role === "admin"
-    const isCoordinator = (isCreator || isAdmin)
-        ? false
-        : Boolean(await Coordinator.exists({
-            eventId: event._id,
-            userId: req.user._id,
-            invitationStatus: "accepted"
-        }))
-
-    if (!isCreator && !isCoordinator && !isAdmin) {
-        throw new ApiError(403, "Only appointed event coordinators or the event organizer can file expense claims")
-    }
-
-    const isEnded =
-        ["Completed", "Cancelled"].includes(event.status) ||
-        event.registrationStatus === "Closed" ||
-        Boolean(event.endDate && Date.now() > new Date(event.endDate).getTime())
-    if (isEnded && !isCreator && !isAdmin) {
-        throw new ApiError(403, "This event has concluded. Coordinator filing access has expired; only organisers can manage event accounts.")
-    }
-
-    const parsedRequestedAmount = Number(requestedAmount)
-    if (!title || !Number.isFinite(parsedRequestedAmount) || parsedRequestedAmount <= 0 || parsedRequestedAmount > 10_000_000) {
-        throw new ApiError(400, "Title and a finite positive requested amount (up to 10,000,000) are required")
-    }
-    const cleanRequestedAmount = Math.round(parsedRequestedAmount * 100) / 100
-
-    const billPath = req.file?.path || req.files?.bill?.[0]?.path
-    if (!billPath) {
-        throw new ApiError(400, "Bill receipt (image or PDF) is required")
-    }
-
-    const isPdf = req.file?.mimetype === "application/pdf" || billPath.toLowerCase().endsWith(".pdf")
-    const uploadRes = await uploadOnCloudinary(billPath, "eventhub/bills")
-    if (!uploadRes?.url) {
-        throw new ApiError(500, "Failed to upload bill receipt")
-    }
-
+const parseSettlementDetails = (coordinatorUpiId, coordinatorBankDetails) => {
     let parsedCoordBank = {
         accountHolderName: "",
         accountNumber: "",
@@ -117,6 +62,295 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
     if (!trimmedUpi && !hasValidCoordBank) {
         throw new ApiError(400, "Provide a valid receiving UPI ID or bank account + IFSC code for settlement")
     }
+    return { trimmedUpi, parsedCoordBank }
+}
+
+const dispatchExpenseOcr = async (expense) => {
+    try {
+        if (process.env.QSTASH_TOKEN && process.env.APP_URL) {
+            await timed("qstash", () => qstashClient.publishJSON({
+                url: `${process.env.APP_URL}/api/v1/webhooks/ocr-process`,
+                body: {
+                    expenseId: expense._id,
+                    eventId: expense.eventId,
+                    billUrl: expense.bill.url,
+                    fileType: expense.bill.fileType,
+                    requestedAmount: expense.requestedAmount
+                }
+            }))
+        } else {
+            setImmediate(() => {
+                processExpenseOcrRecord(expense._id).catch((err) => {
+                    console.error("Background auto-OCR failed:", err?.message || err)
+                })
+            })
+        }
+    } catch (queueErr) {
+        console.error("OCR queue dispatch failed, falling back to direct background OCR:", queueErr?.message)
+        setImmediate(() => {
+            processExpenseOcrRecord(expense._id).catch((err) => {
+                console.error("Background auto-OCR failed:", err?.message || err)
+            })
+        })
+    }
+}
+
+export const submitPurchaseRequest = asyncHandler(async (req, res) => {
+    const { eventId } = req.params
+    const {
+        title,
+        category,
+        otherCategoryDetails,
+        estimatedAmount,
+        requestedAmount,
+        note
+    } = req.body
+
+    const event = await findEventSafely(eventId)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
+    const isAdmin = req.user.role === "admin"
+    const isCoordinator = (isCreator || isAdmin)
+        ? false
+        : Boolean(await Coordinator.exists({
+            eventId: event._id,
+            userId: req.user._id,
+            invitationStatus: "accepted"
+        }))
+
+    if (!isCreator && !isCoordinator && !isAdmin) {
+        throw new ApiError(403, "Only appointed event coordinators or the event organiser can submit purchase requests")
+    }
+
+    const isEnded =
+        ["Completed", "Cancelled"].includes(event.status) ||
+        event.registrationStatus === "Closed" ||
+        Boolean(event.endDate && Date.now() > new Date(event.endDate).getTime())
+    if (isEnded && !isCreator && !isAdmin) {
+        throw new ApiError(403, "This event has concluded. Coordinator purchase requests are closed.")
+    }
+
+    const parsedAmount = Number(estimatedAmount !== undefined ? estimatedAmount : requestedAmount)
+    if (!title || !String(title).trim() || !Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 10_000_000) {
+        throw new ApiError(400, "Item title and a positive estimated amount (up to 10,000,000) are required")
+    }
+    const cleanAmount = Math.round(parsedAmount * 100) / 100
+    const categoryDoc = event.budget?.categories?.find(c => c.name === category)
+
+    const requestRecord = await Expense.create({
+        eventId: event._id,
+        coordinatorId: req.user._id,
+        organiserId: event.createdBy,
+        collegename: event.collegename,
+        title: String(title).trim(),
+        category: category || "Other",
+        otherCategoryDetails: otherCategoryDetails || "",
+        categoryId: categoryDoc?._id,
+        assignedApproverRole: "organiser",
+        requestedAmount: cleanAmount,
+        requestStage: "pre_approval",
+        preApprovalStatus: "pending",
+        preApprovalNote: typeof note === "string" ? note.trim().slice(0, 600) : "",
+        approvalStatus: "pending",
+        paymentStatus: "not_paid",
+        aiProcessingStatus: "pending"
+    })
+
+    return res.status(201).json(
+        new ApiResponse(201, requestRecord, "Purchase approval request sent to the event organiser")
+    )
+})
+
+export const decidePreApprovalRequest = asyncHandler(async (req, res) => {
+    const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid request ID")
+    }
+    const { action, rejectionReason } = req.body
+    if (!["approve", "reject"].includes(action)) {
+        throw new ApiError(400, "Action must be either 'approve' or 'reject'")
+    }
+
+    const expense = await Expense.findById(expenseId)
+    if (!expense || expense.isDeleted) {
+        throw new ApiError(404, "Purchase request not found")
+    }
+    if (expense.requestStage !== "pre_approval") {
+        throw new ApiError(400, "Bill has already been submitted for this expense")
+    }
+    if (expense.preApprovalStatus !== "pending") {
+        throw new ApiError(400, `Purchase request has already been ${expense.preApprovalStatus}`)
+    }
+
+    const isAdmin = req.user.role === "admin"
+    const isAssignedOrganiser = req.user.role === "organiser" && expense.organiserId?.toString() === req.user._id.toString()
+    if (!isAssignedOrganiser && !isAdmin) {
+        throw new ApiError(403, "Only the event organiser or admin can approve or reject purchase requests")
+    }
+    if (expense.coordinatorId?.toString() === req.user._id.toString()) {
+        throw new ApiError(403, "Separation of duties: You cannot approve or reject your own purchase request")
+    }
+
+    if (action === "reject") {
+        const cleanReason = typeof rejectionReason === "string" ? rejectionReason.trim() : ""
+        if (cleanReason.length < 3) {
+            throw new ApiError(400, "Please provide a clear rejection reason (at least 3 characters)")
+        }
+        expense.preApprovalStatus = "rejected"
+        expense.preApprovalRejectionReason = cleanReason.slice(0, 500)
+        expense.rejectionReason = cleanReason.slice(0, 500)
+        expense.approvalStatus = "rejected"
+        expense.preApprovedBy = req.user._id
+        expense.preApprovedAt = new Date()
+        await expense.save()
+        return res.status(200).json(new ApiResponse(200, expense, "Purchase request rejected"))
+    }
+
+    expense.preApprovalStatus = "approved"
+    expense.preApprovalRejectionReason = ""
+    expense.preApprovedBy = req.user._id
+    expense.preApprovedAt = new Date()
+    await expense.save()
+
+    return res.status(200).json(
+        new ApiResponse(200, expense, "Purchase request approved. Coordinator can now upload the bill.")
+    )
+})
+
+export const uploadBillForApprovedRequest = asyncHandler(async (req, res) => {
+    const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
+    const { requestedAmount, coordinatorUpiId, coordinatorBankDetails } = req.body
+
+    const expense = await Expense.findById(expenseId)
+    if (!expense || expense.isDeleted) {
+        throw new ApiError(404, "Purchase request not found")
+    }
+
+    const isOwner = expense.coordinatorId?.toString() === req.user._id.toString()
+    const isAdmin = req.user.role === "admin"
+    const isAssignedOrganiser = req.user.role === "organiser" && expense.organiserId?.toString() === req.user._id.toString()
+    if (!isOwner && !isAssignedOrganiser && !isAdmin) {
+        throw new ApiError(403, "Only the requesting coordinator or event organiser can upload the bill")
+    }
+
+    if (expense.requestStage !== "pre_approval" || expense.preApprovalStatus !== "approved") {
+        throw new ApiError(400, "Bill upload is only unlocked after the organiser approves the purchase request")
+    }
+
+    const billPath = req.file?.path || req.files?.bill?.[0]?.path
+    if (!billPath) {
+        throw new ApiError(400, "Bill receipt (image or PDF) is required")
+    }
+
+    const parsedAmount = Number(requestedAmount !== undefined ? requestedAmount : expense.requestedAmount)
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 10_000_000) {
+        throw new ApiError(400, "Provide a valid positive billed amount (up to 10,000,000)")
+    }
+    const cleanAmount = Math.round(parsedAmount * 100) / 100
+
+    const { trimmedUpi, parsedCoordBank } = parseSettlementDetails(coordinatorUpiId, coordinatorBankDetails)
+
+    const isPdf = req.file?.mimetype === "application/pdf" || billPath.toLowerCase().endsWith(".pdf")
+    const uploadRes = await uploadOnCloudinary(billPath, "eventhub/bills")
+    if (!uploadRes?.url) {
+        throw new ApiError(500, "Failed to upload bill receipt")
+    }
+
+    expense.bill = {
+        url: uploadRes.url,
+        public_id: uploadRes.public_id,
+        fileType: isPdf ? "pdf" : "image"
+    }
+    expense.requestedAmount = cleanAmount
+    expense.coordinatorUpiId = trimmedUpi
+    expense.coordinatorBankDetails = parsedCoordBank
+    expense.requestStage = "claim_submitted"
+    expense.approvalStatus = "pending"
+    expense.rejectionReason = ""
+    expense.aiProcessingStatus = "pending"
+    expense.paymentStatus = "not_paid"
+    await expense.save()
+
+    await dispatchExpenseOcr(expense)
+
+    const event = await Event.findById(expense.eventId).select("collegename").lean()
+    await Promise.all([
+        deleteCache(`analytics:event:${expense.eventId}`),
+        invalidateCollegeAnalyticsCaches(event?.collegename || expense.collegename, expense.eventId)
+    ]).catch(() => {})
+
+    return res.status(200).json(
+        new ApiResponse(200, expense, "Bill uploaded successfully and queued for automatic verification")
+    )
+})
+
+export const submitExpenseClaim = asyncHandler(async (req, res) => {
+    const { eventId } = req.params
+    const {
+        title,
+        category,
+        otherCategoryDetails,
+        requestedAmount,
+        assignedApproverRole,
+        coordinatorUpiId,
+        coordinatorBankDetails
+    } = req.body
+
+    const event = await findEventSafely(eventId)
+    if (!event) {
+        throw new ApiError(404, "Event not found")
+    }
+
+    const isCreator = event.createdBy && event.createdBy.toString() === req.user._id?.toString()
+    const isAdmin = req.user.role === "admin"
+    const isCoordinator = (isCreator || isAdmin)
+        ? false
+        : Boolean(await Coordinator.exists({
+            eventId: event._id,
+            userId: req.user._id,
+            invitationStatus: "accepted"
+        }))
+
+    if (!isCreator && !isCoordinator && !isAdmin) {
+        throw new ApiError(403, "Only appointed event coordinators or the event organiser can file expense claims")
+    }
+
+    if (isCoordinator && !isCreator && !isAdmin) {
+        throw new ApiError(403, "Please submit a purchase approval request first. Once the organiser approves it, you can upload the bill.")
+    }
+
+    const isEnded =
+        ["Completed", "Cancelled"].includes(event.status) ||
+        event.registrationStatus === "Closed" ||
+        Boolean(event.endDate && Date.now() > new Date(event.endDate).getTime())
+    if (isEnded && !isCreator && !isAdmin) {
+        throw new ApiError(403, "This event has concluded. Coordinator filing access has expired; only organisers can manage event accounts.")
+    }
+
+    const parsedRequestedAmount = Number(requestedAmount)
+    if (!title || !Number.isFinite(parsedRequestedAmount) || parsedRequestedAmount <= 0 || parsedRequestedAmount > 10_000_000) {
+        throw new ApiError(400, "Title and a finite positive requested amount (up to 10,000,000) are required")
+    }
+    const cleanRequestedAmount = Math.round(parsedRequestedAmount * 100) / 100
+
+    const billPath = req.file?.path || req.files?.bill?.[0]?.path
+    if (!billPath) {
+        throw new ApiError(400, "Bill receipt (image or PDF) is required")
+    }
+
+    const isPdf = req.file?.mimetype === "application/pdf" || billPath.toLowerCase().endsWith(".pdf")
+    const uploadRes = await uploadOnCloudinary(billPath, "eventhub/bills")
+    if (!uploadRes?.url) {
+        throw new ApiError(500, "Failed to upload bill receipt")
+    }
+
+    const { trimmedUpi, parsedCoordBank } = parseSettlementDetails(coordinatorUpiId, coordinatorBankDetails)
 
     const categoryDoc = event.budget?.categories?.find(c => c.name === category)
 
@@ -138,39 +372,14 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
             public_id: uploadRes.public_id,
             fileType: isPdf ? "pdf" : "image"
         },
+        requestStage: "claim_submitted",
+        preApprovalStatus: "approved",
         aiProcessingStatus: "pending",
         approvalStatus: "pending",
         paymentStatus: "not_paid"
     })
 
-    try {
-        if (process.env.QSTASH_TOKEN && process.env.APP_URL) {
-            await timed("qstash", () => qstashClient.publishJSON({
-                url: `${process.env.APP_URL}/api/v1/webhooks/ocr-process`,
-                body: {
-                    expenseId: expense._id,
-                    eventId: expense.eventId,
-                    billUrl: expense.bill.url,
-                    fileType: expense.bill.fileType,
-                    requestedAmount: expense.requestedAmount
-                }
-            }))
-        } else {
-            // Fallback: run OCR automatically in background without blocking the upload response
-            setImmediate(() => {
-                processExpenseOcrRecord(expense._id).catch((err) => {
-                    console.error("Background auto-OCR failed:", err?.message || err)
-                })
-            })
-        }
-    } catch (queueErr) {
-        console.error("OCR queue dispatch failed, falling back to direct background OCR:", queueErr?.message)
-        setImmediate(() => {
-            processExpenseOcrRecord(expense._id).catch((err) => {
-                console.error("Background auto-OCR failed:", err?.message || err)
-            })
-        })
-    }
+    await dispatchExpenseOcr(expense)
 
     await Promise.all([
         deleteCache(`analytics:event:${eventId}`),
@@ -398,6 +607,10 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Expense claim not found")
     }
 
+    if (expense.requestStage === "pre_approval") {
+        throw new ApiError(400, "Use the pre-approval endpoint to approve or reject a purchase request before a bill is uploaded")
+    }
+
     if (expense.approvalStatus !== "pending") {
         throw new ApiError(400, `Claim has already been ${expense.approvalStatus}`)
     }
@@ -416,8 +629,12 @@ export const approveOrRejectExpense = asyncHandler(async (req, res) => {
     }
 
     if (action === "reject") {
+        const cleanReason = typeof rejectionReason === "string" ? rejectionReason.trim() : ""
+        if (cleanReason.length < 3) {
+            throw new ApiError(400, "Please provide a clear rejection reason (at least 3 characters)")
+        }
         expense.approvalStatus = "rejected"
-        expense.rejectionReason = rejectionReason || "Claim rejected by approver"
+        expense.rejectionReason = cleanReason.slice(0, 500)
         expense.approvedBy = req.user._id
         expense.approvedAt = new Date()
         await expense.save()
