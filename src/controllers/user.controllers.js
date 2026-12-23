@@ -536,13 +536,35 @@ export const updateUserProfile=asyncHandler(async(req,res)=>{
     )
 })
 
+const DAY_MS = 24 * 60 * 60 * 1000
+const MAX_PASSWORD_CHANGES_PER_DAY = 2
+
+const enforceAndRecordDailyPasswordLimit = (user) => {
+    const now = Date.now()
+    const recent = (Array.isArray(user.passwordChangeTimestamps) ? user.passwordChangeTimestamps : [])
+        .map((d) => new Date(d).getTime())
+        .filter((ts) => Number.isFinite(ts) && now - ts < DAY_MS)
+        .sort((a, b) => a - b)
+
+    if (recent.length >= MAX_PASSWORD_CHANGES_PER_DAY) {
+        const retryAfterMs = DAY_MS - (now - recent[0])
+        const hoursLeft = Math.max(1, Math.ceil(retryAfterMs / (60 * 60 * 1000)))
+        throw new ApiError(
+            429,
+            `You can only change or reset your password ${MAX_PASSWORD_CHANGES_PER_DAY} times per day. Please try again in ${hoursLeft} hour(s).`
+        )
+    }
+
+    user.passwordChangeTimestamps = [...recent.map((ts) => new Date(ts)), new Date(now)].slice(-5)
+}
+
 export const updateProfilePicture=asyncHandler(async(req,res)=>{
-    const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000
-    if (process.env.NODE_ENV === "production" && req.user.role !== "organiser" && req.user.lastProfilePictureUpdateAt) {
+    const FOURTEEN_DAYS_MS = 14 * DAY_MS
+    if (req.user.role !== "admin" && req.user.lastProfilePictureUpdateAt) {
         const timeDiff = Date.now() - new Date(req.user.lastProfilePictureUpdateAt).getTime()
         if (timeDiff < FOURTEEN_DAYS_MS) {
-            const daysLeft = Math.ceil((FOURTEEN_DAYS_MS - timeDiff) / (24 * 60 * 60 * 1000))
-            throw new ApiError(400, `You can only update your profile picture once every 14 days. You can update it again in ${daysLeft} day(s).`)
+            const daysLeft = Math.max(1, Math.ceil((FOURTEEN_DAYS_MS - timeDiff) / DAY_MS))
+            throw new ApiError(429, `You can only update your profile picture once every 14 days. You can update it again in ${daysLeft} day(s).`)
         }
     }
 
@@ -634,6 +656,7 @@ export const changeCurrentPassword = asyncHandler(async (req, res) => {
     if (!isPasswordCorrect) {
         throw new ApiError(400, "Invalid old password")
     }
+    enforceAndRecordDailyPasswordLimit(user)
     const revokedAt = new Date()
     user.password = newPassword
     user.tokensValidAfter = revokedAt
@@ -809,6 +832,7 @@ export const resetPasswordWithOtp = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid or expired OTP.")
     }
 
+    enforceAndRecordDailyPasswordLimit(user)
     const revokedAt = new Date()
     user.password = password
     user.resetPasswordToken = undefined
@@ -858,6 +882,7 @@ export const resetPassword = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Token is invalid or has expired")
     }
 
+    enforceAndRecordDailyPasswordLimit(user)
     const revokedAt = new Date()
     user.password = password
     user.resetPasswordToken = undefined

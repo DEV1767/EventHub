@@ -199,6 +199,10 @@ const Userschema = new mongoose.Schema({
     lastProfilePictureUpdateAt: {
         type: Date
     },
+    passwordChangeTimestamps: {
+        type: [Date],
+        default: []
+    },
     accountStatus: {
         type: String,
         enum: ["active", "inactive", "suspended"],
