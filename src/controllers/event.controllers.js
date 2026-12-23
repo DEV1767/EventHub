@@ -1043,6 +1043,16 @@ export const updateEvent = asyncHandler(async (req, res) => {
                 } catch {
                     event.rules = req.body.rules.split("\n").map(r => r.trim()).filter(Boolean)
                 }
+            } else if (field === "paymentUpiId") {
+                const nextUpi = String(req.body.paymentUpiId || "").trim()
+                const wouldWipeUpi =
+                    Boolean(event.paymentUpiId) &&
+                    !nextUpi &&
+                    req.body.clearPaymentUpi !== "true" &&
+                    req.body.paymentUpiDirty !== "true"
+                if (!wouldWipeUpi) {
+                    event.paymentUpiId = nextUpi
+                }
             } else {
                 event[field] = req.body[field]
             }
