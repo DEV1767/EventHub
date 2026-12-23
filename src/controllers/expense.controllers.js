@@ -288,7 +288,7 @@ export const uploadBillForApprovedRequest = asyncHandler(async (req, res) => {
 
     const billPath = req.file?.path || req.files?.bill?.[0]?.path
     if (!billPath) {
-        throw new ApiError(400, "Bill receipt (image or PDF) is required")
+        throw new ApiError(400, "Bill receipt (PDF only, max 2 MB) is required")
     }
 
     const parsedAmount = Number(requestedAmount !== undefined ? requestedAmount : expense.requestedAmount)
@@ -400,7 +400,7 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
 
     const billPath = req.file?.path || req.files?.bill?.[0]?.path
     if (!billPath) {
-        throw new ApiError(400, "Bill receipt (image or PDF) is required")
+        throw new ApiError(400, "Bill receipt (PDF only, max 2 MB) is required")
     }
 
     const isPdf = req.file?.mimetype === "application/pdf" || billPath.toLowerCase().endsWith(".pdf")
@@ -1099,6 +1099,6 @@ export const runExpenseOcrNow = asyncHandler(async (req, res) => {
         )
     } catch (err) {
         console.error("Manual expense OCR failed:", err?.message || err)
-        throw new ApiError(502, "OCR service is currently unavailable or unable to read this bill. Please try again.")
+        throw new ApiError(502, "This image/file is not in an extractable format. Please upload a clear PDF (max 2 MB) or verify manually.")
     }
 })

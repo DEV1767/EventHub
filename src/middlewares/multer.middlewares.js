@@ -186,6 +186,11 @@ export const uploadPdf = createUploadMiddleware({
     maxSizeBytes: 10 * 1024 * 1024
 })
 
+export const uploadBillPdf = createUploadMiddleware({
+    allowedMimes: PDF_ONLY_MIMES,
+    maxSizeBytes: 2 * 1024 * 1024
+})
+
 export const upload = createUploadMiddleware({
     allowedMimes: ALL_ALLOWED_MIMES,
     maxSizeBytes: 15 * 1024 * 1024

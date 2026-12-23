@@ -927,7 +927,7 @@ def score_bill_correctness(
 
     if math_errors:
         add_check("math", "Math Consistency", 0, 15, "FAIL", " ".join(math_errors))
-        penalties.append({"label": "Invoice math mismatch", "points": -20})
+        penalties.append({"label": "Invoice calculation mismatch", "points": -30})
         has_critical_fail = True
     elif math_checks_run > 0:
         add_check("math", "Math Consistency", 15, 15, "PASS", f"All {math_checks_run} arithmetic check(s) matched.")
@@ -993,7 +993,12 @@ def score_bill_correctness(
     penalty_total = sum(p["points"] for p in penalties)
     final_score = max(0, min(100, raw_score + penalty_total))
 
-    if final_score >= 80 and not has_critical_fail:
+    # Any calculation mismatch must lower the percentage significantly and flag RED (LOW)
+    if math_errors:
+        final_score = min(final_score, 45)
+        confidence_level = "LOW"
+        summary = "Bill calculation does not match — flagged red. Manual verification required."
+    elif final_score >= 80 and not has_critical_fail:
         confidence_level = "HIGH"
         summary = "Looks like a complete and consistent bill."
     elif final_score >= 50:

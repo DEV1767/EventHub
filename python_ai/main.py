@@ -513,7 +513,51 @@ async def analyze_bill_correctness(
     try:
         extracted_text, is_digital_pdf = extract_bill_text_with_meta(bill_bytes)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        ai_logger.error("OCR_EXTRACT_FAIL", f"Non-extractable bill file: {exc}")
+        return {
+            "success": True,
+            "correctness_score": 0,
+            "raw_score": 0,
+            "penalty_points": 0,
+            "ai_confidence": 0.0,
+            "confidence_level": "UNREADABLE",
+            "summary": "This image/file is not in an extractable format. Please upload a clear PDF (max 2 MB).",
+            "has_warnings": True,
+            "checks": [
+                {
+                    "key": "readability",
+                    "label": "Text Readability",
+                    "points": 0,
+                    "max_points": 10,
+                    "status": "FAIL",
+                    "detail": "Image/file is not in an extractable format.",
+                }
+            ],
+            "penalties": [],
+            "duplicate_check": {
+                "potential_duplicate": False,
+                "match_percentage": 0.0,
+                "shared_bill_id": None,
+                "matched_expense_id": None,
+                "reason": "File not extractable.",
+            },
+            "amount_check": None,
+            "invoice_details": {
+                "vendorName": "",
+                "invoiceNumber": "",
+                "invoiceDate": None,
+                "items": [],
+                "subtotal": 0.0,
+                "gst": 0.0,
+                "totalAmount": 0.0,
+                "currency": "INR",
+            },
+            "gstin": None,
+            "phone": None,
+            "source_type": "unreadable",
+            "ocr_time_seconds": round(time.perf_counter() - t_start, 2),
+            "extracted_text": "",
+        }
 
     if len(extracted_text.strip()) < 25:
         return {
@@ -523,7 +567,7 @@ async def analyze_bill_correctness(
             "penalty_points": 0,
             "ai_confidence": 0.0,
             "confidence_level": "UNREADABLE",
-            "summary": "Insufficient readable text extracted (< 25 characters). Please upload a clearer bill.",
+            "summary": "This image/file is not in an extractable format. Please upload a clear PDF (max 2 MB).",
             "has_warnings": True,
             "checks": [
                 {
@@ -532,7 +576,7 @@ async def analyze_bill_correctness(
                     "points": 0,
                     "max_points": 10,
                     "status": "FAIL",
-                    "detail": "Insufficient readable text extracted (< 25 characters).",
+                    "detail": "Image/file is not in an extractable format.",
                 }
             ],
             "penalties": [],
@@ -541,7 +585,7 @@ async def analyze_bill_correctness(
                 "match_percentage": 0.0,
                 "shared_bill_id": None,
                 "matched_expense_id": None,
-                "reason": "Unreadable bill.",
+                "reason": "File not extractable.",
             },
             "amount_check": None,
             "invoice_details": {
@@ -613,28 +657,62 @@ async def analyze_bill_correctness(
         except Exception as exc:
             ai_logger.error("OCR_DUP_CHECK_WARNING", f"MongoDB duplicate check skipped: {exc}")
 
+    checks = list(score_result["checks"])
+    penalties = list(score_result["penalties"])
+    correctness_score = int(score_result["correctness_score"])
+    penalty_points = int(score_result["penalty_points"])
+    confidence_level = score_result["confidence_level"]
+    summary = score_result["summary"]
+    has_warnings = bool(score_result["has_warnings"])
+
     amount_check: Optional[Dict[str, Any]] = None
     if requested_amount is not None and fields["amount"] is not None:
-        discrepancy = round(abs(float(requested_amount) - float(fields["amount"])), 2)
+        req_amt = round(float(requested_amount), 2)
+        ext_amt = round(float(fields["amount"]), 2)
+        discrepancy = round(abs(req_amt - ext_amt), 2)
+        exact_match = discrepancy <= 0.01
         amount_check = {
-            "requested_amount": round(float(requested_amount), 2),
-            "extracted_amount": round(float(fields["amount"]), 2),
+            "requested_amount": req_amt,
+            "extracted_amount": ext_amt,
             "discrepancy": discrepancy,
-            "matches": discrepancy <= 2.0,
+            "matches": exact_match,
         }
+        if not exact_match:
+            checks.append({
+                "key": "claimed_amount",
+                "label": "Claimed Amount Match",
+                "points": 0,
+                "max_points": 15,
+                "status": "FAIL",
+                "detail": f"Claimed Rs. {req_amt:g} does not exactly match bill total Rs. {ext_amt:g} (difference: Rs. {discrepancy:g}).",
+            })
+            penalties.append({"label": "Claimed amount does not match bill total", "points": -30})
+            penalty_points -= 30
+            correctness_score = min(45, max(0, correctness_score - 30))
+            confidence_level = "LOW"
+            has_warnings = True
+            summary = f"Claimed amount (Rs. {req_amt:g}) does not match bill total (Rs. {ext_amt:g}) — flagged red."
+        else:
+            checks.append({
+                "key": "claimed_amount",
+                "label": "Claimed Amount Match",
+                "points": 15,
+                "max_points": 15,
+                "status": "PASS",
+                "detail": f"Claimed Rs. {req_amt:g} exactly matches bill total Rs. {ext_amt:g}.",
+            })
 
-    correctness_score = int(score_result["correctness_score"])
     return {
         "success": True,
         "correctness_score": correctness_score,
         "raw_score": score_result["raw_score"],
-        "penalty_points": score_result["penalty_points"],
+        "penalty_points": penalty_points,
         "ai_confidence": round(correctness_score / 100.0, 2),
-        "confidence_level": score_result["confidence_level"],
-        "summary": score_result["summary"],
-        "has_warnings": score_result["has_warnings"],
-        "checks": score_result["checks"],
-        "penalties": score_result["penalties"],
+        "confidence_level": confidence_level,
+        "summary": summary,
+        "has_warnings": has_warnings,
+        "checks": checks,
+        "penalties": penalties,
         "duplicate_check": duplicate_check,
         "amount_check": amount_check,
         "invoice_details": invoice_details,
