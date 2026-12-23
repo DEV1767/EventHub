@@ -155,6 +155,19 @@ const Userschema = new mongoose.Schema({
             default: ""
         }
     },
+    savedPayoutUpiId: {
+        type: String,
+        trim: true,
+        default: ""
+    },
+    readNoticeIds: {
+        type: [String],
+        default: []
+    },
+    dismissedNoticeIds: {
+        type: [String],
+        default: []
+    },
     isVerified: {
         type: Boolean,
         default: false

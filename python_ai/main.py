@@ -41,7 +41,7 @@ MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_BILL_BYTES = 15 * 1024 * 1024
 ALLOWED_BILL_HOSTS = {
     h.strip().lower()
-    for h in os.getenv("ALLOWED_BILL_HOSTS", "res.cloudinary.com").split(",")
+    for h in os.getenv("ALLOWED_BILL_HOSTS", "res.cloudinary.com,api.cloudinary.com").split(",")
     if h.strip()
 }
 

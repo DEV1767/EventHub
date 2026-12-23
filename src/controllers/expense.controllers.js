@@ -2,9 +2,10 @@ import mongoose from "mongoose"
 import Expense from "../models/expense.models.js"
 import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
+import User from "../models/user.models.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
-import { uploadOnCloudinary, deletFromCloudinary } from "../utils/cloudinary.js"
+import { uploadOnCloudinary, deletFromCloudinary, getSignedCloudinaryDownloadUrl } from "../utils/cloudinary.js"
 import { qstashClient } from "../config/qstash.js"
 import { timed } from "../utils/requestContext.js"
 import { encryptAccountNumber, decryptAccountNumber } from "../utils/crypto.js"
@@ -14,17 +15,23 @@ import { deleteCache, deleteCachePattern } from "../utils/redis.helpers.js"
 import { invalidateCollegeAnalyticsCaches } from "./analytics.controllers.js"
 import { analyzeBillCorrectness } from "../utils/aiClient.js"
 
-const parseSettlementDetails = (coordinatorUpiId, coordinatorBankDetails) => {
-    let parsedCoordBank = {
+const parseSettlementDetails = async (
+    reqUserId,
+    { payoutMethod, useSavedBankDetails, coordinatorUpiId, coordinatorBankDetails }
+) => {
+    const emptyBank = {
         accountHolderName: "",
         accountNumber: "",
         accountNumberLast4: "",
         ifscCode: "",
         bankName: ""
     }
-    let hasValidCoordBank = false
-    if (coordinatorBankDetails) {
-        let rawBank = coordinatorBankDetails
+    const mode = String(payoutMethod || "").trim().toLowerCase()
+    const wantsSavedBank = useSavedBankDetails === true || useSavedBankDetails === "true"
+
+    // Helper: validate & encrypt raw bank input
+    const parseRawBank = (rawInput) => {
+        let rawBank = rawInput
         if (typeof rawBank === "string") {
             try {
                 rawBank = JSON.parse(rawBank)
@@ -37,32 +44,193 @@ const parseSettlementDetails = (coordinatorUpiId, coordinatorBankDetails) => {
         const ifsc = String(rawBank?.ifscCode || "").trim().toUpperCase()
         const bName = (rawBank?.bankName || "").trim()
 
-        if (rawAcct || ifsc || holder) {
-            if (holder.length < 2) {
-                throw new ApiError(400, "Account holder name is required for bank settlement")
-            }
-            if (!/^[0-9]{9,18}$/.test(rawAcct)) {
-                throw new ApiError(400, "Bank account number must be 9-18 digits for settlement")
-            }
-            if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
-                throw new ApiError(400, "Valid 11-character IFSC code (e.g., SBIN0001234) is required for settlement")
-            }
-            parsedCoordBank = {
+        if (!rawAcct && !ifsc && !holder) {
+            return { hasAny: false, bank: emptyBank }
+        }
+        if (holder.length < 2) {
+            throw new ApiError(400, "Account holder name is required for bank settlement")
+        }
+        if (!/^[0-9]{9,18}$/.test(rawAcct)) {
+            throw new ApiError(400, "Bank account number must be 9-18 digits for settlement")
+        }
+        if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+            throw new ApiError(400, "Valid 11-character IFSC code (e.g., SBIN0001234) is required for settlement")
+        }
+        return {
+            hasAny: true,
+            bank: {
                 accountHolderName: holder,
                 accountNumber: encryptAccountNumber(rawAcct),
                 accountNumberLast4: rawAcct.slice(-4),
                 ifscCode: ifsc,
                 bankName: bName
             }
+        }
+    }
+
+    // Explicit UPI mode: ignore bank fields completely & save UPI ID to profile
+    if (mode === "upi") {
+        const trimmedUpi = String(coordinatorUpiId || "").trim()
+        if (!trimmedUpi || !trimmedUpi.includes("@") || /\s/.test(trimmedUpi) || trimmedUpi.length < 4 || trimmedUpi.length > 100) {
+            throw new ApiError(400, "Please provide a valid receiving UPI ID (e.g., yourname@okaxis)")
+        }
+        if (reqUserId) {
+            await User.findByIdAndUpdate(reqUserId, { savedPayoutUpiId: trimmedUpi }).catch(() => {})
+        }
+        return { trimmedUpi, parsedCoordBank: emptyBank }
+    }
+
+    // Explicit Bank mode: ignore UPI field completely; reuse or save encrypted bank details
+    if (mode === "bank") {
+        if (wantsSavedBank) {
+            const userWithBank = await User.findById(reqUserId).select("+savedPayoutBank.accountNumber")
+            const sb = userWithBank?.savedPayoutBank
+            if (!sb?.accountNumber || !sb?.accountHolderName || !sb?.ifscCode) {
+                throw new ApiError(400, "No saved bank account found on your profile. Please enter your bank details.")
+            }
+            return {
+                trimmedUpi: "",
+                parsedCoordBank: {
+                    accountHolderName: sb.accountHolderName,
+                    accountNumber: sb.accountNumber,
+                    accountNumberLast4: sb.accountNumberLast4 || "",
+                    ifscCode: sb.ifscCode,
+                    bankName: sb.bankName || ""
+                }
+            }
+        }
+
+        const { hasAny, bank } = parseRawBank(coordinatorBankDetails)
+        if (!hasAny) {
+            throw new ApiError(400, "Please enter your bank account holder name, account number, and IFSC code")
+        }
+        if (reqUserId) {
+            await User.findByIdAndUpdate(reqUserId, { savedPayoutBank: bank }).catch(() => {})
+        }
+        return { trimmedUpi: "", parsedCoordBank: bank }
+    }
+
+    // Legacy fallback (when payoutMethod is not provided)
+    let parsedCoordBank = emptyBank
+    let hasValidCoordBank = false
+    if (wantsSavedBank && reqUserId) {
+        const userWithBank = await User.findById(reqUserId).select("+savedPayoutBank.accountNumber")
+        const sb = userWithBank?.savedPayoutBank
+        if (sb?.accountNumber && sb?.accountHolderName && sb?.ifscCode) {
+            parsedCoordBank = {
+                accountHolderName: sb.accountHolderName,
+                accountNumber: sb.accountNumber,
+                accountNumberLast4: sb.accountNumberLast4 || "",
+                ifscCode: sb.ifscCode,
+                bankName: sb.bankName || ""
+            }
             hasValidCoordBank = true
+        }
+    } else if (coordinatorBankDetails) {
+        const { hasAny, bank } = parseRawBank(coordinatorBankDetails)
+        if (hasAny) {
+            parsedCoordBank = bank
+            hasValidCoordBank = true
+            if (reqUserId) {
+                await User.findByIdAndUpdate(reqUserId, { savedPayoutBank: bank }).catch(() => {})
+            }
         }
     }
 
     const trimmedUpi = coordinatorUpiId?.trim() || ""
+    if (trimmedUpi && reqUserId) {
+        await User.findByIdAndUpdate(reqUserId, { savedPayoutUpiId: trimmedUpi }).catch(() => {})
+    }
     if (!trimmedUpi && !hasValidCoordBank) {
         throw new ApiError(400, "Provide a valid receiving UPI ID or bank account + IFSC code for settlement")
     }
     return { trimmedUpi, parsedCoordBank }
+}
+
+/**
+ * Return safe masked saved payout details (UPI ID + last 4 digits of encrypted bank account)
+ * for the currently authenticated user. NEVER returns the raw bank account number.
+ */
+export const getMySavedPayoutDetails = asyncHandler(async (req, res) => {
+    const userDoc = await User.findById(req.user._id)
+        .select("savedPayoutUpiId savedPayoutBank +savedPayoutBank.accountNumber")
+        .lean()
+
+    const sb = userDoc?.savedPayoutBank
+    const hasSavedBank = Boolean(sb?.accountNumber && sb?.accountHolderName && sb?.ifscCode)
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                upiId: userDoc?.savedPayoutUpiId || "",
+                bankDetails: hasSavedBank
+                    ? {
+                        hasSavedBank: true,
+                        accountHolderName: sb.accountHolderName,
+                        accountNumberLast4: sb.accountNumberLast4 || "",
+                        ifscCode: sb.ifscCode,
+                        bankName: sb.bankName || ""
+                    }
+                    : {
+                        hasSavedBank: false,
+                        accountHolderName: "",
+                        accountNumberLast4: "",
+                        ifscCode: "",
+                        bankName: ""
+                    }
+            },
+            "Saved payout details fetched"
+        )
+    )
+})
+
+const resolveBillFetchUrl = (bill = {}, { attachment = false } = {}) => {
+    const rawUrl = String(bill?.url || "")
+    const publicId = String(bill?.public_id || "")
+    if (!rawUrl) return ""
+    const isCloudinary = /^https?:\/\/res\.cloudinary\.com\//i.test(rawUrl)
+    const isPdf = bill?.fileType === "pdf" || /\.pdf($|\?)/i.test(rawUrl)
+    if (isCloudinary && publicId && isPdf) {
+        return getSignedCloudinaryDownloadUrl({
+            url: rawUrl,
+            publicId,
+            format: "pdf",
+            attachment
+        }) || rawUrl
+    }
+    return rawUrl
+}
+
+const fetchBillBufferFromStorage = async (bill = {}) => {
+    const rawUrl = String(bill?.url || "")
+    if (!rawUrl) {
+        throw new Error("Bill URL is missing")
+    }
+    const isPdf = bill?.fileType === "pdf" || /\.pdf($|\?)/i.test(rawUrl)
+    const primaryUrl = resolveBillFetchUrl(bill, { attachment: false })
+    let upstream = await fetch(primaryUrl, { method: "GET" })
+    if (!upstream.ok && bill?.public_id && /^https?:\/\/res\.cloudinary\.com\//i.test(rawUrl)) {
+        const fallbackUrl = resolveBillFetchUrl(bill, { attachment: true })
+        upstream = await fetch(fallbackUrl, { method: "GET" })
+    }
+    if (!upstream.ok) {
+        throw new Error(`Unable to fetch bill from storage (HTTP ${upstream.status})`)
+    }
+    const contentLength = Number(upstream.headers.get("content-length") || 0)
+    if (contentLength > 10 * 1024 * 1024) {
+        throw new Error("Bill document exceeds size limit")
+    }
+    const buffer = Buffer.from(await upstream.arrayBuffer())
+    if (buffer.length > 10 * 1024 * 1024) {
+        throw new Error("Bill document exceeds size limit")
+    }
+    const upstreamType = upstream.headers.get("content-type") || ""
+    const contentType = isPdf
+        ? "application/pdf"
+        : (upstreamType.startsWith("image/") ? upstreamType : "application/octet-stream")
+    const ext = isPdf ? "pdf" : (contentType.split("/")[1] || "bin")
+    return { buffer, contentType, ext, isPdf }
 }
 
 const dispatchExpenseOcr = async (expense) => {
@@ -73,7 +241,7 @@ const dispatchExpenseOcr = async (expense) => {
                 body: {
                     expenseId: expense._id,
                     eventId: expense.eventId,
-                    billUrl: expense.bill.url,
+                    billUrl: resolveBillFetchUrl(expense.bill, { attachment: false }),
                     fileType: expense.bill.fileType,
                     requestedAmount: expense.requestedAmount
                 }
@@ -256,7 +424,7 @@ export const uploadBillForApprovedRequest = asyncHandler(async (req, res) => {
     if (!mongoose.isValidObjectId(expenseId)) {
         throw new ApiError(400, "Invalid expense ID")
     }
-    const { requestedAmount, coordinatorUpiId, coordinatorBankDetails } = req.body
+    const { requestedAmount, payoutMethod, useSavedBankDetails, coordinatorUpiId, coordinatorBankDetails } = req.body
 
     const expense = await Expense.findById(expenseId)
     if (!expense || expense.isDeleted) {
@@ -288,7 +456,7 @@ export const uploadBillForApprovedRequest = asyncHandler(async (req, res) => {
 
     const billPath = req.file?.path || req.files?.bill?.[0]?.path
     if (!billPath) {
-        throw new ApiError(400, "Bill receipt (PDF only, max 2 MB) is required")
+        throw new ApiError(400, "Bill receipt (PDF or clear image, max 2 MB) is required")
     }
 
     const parsedAmount = Number(requestedAmount !== undefined ? requestedAmount : expense.requestedAmount)
@@ -297,7 +465,12 @@ export const uploadBillForApprovedRequest = asyncHandler(async (req, res) => {
     }
     const cleanAmount = Math.round(parsedAmount * 100) / 100
 
-    const { trimmedUpi, parsedCoordBank } = parseSettlementDetails(coordinatorUpiId, coordinatorBankDetails)
+    const { trimmedUpi, parsedCoordBank } = await parseSettlementDetails(req.user._id, {
+        payoutMethod,
+        useSavedBankDetails,
+        coordinatorUpiId,
+        coordinatorBankDetails
+    })
 
     const isPdf = req.file?.mimetype === "application/pdf" || billPath.toLowerCase().endsWith(".pdf")
     const uploadRes = await uploadOnCloudinary(billPath, "eventhub/bills")
@@ -357,6 +530,8 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         otherCategoryDetails,
         requestedAmount,
         assignedApproverRole,
+        payoutMethod,
+        useSavedBankDetails,
         coordinatorUpiId,
         coordinatorBankDetails
     } = req.body
@@ -400,7 +575,7 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
 
     const billPath = req.file?.path || req.files?.bill?.[0]?.path
     if (!billPath) {
-        throw new ApiError(400, "Bill receipt (PDF only, max 2 MB) is required")
+        throw new ApiError(400, "Bill receipt (PDF or clear image, max 2 MB) is required")
     }
 
     const isPdf = req.file?.mimetype === "application/pdf" || billPath.toLowerCase().endsWith(".pdf")
@@ -409,7 +584,12 @@ export const submitExpenseClaim = asyncHandler(async (req, res) => {
         throw new ApiError(500, "Failed to upload bill receipt")
     }
 
-    const { trimmedUpi, parsedCoordBank } = parseSettlementDetails(coordinatorUpiId, coordinatorBankDetails)
+    const { trimmedUpi, parsedCoordBank } = await parseSettlementDetails(req.user._id, {
+        payoutMethod,
+        useSavedBankDetails,
+        coordinatorUpiId,
+        coordinatorBankDetails
+    })
 
     const categoryDoc = event.budget?.categories?.find(c => c.name === category)
 
@@ -998,8 +1178,11 @@ export const processExpenseOcrRecord = async (expenseId, { force = false } = {})
     }
 
     try {
+        const { buffer, contentType, ext } = await fetchBillBufferFromStorage(expense.bill)
         const result = await analyzeBillCorrectness({
-            billUrl: expense.bill.url,
+            fileBuffer: buffer,
+            fileName: `bill-${expense._id}.${ext}`,
+            mimeType: contentType,
             eventId: expense.eventId,
             expenseId: expense._id,
             requestedAmount: expense.requestedAmount
@@ -1103,4 +1286,132 @@ export const runExpenseOcrNow = asyncHandler(async (req, res) => {
         console.error("Manual expense OCR failed:", err?.message || err)
         throw new ApiError(502, "This image/file is not in an extractable format. Please upload a clear PDF (max 2 MB) or verify manually.")
     }
+})
+
+/**
+ * Authenticated proxy to view/download an expense bill PDF (or legacy image receipt).
+ * Uses Cloudinary signed download URLs because direct CDN PDF delivery may be ACL-restricted.
+ * GET /api/v1/expenses/:expenseId/bill
+ */
+export const getExpenseBillDocument = asyncHandler(async (req, res) => {
+    const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
+
+    const expense = await Expense.findById(expenseId)
+        .select("title bill coordinatorId organiserId isDeleted")
+        .lean()
+
+    if (!expense || expense.isDeleted) {
+        throw new ApiError(404, "Expense claim not found")
+    }
+
+    const userId = String(req.user._id)
+    const isAdmin = req.user.role === "admin"
+    const isOwner = String(expense.coordinatorId || "") === userId
+    const isAssignedOrganiser =
+        req.user.role === "organiser" &&
+        String(expense.organiserId || "") === userId
+
+    if (!isAdmin && !isOwner && !isAssignedOrganiser) {
+        throw new ApiError(403, "Access denied: Insufficient permissions to view this bill")
+    }
+
+    const bill = expense.bill
+    if (!bill?.url) {
+        throw new ApiError(404, "No bill document attached to this expense claim")
+    }
+
+    const isPdf = bill.fileType === "pdf" || /\.pdf($|\?)/i.test(bill.url)
+    const wantsDownload = req.query.download === "1" || req.query.download === "true"
+
+    const safeTitle = String(expense.title || "receipt")
+        .replace(/[\r\n"\\/]+/g, "_")
+        .replace(/[^A-Za-z0-9._() -]/g, "_")
+        .trim()
+        .slice(0, 60) || "receipt"
+
+    const primaryUrl = resolveBillFetchUrl(bill, { attachment: false })
+    let upstream = await fetch(primaryUrl, { method: "GET" })
+    if (!upstream.ok && bill.public_id && /^https?:\/\/res\.cloudinary\.com\//i.test(bill.url)) {
+        // Fallback to signed attachment URL if inline signed URL is rejected
+        const fallbackUrl = resolveBillFetchUrl(bill, { attachment: true })
+        upstream = await fetch(fallbackUrl, { method: "GET" })
+    }
+    if (!upstream.ok) {
+        throw new ApiError(502, "Unable to retrieve bill document from storage")
+    }
+
+    const contentLength = Number(upstream.headers.get("content-length") || 0)
+    if (contentLength > 10 * 1024 * 1024) {
+        throw new ApiError(413, "Bill document exceeds size limit")
+    }
+
+    const buffer = Buffer.from(await upstream.arrayBuffer())
+    if (buffer.length > 10 * 1024 * 1024) {
+        throw new ApiError(413, "Bill document exceeds size limit")
+    }
+
+    const upstreamType = upstream.headers.get("content-type") || ""
+    const contentType = isPdf
+        ? "application/pdf"
+        : (upstreamType.startsWith("image/") ? upstreamType : "application/octet-stream")
+    const ext = isPdf ? "pdf" : (contentType.split("/")[1] || "bin")
+    const filename = safeTitle.toLowerCase().endsWith(`.${ext}`) ? safeTitle : `${safeTitle}.${ext}`
+
+    res.setHeader("Content-Type", contentType)
+    res.setHeader("Content-Disposition", `${wantsDownload ? "attachment" : "inline"}; filename="${filename}"`)
+    res.setHeader("X-Content-Type-Options", "nosniff")
+    res.setHeader("Cache-Control", "private, max-age=300")
+    return res.status(200).send(buffer)
+})
+
+/**
+ * Permanently delete a REJECTED purchase request or rejected expense claim from MongoDB.
+ * Allowed ONLY for the requesting coordinator, assigned event organiser, or admin.
+ * Approved / pending / reimbursed records can never be deleted.
+ */
+export const deleteRejectedExpense = asyncHandler(async (req, res) => {
+    const { expenseId } = req.params
+    if (!mongoose.isValidObjectId(expenseId)) {
+        throw new ApiError(400, "Invalid expense ID")
+    }
+
+    const expense = await Expense.findById(expenseId)
+    if (!expense || expense.isDeleted) {
+        throw new ApiError(404, "Expense claim not found")
+    }
+
+    const userId = String(req.user._id)
+    const isAdmin = req.user.role === "admin"
+    const isCoordinatorOwner = String(expense.coordinatorId || "") === userId
+    const isAssignedOrganiser =
+        req.user.role === "organiser" &&
+        String(expense.organiserId || "") === userId
+
+    if (!isAdmin && !isCoordinatorOwner && !isAssignedOrganiser) {
+        throw new ApiError(403, "Only the requesting coordinator, assigned organiser, or admin can delete this claim")
+    }
+
+    const isRejected =
+        expense.approvalStatus === "rejected" ||
+        expense.preApprovalStatus === "rejected"
+    if (!isRejected) {
+        throw new ApiError(400, "Only rejected purchase requests or rejected expense claims can be deleted")
+    }
+
+    const publicId = expense.bill?.public_id
+    const resourceType = expense.bill?.fileType === "pdf" ? "raw" : "image"
+
+    // Hard delete from MongoDB database
+    await Expense.deleteOne({ _id: expense._id })
+
+    if (publicId) {
+        await deletFromCloudinary(publicId, resourceType).catch(() => {})
+    }
+
+    return res.status(200).json(
+        new ApiResponse(200, { deletedId: String(expense._id) }, "Rejected claim permanently deleted")
+    )
 })

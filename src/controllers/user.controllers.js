@@ -1087,3 +1087,63 @@ export const createPrivilegedUser = asyncHandler(async (req, res) => {
         new ApiResponse(201, safeUser, `${role} account created successfully`)
     )
 })
+
+const NOTICE_ID_RE = /^[a-z0-9:_-]{1,80}$/i
+const MAX_STORED_NOTICE_IDS = 100
+
+const sanitizeNoticeIds = (input) => {
+    if (!Array.isArray(input)) return []
+    const out = []
+    for (const raw of input.slice(0, 50)) {
+        const s = String(raw || "").trim()
+        if (NOTICE_ID_RE.test(s)) out.push(s)
+    }
+    return out
+}
+
+/**
+ * Sync read / dismissed notification IDs on the User doc for cross-device persistence.
+ * Returned automatically via GET /api/v1/users/me (0 extra MongoDB reads on page load).
+ * Capped at the latest 100 IDs per array (~2 KB max per user).
+ */
+export const updateNoticeState = asyncHandler(async (req, res) => {
+    const readIds = sanitizeNoticeIds(req.body?.readIds)
+    const unreadIds = sanitizeNoticeIds(req.body?.unreadIds)
+    const dismissedIds = sanitizeNoticeIds(req.body?.dismissedIds)
+
+    if (!readIds.length && !unreadIds.length && !dismissedIds.length) {
+        throw new ApiError(400, "Provide at least one valid notice ID")
+    }
+
+    const user = await User.findById(req.user._id).select("readNoticeIds dismissedNoticeIds")
+    if (!user) {
+        throw new ApiError(404, "User not found")
+    }
+
+    const unreadSet = new Set(unreadIds)
+    const nextRead = Array.from(
+        new Set([...(user.readNoticeIds || []), ...readIds].filter((id) => !unreadSet.has(id)))
+    ).slice(-MAX_STORED_NOTICE_IDS)
+
+    const nextDismissed = Array.from(
+        new Set([...(user.dismissedNoticeIds || []), ...dismissedIds])
+    ).slice(-MAX_STORED_NOTICE_IDS)
+
+    await User.updateOne(
+        { _id: user._id },
+        {
+            $set: {
+                readNoticeIds: nextRead,
+                dismissedNoticeIds: nextDismissed
+            }
+        }
+    )
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            { readNoticeIds: nextRead, dismissedNoticeIds: nextDismissed },
+            "Notification preferences saved"
+        )
+    )
+})

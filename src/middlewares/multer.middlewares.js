@@ -156,7 +156,10 @@ export const createUploadMiddleware = ({
                 }
                 if (IMAGE_MIMES.includes(f.mimetype) && f.size > maxImageSizeBytes) {
                     runCleanup()
-                    return next(new ApiError(400, "Image size must not exceed 200KB"))
+                    const limitLabel = maxImageSizeBytes >= 1024 * 1024
+                        ? `${Math.round(maxImageSizeBytes / (1024 * 1024))} MB`
+                        : `${Math.round(maxImageSizeBytes / 1024)}KB`
+                    return next(new ApiError(400, `Image size must not exceed ${limitLabel}`))
                 }
             }
 
@@ -187,8 +190,9 @@ export const uploadPdf = createUploadMiddleware({
 })
 
 export const uploadBillPdf = createUploadMiddleware({
-    allowedMimes: PDF_ONLY_MIMES,
-    maxSizeBytes: 2 * 1024 * 1024
+    allowedMimes: IMAGE_OR_PDF_MIMES,
+    maxSizeBytes: 2 * 1024 * 1024,
+    maxImageSizeBytes: 2 * 1024 * 1024
 })
 
 export const upload = createUploadMiddleware({

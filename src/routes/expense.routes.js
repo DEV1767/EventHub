@@ -11,7 +11,10 @@ import {
     updateExpenseOcrData,
     runExpenseOcrNow,
     getExpenseById,
-    getExpenseSettlementBankDetails
+    getExpenseSettlementBankDetails,
+    deleteRejectedExpense,
+    getMySavedPayoutDetails,
+    getExpenseBillDocument
 } from "../controllers/expense.controllers.js"
 import { verifyJWT, authorizeRoles, verifyInternalSignatureOrAdmin, blockRestricted } from "../middlewares/auth.middleware.js"
 import { uploadBillPdf } from "../middlewares/multer.middlewares.js"
@@ -36,11 +39,15 @@ router.route("/:expenseId/upload-bill")
 router.route("/events/:eventId/expenses")
     .get(verifyJWT, getEventExpenses)
 
+router.route("/my-payout-details")
+    .get(verifyJWT, getMySavedPayoutDetails)
+
 router.route("/approver-queue")
     .get(verifyJWT, authorizeRoles("organiser", "admin"), getApproverQueue)
 
 router.route("/:expenseId")
     .get(verifyJWT, getExpenseById)
+    .delete(verifyJWT, blockRestricted, paymentRateLimiter, deleteRejectedExpense)
 
 router.route("/:expenseId/decision")
     .patch(verifyJWT, blockRestricted, authorizeRoles("organiser", "admin"), paymentRateLimiter, approveOrRejectExpense)
@@ -53,6 +60,9 @@ router.route("/:expenseId/ocr")
 
 router.route("/:expenseId/run-ocr")
     .post(verifyJWT, blockRestricted, authorizeRoles("admin"), paymentRateLimiter, runExpenseOcrNow)
+
+router.route("/:expenseId/bill")
+    .get(verifyJWT, getExpenseBillDocument)
 
 router.route("/:expenseId/settlement-bank")
     .get(verifyJWT, getExpenseSettlementBankDetails)

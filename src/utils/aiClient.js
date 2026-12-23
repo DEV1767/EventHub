@@ -237,20 +237,27 @@ export const askOperationsAgent = async (eventId, query, threadId = "default_ses
 export const analyzeBillCorrectness = async ({
     billUrl = "",
     filePath = "",
+    fileBuffer = null,
+    fileName = "bill.pdf",
+    mimeType = "",
     eventId = "",
     expenseId = "",
     requestedAmount = undefined
 } = {}) => {
     const formData = new FormData()
-    if (filePath) {
-        const fileBuffer = await fs.promises.readFile(filePath)
-        const fileName = path.basename(filePath)
-        const mime = fileName.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream"
-        formData.append("file", new Blob([fileBuffer], { type: mime }), fileName)
+    if (fileBuffer && fileBuffer.length > 0) {
+        const cleanName = path.basename(fileName || "bill.pdf")
+        const mime = mimeType || (cleanName.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream")
+        formData.append("file", new Blob([fileBuffer], { type: mime }), cleanName)
+    } else if (filePath) {
+        const buffer = await fs.promises.readFile(filePath)
+        const name = path.basename(filePath)
+        const mime = name.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream"
+        formData.append("file", new Blob([buffer], { type: mime }), name)
     } else if (billUrl) {
         formData.append("bill_url", String(billUrl))
     } else {
-        throw new Error("Either billUrl or filePath is required for bill correctness OCR")
+        throw new Error("Either billUrl, fileBuffer, or filePath is required for bill correctness OCR")
     }
 
     if (eventId) formData.append("event_id", String(eventId))

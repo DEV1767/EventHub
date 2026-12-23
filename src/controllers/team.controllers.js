@@ -490,9 +490,15 @@ export const registerTeam = asyncHandler(async (req, res) => {
                 throw new ApiError(400, "Manual UPI payment requires a valid 12-digit numeric transaction reference (UTR)")
             }
 
-            const existingTx = await Team.exists({ transactionId: transactionId.trim() })
+            const cleanTxnId = transactionId.trim()
+            const existingTx = await Team.exists({
+                $or: [
+                    { transactionId: cleanTxnId, paymentStatus: { $ne: "rejected" } },
+                    { "finalPayment.transactionId": cleanTxnId, "finalPayment.status": { $ne: "rejected" } }
+                ]
+            })
             if (existingTx) {
-                throw new ApiError(409, "This transaction reference (UTR) has already been submitted")
+                throw new ApiError(409, "This UTR / transaction ID is not valid — it has already been used for another registration.")
             }
 
             manualScreenshotPath = req.files?.paymentScreenshot?.[0]?.path || req.file?.path || ""
@@ -1505,7 +1511,9 @@ export const submitFinalPayment = asyncHandler(async (req, res) => {
     }
 
     const cleanTxnId = transactionId.trim()
-    const duplicateTxn = await Team.exists({
+    const matchesOwnInitialUtr =
+        team.transactionId === cleanTxnId && team.paymentStatus !== "rejected"
+    const duplicateTxn = matchesOwnInitialUtr || await Team.exists({
         _id: { $ne: team._id },
         $or: [
             { transactionId: cleanTxnId, paymentStatus: { $ne: "rejected" } },
@@ -1513,7 +1521,7 @@ export const submitFinalPayment = asyncHandler(async (req, res) => {
         ]
     })
     if (duplicateTxn) {
-        throw new ApiError(409, "This transaction reference (UTR) has already been used for another registration")
+        throw new ApiError(409, "This UTR / transaction ID is not valid — it has already been used for a previous payment or registration.")
     }
 
     const screenshotPath = req.file?.path

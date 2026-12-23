@@ -17,7 +17,8 @@ import {
     sendPasswordResetOtp,
     resetPasswordWithOtp,
     onboardCoordinator,
-    createPrivilegedUser
+    createPrivilegedUser,
+    updateNoticeState
 } from "../controllers/user.controllers.js"
 import { verifyJWT, authorizeRoles, blockRestricted } from "../middlewares/auth.middleware.js"
 import { uploadImage, uploadImageOrPdf } from "../middlewares/multer.middlewares.js"
@@ -39,6 +40,7 @@ router.route("/reset-password-otp").post(authRateLimiter, resetPasswordWithOtp)
 
 router.route("/logout").post(verifyJWT, logoutUser)
 router.route("/me").get(verifyJWT, getCurrentUser)
+router.route("/notices/state").patch(verifyJWT, authRateLimiter, updateNoticeState)
 router.route("/profile").patch(verifyJWT, blockRestricted, authRateLimiter, updateUserProfile)
 router.route("/avatar").patch(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImage.single("profilePicture"), updateProfilePicture)
 router.route("/id-card").patch(verifyJWT, blockRestricted, checkUploadSwitch, uploadRateLimiter, uploadImageOrPdf.single("idCard"), updateIdCard)
