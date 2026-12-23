@@ -7,6 +7,7 @@ import mongoose from "mongoose"
 import cors from "cors"
 import cookieParser from "cookie-parser"
 import helmet from "helmet"
+import compression from "compression"
 import { connect_db } from "./src/models/db.js"
 import redisClient, { ConnectRedis } from "./src/config/redis.js"
 import INSTANCE_NAME from "./src/utils/serverIdentity.js"
@@ -62,6 +63,19 @@ const allowedOrigins = [
 ].filter(Boolean)
 
 app.use(helmet())
+app.use(compression({
+    threshold: 1024,
+    filter: (req, res) => {
+        if (req.path.includes("/stream") || req.headers.accept?.includes("text/event-stream")) {
+            return false
+        }
+        const contentType = String(res.getHeader("Content-Type") || "")
+        if (contentType.includes("text/event-stream")) {
+            return false
+        }
+        return compression.filter(req, res)
+    }
+}))
 app.use((_req, res, next) => {
     res.setHeader("X-Served-By", INSTANCE_NAME)
     next()

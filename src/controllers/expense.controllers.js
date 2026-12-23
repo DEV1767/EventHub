@@ -548,6 +548,7 @@ export const getEventExpenses = asyncHandler(async (req, res) => {
     if (typeof assignedApproverRole === "string" && assignedApproverRole.trim()) filter.assignedApproverRole = assignedApproverRole.trim()
 
     const rawExpenses = await Expense.find(filter)
+        .select("-billAnalysis.extractedText")
         .populate("coordinatorId", "name email department phonenumber")
         .populate("approvedBy", "name email role")
         .sort({ createdAt: -1 })
@@ -624,6 +625,7 @@ export const getApproverQueue = asyncHandler(async (req, res) => {
     }
 
     const claims = await Expense.find(filter)
+        .select("-billAnalysis.extractedText")
         .populate("eventId", "title venue startDate budget")
         .populate("coordinatorId", "name email department phonenumber")
         .sort({ createdAt: -1 })

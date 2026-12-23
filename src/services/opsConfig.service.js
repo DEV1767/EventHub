@@ -53,10 +53,11 @@ export const DEFAULT_BILLING_CONFIG = {
 
 let cachedSnapshot = null
 let snapshotFetchedAt = 0
+let inFlightRefresh = null
 
 const getRefreshIntervalMs = () => {
     const sec = Number(process.env.CONFIG_REFRESH_SECONDS)
-    return (Number.isFinite(sec) && sec > 0 ? sec : 10) * 1000
+    return (Number.isFinite(sec) && sec > 0 ? sec : 60) * 1000
 }
 
 export const getReliableClientIp = (req) => {
@@ -96,10 +97,32 @@ const buildFallbackSnapshot = () => ({
 
 export const getOpsSnapshot = async (forceRefresh = false) => {
     const now = Date.now()
-    if (!forceRefresh && cachedSnapshot && now - snapshotFetchedAt < getRefreshIntervalMs()) {
+    const isFresh = cachedSnapshot && now - snapshotFetchedAt < getRefreshIntervalMs()
+
+    if (!forceRefresh && isFresh) {
         return cachedSnapshot
     }
 
+    // Stale-while-revalidate: serve cached snapshot immediately and refresh in background
+    if (!forceRefresh && cachedSnapshot) {
+        if (!inFlightRefresh) {
+            inFlightRefresh = refreshOpsSnapshotFromRedis().finally(() => {
+                inFlightRefresh = null
+            })
+        }
+        return cachedSnapshot
+    }
+
+    if (!inFlightRefresh) {
+        inFlightRefresh = refreshOpsSnapshotFromRedis().finally(() => {
+            inFlightRefresh = null
+        })
+    }
+    return inFlightRefresh
+}
+
+const refreshOpsSnapshotFromRedis = async () => {
+    const now = Date.now()
     try {
         await ConnectRedis()
         if (!redisClient.isOpen) {

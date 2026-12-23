@@ -252,7 +252,7 @@ router.get("/events/:eventId/rulebook", apiRateLimiter, async (req, res, next) =
         res.setHeader("Content-Type", "application/pdf")
         res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`)
         res.setHeader("X-Content-Type-Options", "nosniff")
-        res.setHeader("Cache-Control", "public, max-age=300")
+        res.setHeader("Cache-Control", "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400")
         return res.status(200).send(pdfBuffer)
     } catch (err) {
         return next(new ApiError(500, err?.message || "Failed to download rulebook PDF"))

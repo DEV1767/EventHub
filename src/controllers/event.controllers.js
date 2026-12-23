@@ -656,6 +656,7 @@ export const getAllEvents = asyncHandler(async (req, res) => {
                 ? cachedData.events.map((ev) => serializePublicEvent(enrichEventRegistrationState(ev), { includePayment: false }))
                 : []
         }
+        res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=60")
         return res.status(200).json(
             new ApiResponse(200, refreshed, "Events fetched from cache")
         )
@@ -731,6 +732,7 @@ export const getAllEvents = asyncHandler(async (req, res) => {
 
     await setCache(cacheKey, responseData, 300)
 
+    res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=60")
     return res.status(200).json(
         new ApiResponse(200, responseData, "Events fetched successfully")
     )
@@ -808,6 +810,7 @@ export const getEventById = asyncHandler(async (req, res) => {
     const publicDto = serializePublicEvent(enriched, { includePayment: false })
     await setCache(cacheKey, publicDto, 300)
 
+    res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=60")
     return res.status(200).json(
         new ApiResponse(200, publicDto, "Event details fetched successfully")
     )
