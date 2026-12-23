@@ -248,3 +248,112 @@ class AdvanceEventRAG:
         raw_answer = raw_msg.content if hasattr(raw_msg, "content") else str(raw_msg)
 
         return GuardrailEngine.mask_pii_output(raw_answer)
+
+    def ask_stream(self, query: str, event_title: str = "", history: list | None = None):
+        """Yield structured SSE dicts: status, delta tokens, and final masked done payload."""
+        if not event_title and hasattr(self, "event_title"):
+            event_title = self.event_title
+
+        normalized = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", (query or "").strip().lower())).strip()
+        scope_label = f" for {event_title}" if event_title else ""
+
+        def _emit_instant(text: str):
+            yield {"type": "delta", "text": text}
+            yield {"type": "done", "answer": text, "model": "deterministic"}
+
+        if re.fullmatch(r"(h+i+|h+e+y+|h+e+l+o+|h+l+o+|hola|namaste|sup|yo|good\s*(morning|afternoon|evening|night)|gm|ge|gn)(\s+(there|assistant|bot|ai|bro|sir|mam|maam|team))?", normalized):
+            yield from _emit_instant(f"Hi! I'm your EventHub Assistant{scope_label}. Ask me anything about the schedule, venue, gate entry, rules, registration fee, prizes, or deadlines!")
+            return
+        if re.fullmatch(r"(?:(?:ok|okay|okk+|yes|yeah|yep|sure|alright|got\s+it|cool|nice|great|awesome)\s+)?(?:thanks?|thank\s+(?:you|u)|thx|tysm|ty)|(?:ok|okay|okk+|got\s+it|cool|nice|great|awesome|alright)", normalized):
+            yield from _emit_instant(f"You're welcome! Let me know if you need any more details{scope_label}.")
+            return
+        if re.fullmatch(r"(?:(?:ok|okay|okk+|alright|sure|cool|nice|great|thanks?|thank\s+(?:you|u)|thx)\s+)*(?:bye+|good\s*bye|see\s+(?:you|u)(?:\s+soon|\s+later)?|cya|take\s+care)", normalized):
+            yield from _emit_instant(f"Goodbye! Feel free to open this chat anytime if you have more questions{scope_label}.")
+            return
+
+        is_safe, message = GuardrailEngine.fast_rag_input_check(query)
+        if not is_safe:
+            yield from _emit_instant(message)
+            return
+
+        yield {"type": "status", "text": "Searching rulebook..."}
+
+        trace_config = {
+            "run_name": "EventHub_Python_RAG_Stream",
+            "tags": ["rag", "student-chat", "stream"],
+            "metadata": {
+                "event_id": getattr(self, "event_id", ""),
+                "event_title": event_title
+            }
+        }
+
+        clean_history = []
+        if isinstance(history, list):
+            for item in history[-4:]:
+                if isinstance(item, dict) and item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str):
+                    cleaned_text = re.sub(r"</?(?:conversation_history|context|user_query)>", "", item["content"]).strip()[:280]
+                    if cleaned_text:
+                        clean_history.append({"role": item["role"], "content": cleaned_text})
+
+        retrieval_query = query
+        if clean_history and len(query.split()) <= 4:
+            last_user = next((m["content"] for m in reversed(clean_history) if m["role"] == "user"), "")
+            if last_user:
+                retrieval_query = f"{last_user} {query}"
+
+        relevant_docs = self.final_retriever.invoke(retrieval_query, config=trace_config)
+        if not relevant_docs:
+            yield from _emit_instant(EVENT_RAG_EMPTY_CONTEXT_FALLBACK)
+            return
+
+        context = "\n\n".join([doc.page_content for doc in relevant_docs])
+        safe_context = context.replace("<context>", "").replace("</context>", "")
+        safe_query = message.replace("<user_query>", "").replace("</user_query>", "")
+        history_block = ""
+        if clean_history:
+            hist_lines = [
+                f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+                for m in clean_history
+            ]
+            history_block = "<conversation_history>\n" + "\n".join(hist_lines) + "\n</conversation_history>\n\n"
+
+        system_msg = EVENT_RAG_PROMPT_TEMPLATE.format(event_title=event_title)
+        human_msg = f"{history_block}<context>\n{safe_context}\n</context>\n\n<user_query>\n{safe_query}\n</user_query>"
+        messages = [
+            SystemMessage(content=system_msg),
+            HumanMessage(content=human_msg)
+        ]
+
+        yield {"type": "status", "text": "Generating answer..."}
+
+        primary_model = os.getenv("GROQ_RAG_MODEL", "openai/gpt-oss-20b")
+        candidates = [(primary_model, self.llm)] + list(self.fallback_llms or [])
+        last_err = None
+        for model_name, llm_instance in candidates:
+            emitted_any = False
+            chunks = []
+            try:
+                for chunk in llm_instance.stream(messages, config=trace_config):
+                    token = chunk.content if hasattr(chunk, "content") else str(chunk)
+                    if isinstance(token, list):
+                        token = "".join(
+                            part.get("text", "") if isinstance(part, dict) else str(part)
+                            for part in token
+                        )
+                    if token:
+                        emitted_any = True
+                        chunks.append(token)
+                        yield {"type": "delta", "text": token}
+                full_answer = GuardrailEngine.mask_pii_output("".join(chunks))
+                yield {"type": "done", "answer": full_answer, "model": model_name}
+                return
+            except Exception as exc:
+                last_err = exc
+                if emitted_any:
+                    # Partial response already sent; finalize gracefully instead of mixing fallback text
+                    full_answer = GuardrailEngine.mask_pii_output("".join(chunks))
+                    yield {"type": "done", "answer": full_answer, "model": model_name}
+                    return
+                ai_logger.info("RAG_STREAM_FALLBACK", f"Model '{model_name}' failed before streaming ({exc}); trying next fallback")
+
+        raise last_err if last_err else RuntimeError("All LLM providers failed during RAG stream")

@@ -6,7 +6,7 @@ import asyncHandler from "../utils/asyncHandler.js"
 import Event from "../models/event.models.js"
 import Coordinator from "../models/coordinator.models.js"
 import User from "../models/user.models.js"
-import { askRag, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
+import { askRag, askRagStream, askOperationsAgent, uploadPdfToVectorStore, syncTextNoticeToVectorStore, fetchEventKnowledgeList } from "../utils/aiClient.js"
 import { executeOperationsAgentQuery } from "../services/aiOperationsAgent.js"
 import {
     appendRagThreadTurn,
@@ -797,6 +797,498 @@ export const handleRagChat = asyncHandler(async (req, res) => {
         )
     )
 })
+
+const writeSseEvent = (res, payload) => {
+    if (res.writableEnded || res.destroyed) return false
+    res.write(`data: ${JSON.stringify(payload)}\n\n`)
+    if (typeof res.flush === "function") res.flush()
+    return true
+}
+
+const streamTextChunks = async (res, text, { chunkWords = 4, delayMs = 16 } = {}) => {
+    const clean = String(text || "")
+    if (!clean) return
+    const tokens = clean.match(/\S+\s*|\n+/g) || [clean]
+    for (let i = 0; i < tokens.length; i += chunkWords) {
+        if (res.writableEnded || res.destroyed) return
+        writeSseEvent(res, { type: "delta", text: tokens.slice(i, i + chunkWords).join("") })
+        if (delayMs > 0 && i + chunkWords < tokens.length) {
+            await new Promise((r) => setTimeout(r, delayMs))
+        }
+    }
+}
+
+/**
+ * Streaming Student RAG Endpoint (SSE)
+ * Priority:
+ *  1) Redis cache / small talk -> streams cached answer immediately (0 LLM tokens)
+ *  2) Hugging Face Python AI /api/rag/chat/stream -> live token stream keeping hybrid retriever + reranker
+ *  3) Node RAG engine fallback -> streams result cleanly & caches in background
+ */
+export const handleRagChatStream = async (req, res) => {
+    const t0 = Date.now()
+    const requestId = req.requestId || ""
+    const { eventId, query, threadId: rawThreadId } = req.body || {}
+    const actorUserId = req.optionalUser?._id || req.user?._id || null
+    const anonSessionId = actorUserId ? "" : resolveOrIssueAnonRagSession(req, res)
+
+    if (!query || !String(query).trim()) {
+        return res.status(400).json(new ApiError(400, "Query is required"))
+    }
+
+    const inputGuard = guardRagInput(String(query).trim())
+    if (!inputGuard.safe) {
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8")
+        res.setHeader("Cache-Control", "no-cache, no-transform")
+        res.setHeader("Connection", "keep-alive")
+        res.setHeader("X-Accel-Buffering", "no")
+        res.flushHeaders?.()
+        await streamTextChunks(res, inputGuard.message, { chunkWords: 4, delayMs: 12 })
+        writeSseEvent(res, {
+            type: "done",
+            answer: inputGuard.message,
+            source: "EventHub Security Guardrail",
+            cached: false,
+            followUpSuggestions: buildRagFollowUpSuggestions({
+                query: String(query).trim(),
+                answer: inputGuard.message,
+                source: "guardrail"
+            })
+        })
+        return res.end()
+    }
+
+    const cleanQuery = inputGuard.query
+    const threadId = sanitizeRagThreadId(rawThreadId)
+    const cacheScopeId = eventId && eventId !== "all" ? String(eventId) : "all"
+
+    // Validate event access BEFORE opening SSE stream so HTTP errors stay clean JSON
+    const scopedEvent =
+        eventId && eventId !== "all" ? await findEventSafely(eventId) : null
+    if (eventId && eventId !== "all" && !scopedEvent) {
+        return res.status(404).json(new ApiError(404, "Event not found"))
+    }
+    if (scopedEvent && (scopedEvent.status === "Draft" || scopedEvent.isPublished !== true || scopedEvent.isArchived === true)) {
+        const actor = req.optionalUser || req.user || null
+        const canAccessPrivate = actor && (await checkEventPermission(scopedEvent, actor))
+        if (!canAccessPrivate) {
+            return res.status(404).json(new ApiError(404, "Event not found"))
+        }
+    }
+    if (scopedEvent && scopedEvent.isAiChatEnabled === false) {
+        const disabledErr = await buildAiDisabledError(scopedEvent)
+        return res.status(disabledErr.statusCode || 403).json(disabledErr)
+    }
+
+    // Open SSE stream immediately
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8")
+    res.setHeader("Cache-Control", "no-cache, no-transform")
+    res.setHeader("Connection", "keep-alive")
+    res.setHeader("X-Accel-Buffering", "no")
+    res.flushHeaders?.()
+
+    const abortController = new AbortController()
+    req.on("close", () => {
+        if (!res.writableEnded) abortController.abort()
+    })
+
+    const saveThreadTurn = (answerText) => {
+        if (!threadId || !answerText) return
+        appendRagThreadTurn({
+            threadId,
+            eventId: cacheScopeId,
+            userId: actorUserId,
+            anonSessionId,
+            query: cleanQuery,
+            answer: answerText
+        }).catch(() => {})
+    }
+
+    const logRag = ({ eventObj = null, answer = "", status = "success", source = "node-rag", telemetry = {} }) => {
+        recordAiQuery({
+            kind: "rag",
+            userId: actorUserId,
+            userRole: req.optionalUser?.role || req.user?.role || "guest",
+            eventId: String(eventObj?._id || eventId || ""),
+            eventTitle: eventObj?.title || (eventId === "all" ? "All Active Events" : ""),
+            query: cleanQuery,
+            answer,
+            latencyMs: Date.now() - t0,
+            status,
+            source: telemetry.source || source,
+            provider: telemetry.provider || "",
+            model: telemetry.model || "",
+            llmCalled: Boolean(telemetry.llmCalled),
+            promptTokens: Number(telemetry.promptTokens || 0),
+            completionTokens: Number(telemetry.completionTokens || 0),
+            totalTokens: Number(telemetry.totalTokens || 0),
+            estimatedTokens: Boolean(telemetry.estimatedTokens),
+            errorMessage: telemetry.errorMessage || "",
+            requestId
+        }).catch(() => {})
+    }
+
+    try {
+        // 1. Instant small talk (streamed smoothly, 0 LLM tokens)
+        if (resolveConversationalSmallTalk(cleanQuery)) {
+            const smallTalkAnswer = resolveConversationalSmallTalk(cleanQuery, scopedEvent?.title || "")
+            await streamTextChunks(res, smallTalkAnswer, { chunkWords: 3, delayMs: 14 })
+            saveThreadTurn(smallTalkAnswer)
+            logRag({
+                eventObj: scopedEvent,
+                answer: smallTalkAnswer,
+                telemetry: { llmCalled: false, source: "smalltalk", provider: "deterministic" }
+            })
+            writeSseEvent(res, {
+                type: "done",
+                answer: smallTalkAnswer,
+                source: "EventHub Assistant",
+                cached: false,
+                followUpSuggestions: buildRagFollowUpSuggestions({
+                    query: cleanQuery,
+                    answer: smallTalkAnswer,
+                    event: scopedEvent,
+                    source: "smalltalk"
+                })
+            })
+            return res.end()
+        }
+
+        // 2. Thread history + contextual Redis cache lookup
+        const threadHistory = threadId
+            ? await getRagThreadHistory({ threadId, eventId: cacheScopeId, userId: actorUserId, anonSessionId })
+            : []
+        const useFollowUpContext =
+            threadHistory.length > 0 && isFollowUpQuery(cleanQuery, { isGlobalScope: cacheScopeId === "all" })
+        const activeHistory = useFollowUpContext ? threadHistory : []
+
+        let globalActiveEvents = []
+        if (!scopedEvent && threadHistory.length > 0) {
+            globalActiveEvents = await Event.find({ isPublished: true, isArchived: { $ne: true } })
+                .select("_id title")
+                .lean()
+                .catch(() => [])
+        }
+
+        const contextualResolution = resolveContextualCacheQuery({
+            query: cleanQuery,
+            threadHistory,
+            scopedEvent,
+            activeEvents: globalActiveEvents
+        })
+        const canUseCache = Boolean(contextualResolution.isResolved && contextualResolution.cacheQuery)
+        const resolvedCacheScopeId = contextualResolution.resolvedEventId || cacheScopeId
+        const resolvedCacheTitle = contextualResolution.resolvedEventTitle || scopedEvent?.title || ""
+
+        const cacheHitRes = canUseCache
+            ? await getCachedRagAnswerWithMeta({
+                  eventId: resolvedCacheScopeId,
+                  query: contextualResolution.cacheQuery,
+                  eventTitle: resolvedCacheTitle
+              })
+            : null
+        const cachedRag = cacheHitRes?.payload || null
+        const cacheSourceTag =
+            cacheHitRes?.tier === "l1"
+                ? "l1-cache"
+                : cacheHitRes?.tier === "semantic"
+                  ? "semantic-cache"
+                  : "redis-cache"
+
+        if (cachedRag?.answer) {
+            const normalizedCachedAnswer = normalizeAiResponseDates(cachedRag.answer)
+            await streamTextChunks(res, normalizedCachedAnswer, { chunkWords: 4, delayMs: 14 })
+            saveThreadTurn(normalizedCachedAnswer)
+            logRag({
+                eventObj: cachedRag.event ? { _id: cachedRag.event.id, title: cachedRag.event.title } : scopedEvent,
+                answer: normalizedCachedAnswer,
+                source: cacheSourceTag,
+                telemetry: {
+                    llmCalled: false,
+                    status: "success",
+                    source: cacheSourceTag,
+                    provider: "cache",
+                    model: cachedRag.model || ""
+                }
+            })
+            writeSseEvent(res, {
+                type: "done",
+                answer: normalizedCachedAnswer,
+                cached: true,
+                cacheTier: cacheHitRes?.tier || "redis",
+                source: cachedRag.source ? `${cachedRag.source} (Cached)` : "EventHub AI Cache",
+                followUpSuggestions:
+                    cachedRag.followUpSuggestions ||
+                    buildRagFollowUpSuggestions({
+                        query: cleanQuery,
+                        answer: normalizedCachedAnswer,
+                        event: cachedRag.event || scopedEvent || null,
+                        source: cacheSourceTag
+                    }),
+                ...(cachedRag.event ? { event: cachedRag.event } : {})
+            })
+            return res.end()
+        }
+
+        // 3. Rate-limit check for uncached LLM calls
+        recordRagObservabilityEvent("miss")
+        const rpmCheck = await checkAndConsumeLlmRpmSlot()
+        if (!rpmCheck.allowed) {
+            recordRagObservabilityEvent("429")
+            writeSseEvent(res, {
+                type: "error",
+                statusCode: 429,
+                retryAfterSec: rpmCheck.retryAfterSec || 30,
+                message: `AI assistant is handling high traffic (${rpmCheck.used}/${rpmCheck.limit} req/min). Please retry in ${rpmCheck.retryAfterSec || 30}s.`
+            })
+            return res.end()
+        }
+
+        const trafficNotice = rpmCheck.nearLimit
+            ? {
+                level: "high",
+                rpmUsed: rpmCheck.used,
+                rpmLimit: rpmCheck.limit,
+                message: `High chatbot traffic (${rpmCheck.used}/${rpmCheck.limit} req/min).`
+            }
+            : null
+
+        writeSseEvent(res, { type: "status", text: "Thinking..." })
+
+        // 4. Primary: Live token stream directly from Hugging Face Python AI (keeps hybrid retriever + reranker)
+        if (scopedEvent && process.env.PYTHON_AI_URL) {
+            let emittedAnyToken = false
+            try {
+                const upstream = await askRagStream(String(scopedEvent._id), cleanQuery, activeHistory, {
+                    signal: abortController.signal
+                })
+                const reader = upstream.body.getReader()
+                const decoder = new TextDecoder()
+                let sseBuffer = ""
+                let fullRaw = ""
+                let activePyModel = process.env.GROQ_RAG_MODEL || "openai/gpt-oss-20b"
+                let doneReceived = false
+
+                while (true) {
+                    const { value, done } = await reader.read()
+                    if (done) break
+                    sseBuffer += decoder.decode(value, { stream: true })
+                    const parts = sseBuffer.split("\n\n")
+                    sseBuffer = parts.pop() || ""
+
+                    for (const part of parts) {
+                        const line = part
+                            .split("\n")
+                            .find((l) => l.startsWith("data:"))
+                        if (!line) continue
+                        let evt
+                        try {
+                            evt = JSON.parse(line.slice(5).trim())
+                        } catch {
+                            continue
+                        }
+
+                        if (evt.type === "status" && evt.text && !emittedAnyToken) {
+                            writeSseEvent(res, { type: "status", text: evt.text })
+                        } else if (evt.type === "delta" && evt.text) {
+                            emittedAnyToken = true
+                            fullRaw += evt.text
+                            writeSseEvent(res, { type: "delta", text: evt.text })
+                        } else if (evt.type === "done") {
+                            doneReceived = true
+                            if (evt.model) activePyModel = evt.model
+                            if (evt.answer) fullRaw = evt.answer
+                        } else if (evt.type === "error") {
+                            throw new Error(evt.message || "Python RAG stream error")
+                        }
+                    }
+                }
+
+                if (!emittedAnyToken && !fullRaw) {
+                    throw new Error("Empty stream from Python RAG")
+                }
+
+                const finalAnswer = normalizeAiResponseDates(fullRaw.trim())
+                const pTok = estimateTokenCount(cleanQuery)
+                const cTok = estimateTokenCount(finalAnswer)
+                const eventSummary = {
+                    id: scopedEvent._id,
+                    title: scopedEvent.title,
+                    venue: scopedEvent.venue,
+                    startDate: scopedEvent.startDate,
+                    endDate: scopedEvent.endDate
+                }
+                const followUpSuggestions = buildRagFollowUpSuggestions({
+                    query: cleanQuery,
+                    answer: finalAnswer,
+                    event: scopedEvent,
+                    source: "python-rag-stream"
+                })
+
+                // Background cache write + thread history + telemetry (never delays final SSE frame)
+                saveThreadTurn(finalAnswer)
+                if (canUseCache && finalAnswer) {
+                    setCachedRagAnswer({
+                        eventId: String(scopedEvent._id),
+                        query: contextualResolution.cacheQuery,
+                        eventTitle: scopedEvent.title || resolvedCacheTitle,
+                        payload: {
+                            answer: finalAnswer,
+                            source: "EventHub Live RAG",
+                            model: activePyModel,
+                            event: eventSummary,
+                            followUpSuggestions
+                        },
+                        ttlSec: computeEventCacheTtlSec(scopedEvent)
+                    }).catch(() => {})
+                }
+                logRag({
+                    eventObj: scopedEvent,
+                    answer: finalAnswer,
+                    source: "python-rag-stream",
+                    telemetry: {
+                        llmCalled: true,
+                        source: "python-rag-stream",
+                        provider: "python-ai",
+                        model: activePyModel,
+                        promptTokens: pTok,
+                        completionTokens: cTok,
+                        totalTokens: pTok + cTok,
+                        estimatedTokens: true
+                    }
+                })
+
+                writeSseEvent(res, {
+                    type: "done",
+                    answer: finalAnswer,
+                    source: "EventHub Live RAG",
+                    cached: false,
+                    event: eventSummary,
+                    followUpSuggestions,
+                    ...(trafficNotice ? { trafficNotice } : {}),
+                    ...(doneReceived ? {} : { partial: true })
+                })
+                return res.end()
+            } catch (pyStreamErr) {
+                logger.warn("RAG_STREAM_FALLBACK", `Python RAG stream unavailable (${pyStreamErr.message}); switching to Node RAG`)
+                if (emittedAnyToken) {
+                    // Do not mix a fallback answer onto partial streamed tokens
+                    return res.end()
+                }
+            }
+        }
+
+        // 5. Fallback / Multi-event ("all"): Node RAG engine -> streamed smoothly & cached
+        writeSseEvent(res, { type: "status", text: "Searching campus records..." })
+        let eventsList = []
+        let targetEvent = scopedEvent
+        if (!targetEvent) {
+            eventsList = await Event.find({
+                status: { $nin: ["Deleted", "Draft"] },
+                isPublished: true,
+                isArchived: { $ne: true },
+                isAiChatEnabled: { $ne: false }
+            })
+                .sort({ startDate: 1 })
+                .limit(10)
+                .lean()
+            if (!eventsList.length) {
+                writeSseEvent(res, { type: "error", statusCode: 404, message: "No active events available" })
+                return res.end()
+            }
+            if (eventsList.length === 1) targetEvent = eventsList[0]
+        }
+
+        let nodePayload = null
+        let nodeTelemetry = null
+        let sourceTag = "node-rag-stream"
+        try {
+            const nodeRes = await generateNodeRagAnswer({
+                event: targetEvent,
+                eventsList,
+                query: cleanQuery,
+                db: mongoose.connection?.db,
+                history: activeHistory
+            })
+            if (nodeRes) {
+                const { _telemetry, ...clientPayload } = nodeRes
+                clientPayload.answer = normalizeAiResponseDates(clientPayload.answer || "")
+                nodePayload = clientPayload
+                nodeTelemetry = _telemetry || { llmCalled: true, source: "node-rag-stream", provider: "groq" }
+            }
+        } catch (nodeErr) {
+            logger.warn("RAG_NODE_STREAM_FALLBACK", `Node RAG error (${nodeErr.message}); using deterministic KB`)
+        }
+
+        if (!nodePayload?.answer) {
+            const kbEvent = targetEvent || eventsList[0]
+            sourceTag = "fallback-kb"
+            nodePayload = {
+                answer: buildEventKnowledgeAnswer(kbEvent, cleanQuery),
+                source: "Campus Event Knowledge Base",
+                event: kbEvent
+                    ? {
+                        id: kbEvent._id,
+                        title: kbEvent.title,
+                        venue: kbEvent.venue,
+                        startDate: kbEvent.startDate,
+                        endDate: kbEvent.endDate
+                    }
+                    : null
+            }
+            nodeTelemetry = { llmCalled: false, status: "fallback", source: "fallback-kb", provider: "deterministic" }
+        }
+
+        writeSseEvent(res, { type: "status", text: "Generating answer..." })
+        await streamTextChunks(res, nodePayload.answer, { chunkWords: 4, delayMs: 14 })
+
+        const followUpSuggestions = buildRagFollowUpSuggestions({
+            query: cleanQuery,
+            answer: nodePayload.answer,
+            event: targetEvent || nodePayload.event || null,
+            source: sourceTag
+        })
+
+        saveThreadTurn(nodePayload.answer)
+        if (canUseCache && sourceTag !== "fallback-kb") {
+            setCachedRagAnswer({
+                eventId: resolvedCacheScopeId,
+                query: contextualResolution.cacheQuery,
+                eventTitle: targetEvent?.title || resolvedCacheTitle,
+                payload: {
+                    ...nodePayload,
+                    model: nodeTelemetry?.model || "",
+                    followUpSuggestions
+                },
+                ttlSec: targetEvent ? computeEventCacheTtlSec(targetEvent) : 600
+            }).catch(() => {})
+        }
+
+        logRag({
+            eventObj: targetEvent || eventsList[0] || null,
+            answer: nodePayload.answer,
+            status: sourceTag === "fallback-kb" ? "fallback" : "success",
+            source: sourceTag,
+            telemetry: nodeTelemetry
+        })
+
+        writeSseEvent(res, {
+            type: "done",
+            ...nodePayload,
+            cached: false,
+            followUpSuggestions,
+            ...(trafficNotice ? { trafficNotice } : {})
+        })
+        return res.end()
+    } catch (err) {
+        logger.warn("RAG_STREAM_UNHANDLED", err?.message || "Unexpected RAG stream failure")
+        if (!res.headersSent) {
+            return res.status(500).json(new ApiError(500, "Failed to stream AI response"))
+        }
+        writeSseEvent(res, { type: "error", message: "Unable to complete response right now." })
+        return res.end()
+    }
+}
 
 export const handleAgentQuery = asyncHandler(async (req, res) => {
     const t0 = Date.now()

@@ -1,6 +1,7 @@
 import { Router } from "express"
 import {
     handleRagChat,
+    handleRagChatStream,
     handleAgentQuery,
     handleUploadEventPdf,
     handleSyncEventNotice,
@@ -20,6 +21,7 @@ const router = Router()
 
 // Public / Student RAG Chatbot (reads knowledge base internally server-side)
 router.route("/rag/chat").post(blockRestrictedIfLoggedIn, checkAiSwitch, ragChatRateLimiter, handleRagChat)
+router.route("/rag/chat/stream").post(blockRestrictedIfLoggedIn, checkAiSwitch, ragChatRateLimiter, handleRagChatStream)
 
 // Organiser / Coordinator AI Operations Agent
 router.route("/agent/query").post(verifyJWT, blockRestricted, checkAiSwitch, aiOpsRateLimiter, handleAgentQuery)

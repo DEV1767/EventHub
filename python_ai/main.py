@@ -17,7 +17,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+import json
 from fastapi import FastAPI, APIRouter, UploadFile, File, Form, HTTPException, Header, Depends, status
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from bson import ObjectId
@@ -323,6 +325,36 @@ def list_event_documents_and_notices(event_id: str):
             "notices": [],
             "error": str(e)
         }
+
+
+@api_router.post("/api/rag/chat/stream")
+def student_rag_chat_stream(payload: RagChatRequest):
+    ai_logger.header("Student RAG Chat Stream Request")
+    ai_logger.info("CHAT_STREAM_QUERY", f"Event ID: {payload.event_id} | User Query: \"{payload.query}\"")
+
+    def event_stream():
+        try:
+            yield f"data: {json.dumps({'type': 'status', 'text': 'Thinking...'})}\n\n"
+            rag = AdvanceEventRAG.from_event_id(payload.event_id, qdrant_service=get_qdrant())
+            if not rag:
+                yield f"data: {json.dumps({'type': 'error', 'message': 'Event not found'})}\n\n"
+                return
+
+            for event in rag.ask_stream(payload.query, history=payload.history or []):
+                yield f"data: {json.dumps(event)}\n\n"
+        except Exception as e:
+            ai_logger.error("RAG_STREAM_ERROR", f"Error streaming RAG for query '{payload.query}'", e)
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @api_router.post("/api/rag/chat")

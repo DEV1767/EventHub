@@ -122,6 +122,61 @@ export const askRag = async (eventId, query, history = []) => {
     }
 }
 
+export const askRagStream = async (eventId, query, history = [], { signal } = {}) => {
+    if (Date.now() < pythonRagCooldownUntil) {
+        throw new Error("Python RAG cooling down after recent failure; using fast Node RAG")
+    }
+
+    if (redisClient.isOpen) {
+        const sharedCooldown = await redisClient.get(PYTHON_RAG_COOLDOWN_KEY).catch(() => null)
+        if (sharedCooldown) {
+            pythonRagCooldownUntil = Math.max(pythonRagCooldownUntil, Date.now() + 30000)
+            throw new Error("Python RAG cooling down across cluster; using fast Node RAG")
+        }
+    }
+
+    const body = {
+        event_id: String(eventId),
+        query
+    }
+    if (Array.isArray(history) && history.length > 0) {
+        body.history = history
+    }
+
+    const timeoutSignal = AbortSignal.timeout(15000)
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+
+    try {
+        const response = await fetch(`${AI_BASE_URL}/api/rag/chat/stream`, {
+            method: "POST",
+            headers: getInternalHeaders({
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream"
+            }),
+            body: JSON.stringify(body),
+            signal: combinedSignal
+        })
+
+        if (!response.ok || !response.body) {
+            const errText = await response.text().catch(() => "")
+            throw new Error(`RAG Stream Error (${response.status}): ${errText}`)
+        }
+
+        pythonRagCooldownUntil = 0
+        return response
+    } catch (err) {
+        if (err?.name !== "AbortError" || !signal?.aborted) {
+            pythonRagCooldownUntil = Date.now() + PYTHON_RAG_COOLDOWN_MS
+            if (redisClient.isOpen) {
+                redisClient
+                    .set(PYTHON_RAG_COOLDOWN_KEY, "1", { EX: Math.ceil(PYTHON_RAG_COOLDOWN_MS / 1000) })
+                    .catch(() => {})
+            }
+        }
+        throw err
+    }
+}
+
 export const syncTextNoticeToVectorStore = async (eventId, text, title = "", docType = "notice") => {
     const response = await timed("gemini", () => fetch(`${AI_BASE_URL}/api/documents/sync-text`, {
         method: "POST",
