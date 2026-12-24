@@ -153,7 +153,7 @@ const parseSettlementDetails = async (
  */
 export const getMySavedPayoutDetails = asyncHandler(async (req, res) => {
     const userDoc = await User.findById(req.user._id)
-        .select("savedPayoutUpiId savedPayoutBank +savedPayoutBank.accountNumber")
+        .select("savedPayoutUpiId savedPayoutBank.accountHolderName savedPayoutBank.accountNumberLast4 savedPayoutBank.ifscCode savedPayoutBank.bankName +savedPayoutBank.accountNumber")
         .lean()
 
     const sb = userDoc?.savedPayoutBank
