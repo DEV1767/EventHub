@@ -1502,8 +1502,14 @@ export const submitFinalPayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Initial registration payment must be verified before submitting final payment")
     }
 
-    if (["pending", "verified"].includes(team.finalPayment?.status)) {
-        throw new ApiError(400, `Final participation payment is already ${team.finalPayment.status}`)
+    const hasSubmittedFinalProof = Boolean(
+        team.finalPayment?.transactionId || team.finalPayment?.paymentScreenshot?.url
+    )
+    if (team.finalPayment?.status === "verified") {
+        throw new ApiError(400, "Final participation payment is already verified")
+    }
+    if (team.finalPayment?.status === "pending" && hasSubmittedFinalProof) {
+        throw new ApiError(400, "Final participation payment proof is already submitted and pending verification")
     }
 
     if (typeof transactionId !== "string" || !/^\d{12}$/.test(transactionId.trim())) {

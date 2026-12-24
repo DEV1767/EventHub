@@ -113,6 +113,13 @@ const getBrevoAccounts = () => {
     return accounts
 }
 
+export const getEmailDailyLimit = () => {
+    const explicit = Number(process.env.EMAIL_DAILY_LIMIT)
+    if (Number.isFinite(explicit) && explicit > 0) return explicit
+    const brevoCount = getBrevoAccounts().length
+    return Math.max(1, brevoCount) * 300
+}
+
 const sendViaBrevo = async ({ to, subject, html, attachments = [] }, account = null) => {
     const target = account || getBrevoAccounts()[0]
     if (!target) {

@@ -27,6 +27,7 @@ import {
 import { computePercentiles, createEmptyBuckets, mergeBuckets } from "../utils/histogram.js"
 import { hashTarget, withAudit } from "../services/audit.service.js"
 import { getDailyEmailSummary, recordEmailQueued } from "../services/emailLog.service.js"
+import { getEmailDailyLimit } from "../utils/email.js"
 import { getDailyAiSummary } from "../services/aiTelemetry.service.js"
 import { getEffectiveLoggingState, getOpsSnapshot } from "../services/opsConfig.service.js"
 import {
@@ -203,7 +204,7 @@ export const getAdminOverview = asyncHandler(async (req, res) => {
         mergeBuckets(totalBuckets, row.latencyBuckets)
     }
 
-    const dailyLimit = Number(process.env.EMAIL_DAILY_LIMIT) || 300
+    const dailyLimit = getEmailDailyLimit()
     const sentToday = Number(emailDailySummary?.sent || 0)
 
     const payload = {
@@ -631,7 +632,7 @@ export const getAdminEmails = asyncHandler(async (req, res) => {
         getDailyEmailSummary().catch(() => ({ sent: 0, failed: 0, retried: 0, queued: 0 }))
     ])
 
-    const dailyLimit = Number(process.env.EMAIL_DAILY_LIMIT) || 300
+    const dailyLimit = getEmailDailyLimit()
     const payload = {
         dataAsOf: new Date().toISOString(),
         range: parsedRange.key,

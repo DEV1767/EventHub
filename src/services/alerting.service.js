@@ -5,7 +5,7 @@ import { getErrorGroupModel } from "../models/log/errorGroup.model.js"
 import { getEmailLogModel } from "../models/log/emailLog.model.js"
 import { getAlertLogModel } from "../models/log/alertLog.model.js"
 import { getOpsSnapshot } from "./opsConfig.service.js"
-import { sendDirectEmail, transporter } from "../utils/email.js"
+import { sendDirectEmail, transporter, getEmailDailyLimit } from "../utils/email.js"
 import { maskSensitiveText } from "../utils/logSanitizer.js"
 import { getDailyEmailSummary, recordEmailDelivery } from "./emailLog.service.js"
 
@@ -174,7 +174,7 @@ export const evaluateAlertsInFlush = async () => {
         const todayKey = getUtcDayKey()
         const dailySummary = await getDailyEmailSummary().catch(() => ({ sent: 0 }))
         const sentToday = Number(dailySummary?.sent || 0)
-        const dailyLimit = Number(process.env.EMAIL_DAILY_LIMIT) || 300
+        const dailyLimit = getEmailDailyLimit()
         const usagePct = dailyLimit > 0 ? (sentToday / dailyLimit) * 100 : 0
 
         if (usagePct >= 95) {
