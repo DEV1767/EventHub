@@ -16,7 +16,7 @@ import { qstashClient } from "../config/qstash.js"
 import { ApiError, ApiResponse } from "../utils/apiHandler.js"
 import asyncHandler from "../utils/asyncHandler.js"
 import { debouncedFlushBeforeRead, flushLogBuffer } from "../services/logFlush.service.js"
-import { LOG_BUFFER_KEY } from "../services/logBuffer.service.js"
+import { LOG_BUFFER_KEY, NOISY_AUTH_ERROR_MESSAGES } from "../services/logBuffer.service.js"
 import { batchLookupUsers } from "../services/adminUserLookup.service.js"
 import {
     getAdminCache,
@@ -311,7 +311,10 @@ export const getAdminEndpoints = asyncHandler(async (req, res) => {
         }
     }
 
-    const recentGroups = await ErrorGroup.find({ lastSeen: { $gte: range.since } })
+    const recentGroups = await ErrorGroup.find({
+        lastSeen: { $gte: range.since },
+        message: { $nin: NOISY_AUTH_ERROR_MESSAGES }
+    })
         .sort({ count: -1 })
         .limit(100)
         .lean()
@@ -373,10 +376,11 @@ export const getAdminEndpoints = asyncHandler(async (req, res) => {
 })
 
 export const getAdminErrorGroups = asyncHandler(async (req, res) => {
-    const { range = "24h", category = "", resolved = "all", refresh } = req.query
+    const { range = "24h", category = "", resolved = "all", includeNoise = "false", refresh } = req.query
     const parsedRange = parseRange(range, "24h")
     const forceRefresh = refresh === "true"
-    const cacheKey = `admin:cache:monitor:errgroups:${parsedRange.key}:${category}:${resolved}`
+    const showNoise = includeNoise === "true"
+    const cacheKey = `admin:cache:monitor:errgroups:${parsedRange.key}:${category}:${resolved}:${showNoise}`
 
     if (!forceRefresh) {
         const cached = await getAdminCache(cacheKey)
@@ -398,6 +402,9 @@ export const getAdminErrorGroups = asyncHandler(async (req, res) => {
     if (category) filter.category = String(category).trim()
     if (resolved === "true") filter.resolved = true
     else if (resolved === "false") filter.resolved = false
+    if (!showNoise) {
+        filter.message = { $nin: NOISY_AUTH_ERROR_MESSAGES }
+    }
 
     const groups = await ErrorGroup.find(filter)
         .sort({ count: -1, lastSeen: -1 })
@@ -431,11 +438,13 @@ export const getAdminLogs = asyncHandler(async (req, res) => {
         cursor,
         limit = 25,
         scope = "app",
+        includeNoise = "false",
         refresh
     } = req.query
 
+    const showNoise = includeNoise === "true"
     const forceRefresh = refresh === "true"
-    const cacheKey = `admin:cache:monitor:logs:${JSON.stringify({ requestId, route, status, category, userId, eventId, ip, serverName, from, to, cursor, limit, scope })}`
+    const cacheKey = `admin:cache:monitor:logs:${JSON.stringify({ requestId, route, status, category, userId, eventId, ip, serverName, from, to, cursor, limit, scope, includeNoise: showNoise })}`
     if (!forceRefresh) {
         const cached = await getAdminCache(cacheKey)
         if (cached) {
@@ -472,6 +481,14 @@ export const getAdminLogs = asyncHandler(async (req, res) => {
             filter.actorType = { $ne: "admin" }
             if (!route) {
                 filter.route = { $not: /^\/api\/v1\/admin/ }
+            }
+            if (!showNoise) {
+                filter.$nor = [
+                    {
+                        status: 401,
+                        errorMessage: { $in: NOISY_AUTH_ERROR_MESSAGES }
+                    }
+                ]
             }
         }
     }

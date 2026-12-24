@@ -57,7 +57,7 @@ let inFlightRefresh = null
 
 const getRefreshIntervalMs = () => {
     const sec = Number(process.env.CONFIG_REFRESH_SECONDS)
-    return (Number.isFinite(sec) && sec > 0 ? sec : 60) * 1000
+    return (Number.isFinite(sec) && sec > 0 ? sec : 300) * 1000
 }
 
 export const getReliableClientIp = (req) => {

@@ -49,6 +49,21 @@ export const shouldIgnoreRoute = (rawPath, routePattern) => {
     })
 }
 
+export const NOISY_AUTH_ERROR_MESSAGES = [
+    "Unauthorized request: No token provided",
+    "Refresh token is missing"
+]
+
+const NOISY_AUTH_ERROR_SET = new Set(NOISY_AUTH_ERROR_MESSAGES.map((m) => m.toLowerCase()))
+
+export const isNoisyAuthLog = ({ status, route, errorMessage } = {}) => {
+    if (Number(status) !== 401) return false
+    const cleanRoute = String(route || "").split("?")[0]
+    if (cleanRoute.startsWith("/api/v1/admin")) return false
+    const cleanMessage = String(errorMessage || "").trim().toLowerCase()
+    return NOISY_AUTH_ERROR_SET.has(cleanMessage)
+}
+
 export const resetBufferSheddingState = () => {
     sheddingSuccessUntil = 0
 }

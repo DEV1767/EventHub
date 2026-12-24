@@ -1,5 +1,5 @@
 import crypto from "crypto"
-import { pushRequestLogToBuffer, shouldIgnoreRoute } from "../services/logBuffer.service.js"
+import { isNoisyAuthLog, pushRequestLogToBuffer, shouldIgnoreRoute } from "../services/logBuffer.service.js"
 import { computeErrorFingerprint, classifyError } from "../utils/errorClassifier.js"
 import {
     extractClientIp,
@@ -56,6 +56,11 @@ export const requestLogger = (req, res, next) => {
             }
 
             const isError = status >= 400
+            const rawMessage = isError ? res.locals.errorMessage || `HTTP ${status}` : ""
+            if (isNoisyAuthLog({ status, route: routePattern, errorMessage: rawMessage })) {
+                return
+            }
+
             const { mode: loggingMode } = getEffectiveLoggingState()
             if (loggingMode !== "full" && !isError) {
                 return
@@ -70,7 +75,6 @@ export const requestLogger = (req, res, next) => {
             let errorCategory = null
 
             if (isError) {
-                const rawMessage = res.locals.errorMessage || `HTTP ${status}`
                 const rawStack = res.locals.errorStack || ""
                 errorMessage = maskSensitiveText(rawMessage, 500)
                 stack = rawStack ? maskSensitiveText(rawStack, 4000) : ""

@@ -121,11 +121,36 @@ const handleAutoFlagOn429 = async ({ req, userId, snapshot }) => {
 }
 
 const incrWindow = async (key, windowSec) => {
-    const count = await redisClient.incr(key)
-    if (count === 1) {
-        await redisClient.expire(key, windowSec)
+    try {
+        const res = await redisClient.multi().incr(key).expire(key, windowSec, "NX").exec()
+        return Number(res?.[0] ?? 1)
+    } catch {
+        const count = await redisClient.incr(key)
+        if (count === 1) {
+            await redisClient.expire(key, windowSec)
+        }
+        return count
     }
-    return count
+}
+
+const checkInMemoryRateLimit = ({ limiterName, subjectKey, bucket, limit, windowSec, res }) => {
+    const store = (globalThis.__ehMemoryRateLimitStore ||= new Map())
+    if (store.size > 10000) {
+        const firstKey = store.keys().next().value
+        if (firstKey) store.delete(firstKey)
+    }
+    const memKey = `rl:${limiterName}:${subjectKey}:${bucket}`
+    const now = Date.now()
+    const entry = store.get(memKey) || { count: 0, expiresAt: now + windowSec * 1000 }
+    if (now > entry.expiresAt) {
+        entry.count = 0
+        entry.expiresAt = now + windowSec * 1000
+    }
+    entry.count += 1
+    store.set(memKey, entry)
+    res.setHeader("RateLimit-Limit", String(limit))
+    res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - entry.count)))
+    return entry.count
 }
 
 /**
@@ -181,16 +206,29 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
                 return next()
             }
 
-            await ConnectRedis()
             const bucket = Math.floor(Date.now() / (windowSec * 1000))
 
-            if (!redisClient.isOpen) {
-                // Bounded in-memory fallback when Redis is unavailable (never fail open on auth/OTP/payment/admin)
-                const fallbackStore = (globalThis.__ehMemoryRateLimitStore ||= new Map())
-                if (fallbackStore.size > 10000) {
-                    const firstKey = fallbackStore.keys().next().value
-                    if (firstKey) fallbackStore.delete(firstKey)
+            // Keep the high-ceiling default API limiter in RAM to save Upstash commands.
+            // All sensitive routes (auth, otp, register, payment, upload, ai, analytics, scanner) still use Redis.
+            if (limiterName === "default") {
+                const memSubject = userId ? `user:${userId}` : `ip:${ip}`
+                const count = checkInMemoryRateLimit({
+                    limiterName,
+                    subjectKey: memSubject,
+                    bucket,
+                    limit,
+                    windowSec,
+                    res
+                })
+                if (count > limit) {
+                    return next(new ApiError(429, message))
                 }
+                return next()
+            }
+
+            await ConnectRedis()
+
+            if (!redisClient.isOpen) {
                 const rawEmail =
                     cfg.keyMode === "email_ip" && typeof req.body?.email === "string"
                         ? req.body.email.trim().toLowerCase()
@@ -199,17 +237,15 @@ export const createDynamicRateLimiter = (limiterName, { message = "Too many requ
                     cfg.keyMode === "email_ip"
                         ? rawEmail ? `email:${rawEmail}:${ip}` : `noemail:${ip}`
                         : userId ? `user:${userId}` : `ip:${ip}`
-                const memKey = `rl:${limiterName}:${fallbackSubject}:${bucket}`
-                const entry = fallbackStore.get(memKey) || { count: 0, expiresAt: Date.now() + windowSec * 1000 }
-                if (Date.now() > entry.expiresAt) {
-                    entry.count = 0
-                    entry.expiresAt = Date.now() + windowSec * 1000
-                }
-                entry.count += 1
-                fallbackStore.set(memKey, entry)
-                res.setHeader("RateLimit-Limit", String(limit))
-                res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - entry.count)))
-                if (entry.count > limit) {
+                const count = checkInMemoryRateLimit({
+                    limiterName,
+                    subjectKey: fallbackSubject,
+                    bucket,
+                    limit,
+                    windowSec,
+                    res
+                })
+                if (count > limit) {
                     return next(new ApiError(429, message))
                 }
                 return next()

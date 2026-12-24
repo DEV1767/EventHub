@@ -579,6 +579,7 @@ export const createEvent = asyncHandler(async (req, res) => {
     })
 
     await deleteCache(`events:${req.user.collegename}`)
+    invalidateEventsL1Cache()
     await deleteCachePattern("events:*")
     invalidateEventRagCache(event._id).catch(() => {})
     invalidateCollegeAnalyticsCaches(event.collegename, event._id).catch(() => {})
@@ -638,6 +639,32 @@ const serializePublicEvent = (eventData, { includePayment = false } = {}) => {
     }
 }
 
+const EVENTS_L1_TTL_MS = 30 * 1000
+const EVENTS_L1_MAX = 100
+const eventsL1Cache = new Map()
+
+const getEventsL1 = (key) => {
+    const entry = eventsL1Cache.get(key)
+    if (!entry) return null
+    if (Date.now() > entry.expiresAt) {
+        eventsL1Cache.delete(key)
+        return null
+    }
+    return entry.data
+}
+
+const setEventsL1 = (key, data) => {
+    if (eventsL1Cache.size >= EVENTS_L1_MAX) {
+        const oldestKey = eventsL1Cache.keys().next().value
+        if (oldestKey) eventsL1Cache.delete(oldestKey)
+    }
+    eventsL1Cache.set(key, { data, expiresAt: Date.now() + EVENTS_L1_TTL_MS })
+}
+
+export const invalidateEventsL1Cache = () => {
+    eventsL1Cache.clear()
+}
+
 export const getAllEvents = asyncHandler(async (req, res) => {
     const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1)
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 10))
@@ -646,10 +673,28 @@ export const getAllEvents = asyncHandler(async (req, res) => {
     const search = typeof req.query.search === "string" ? req.query.search.trim() : ""
     const rawCollege = req.user?.collegename || (typeof req.query.collegename === "string" ? req.query.collegename : "")
     const collegename = rawCollege.trim()
+    const bustCache = Boolean(req.query._v)
 
     const cacheKey = `events:pub:${collegename || "all"}:${status || "all"}:${category || "all"}:${search || "all"}:${page}:${limit}`
-    const cachedData = await getCache(cacheKey)
+    if (!bustCache) {
+        const l1Data = getEventsL1(cacheKey)
+        if (l1Data) {
+            const refreshed = {
+                ...l1Data,
+                events: Array.isArray(l1Data.events)
+                    ? l1Data.events.map((ev) => serializePublicEvent(enrichEventRegistrationState(ev), { includePayment: false }))
+                    : []
+            }
+            res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=60")
+            return res.status(200).json(
+                new ApiResponse(200, refreshed, "Events fetched from cache")
+            )
+        }
+    }
+
+    const cachedData = bustCache ? null : await getCache(cacheKey)
     if (cachedData) {
+        setEventsL1(cacheKey, cachedData)
         const refreshed = {
             ...cachedData,
             events: Array.isArray(cachedData.events)
@@ -730,9 +775,13 @@ export const getAllEvents = asyncHandler(async (req, res) => {
         totalPages: Math.ceil(totalEvents / limit)
     }
 
+    setEventsL1(cacheKey, responseData)
     await setCache(cacheKey, responseData, 300)
 
-    res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=60")
+    res.setHeader(
+        "Cache-Control",
+        bustCache ? "private, no-store" : "public, max-age=60, s-maxage=300, stale-while-revalidate=60"
+    )
     return res.status(200).json(
         new ApiResponse(200, responseData, "Events fetched successfully")
     )
@@ -1200,6 +1249,7 @@ export const updateEvent = asyncHandler(async (req, res) => {
     await deleteCache(`event:${event._id}`)
     await deleteCache(`event:pub:${event._id}`)
     await deleteCache(`events:${event.collegename}`)
+    invalidateEventsL1Cache()
     await deleteCachePattern("events:*")
     invalidateEventRagCache(event._id).catch(() => {})
     invalidateCollegeAnalyticsCaches(event.collegename, event._id).catch(() => {})
@@ -1328,6 +1378,7 @@ export const inviteCoordinator = asyncHandler(async (req, res) => {
 
     await deleteCache(`event:${event._id}`)
     await deleteCache(`event:pub:${event._id}`)
+    invalidateEventsL1Cache()
     await deleteCachePattern("events:*")
     if (event.collegename) {
         await deleteCache(`events:${event.collegename}`)
@@ -1417,6 +1468,7 @@ export const removeCoordinator = asyncHandler(async (req, res) => {
 
     await deleteCache(`event:${event._id}`)
     await deleteCache(`event:pub:${event._id}`)
+    invalidateEventsL1Cache()
     await deleteCachePattern("events:*")
     if (event.collegename) {
         await deleteCache(`events:${event.collegename}`)
@@ -1567,6 +1619,7 @@ export const assignMentor = asyncHandler(async (req, res) => {
 
     await deleteCache(`event:${event._id}`)
     await deleteCache(`event:pub:${event._id}`)
+    invalidateEventsL1Cache()
     await deleteCachePattern("events:*")
     if (event.collegename) {
         await deleteCache(`events:${event.collegename}`)
@@ -1611,6 +1664,7 @@ export const removeMentor = asyncHandler(async (req, res) => {
 
     await deleteCache(`event:${event._id}`)
     await deleteCache(`event:pub:${event._id}`)
+    invalidateEventsL1Cache()
     await deleteCachePattern("events:*")
     if (event.collegename) {
         await deleteCache(`events:${event.collegename}`)
@@ -1826,6 +1880,7 @@ export const deleteEvent = asyncHandler(async (req, res) => {
         deleteCache(`event:${id}`),
         deleteCache(`event:pub:${id}`),
         deleteCache(`events:${event.collegename}`),
+        invalidateEventsL1Cache(),
         deleteCachePattern("events:*"),
         invalidateAdminCacheByPrefix("admin:cache:mgmt:")
     ])
