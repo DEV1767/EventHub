@@ -105,11 +105,25 @@ const getDelAtomically = async (key) => {
     )
 }
 
-export const requestStepUpOtp = async ({ admin, action, target, req }) => {
+const MAX_PIN_ATTEMPTS = 5
+const PIN_ATTEMPT_WINDOW_SECONDS = 15 * 60
+
+const getConfiguredStepUpPin = () => {
+    const raw = (process.env.ADMIN_STEPUP_PIN || "").trim()
+    return /^\d{4,8}$/.test(raw) ? raw : ""
+}
+
+export const isStepUpPinConfigured = () => Boolean(getConfiguredStepUpPin())
+
+const hashPinValue = (pin) => {
+    return crypto.createHmac("sha256", getOtpPepper()).update(`pin:${String(pin).trim()}`).digest("hex")
+}
+
+export const requestStepUpOtp = async ({ admin, action, target, req, mode = "auto" }) => {
     await ConnectAdminRedis()
     const actionDef = getActionDefinition(action)
     if (!actionDef || !actionDef.requiresOtp) {
-        const err = new Error("Action does not exist or does not support step-up OTP")
+        const err = new Error("Action does not exist or does not support step-up verification")
         err.statusCode = 400
         throw err
     }
@@ -121,6 +135,17 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
         const err = new Error("Step-up verification is temporarily locked due to repeated failed attempts")
         err.statusCode = 429
         throw err
+    }
+
+    const summary = actionDef.describe(target)
+    if (mode !== "otp" && isStepUpPinConfigured()) {
+        return {
+            mode: "pin",
+            stepUpId: "",
+            action: actionDef.key,
+            summary,
+            expiresAt: null
+        }
     }
 
     const cooldownKey = `${COOLDOWN_PREFIX}${adminIdStr}`
@@ -168,7 +193,6 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
         EX: OTP_TTL_SECONDS
     })
 
-    const summary = actionDef.describe(target)
     const ip = req?.ip || req?.headers?.["x-forwarded-for"] || ""
     const targetStr = typeof target === "string" ? target : JSON.stringify(target || {})
 
@@ -216,10 +240,110 @@ export const requestStepUpOtp = async ({ admin, action, target, req }) => {
     })
 
     return {
+        mode: "otp",
         stepUpId,
         action: actionDef.key,
         summary,
         expiresAt: expiresAt.toISOString()
+    }
+}
+
+export const verifyStepUpPin = async ({ admin, action, target, pin, req }) => {
+    await ConnectAdminRedis()
+    const configuredPin = getConfiguredStepUpPin()
+    if (!configuredPin) {
+        const err = new Error("Admin step-up PIN is not configured")
+        err.statusCode = 400
+        throw err
+    }
+
+    const actionDef = getActionDefinition(action)
+    if (!actionDef || !actionDef.requiresOtp) {
+        const err = new Error("Action does not exist or does not support step-up verification")
+        err.statusCode = 400
+        throw err
+    }
+
+    const adminIdStr = String(admin._id)
+    const isLocked = await adminRedisClient.get(`${LOCKED_PREFIX}${adminIdStr}`)
+    if (isLocked) {
+        const err = new Error("Step-up verification is locked for 15 minutes due to repeated failures")
+        err.statusCode = 429
+        throw err
+    }
+
+    const attemptKey = `${OTP_KEY_PREFIX}pin_att:${adminIdStr}`
+    const attemptNum = await adminRedisClient.incr(attemptKey)
+    if (attemptNum === 1) {
+        await adminRedisClient.expire(attemptKey, PIN_ATTEMPT_WINDOW_SECONDS)
+    }
+    if (attemptNum > MAX_PIN_ATTEMPTS) {
+        await adminRedisClient.set(`${LOCKED_PREFIX}${adminIdStr}`, "1", { EX: STEPUP_LOCK_SECONDS })
+        await adminRedisClient.del(attemptKey)
+        const err = new Error("Too many invalid PIN attempts. Step-up locked for 15 minutes.")
+        err.statusCode = 429
+        throw err
+    }
+
+    const expectedBuf = Buffer.from(hashPinValue(configuredPin), "utf8")
+    const providedBuf = Buffer.from(hashPinValue(pin), "utf8")
+    const isMatch = expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf)
+
+    if (!isMatch) {
+        if (attemptNum >= MAX_PIN_ATTEMPTS) {
+            await adminRedisClient.set(`${LOCKED_PREFIX}${adminIdStr}`, "1", { EX: STEPUP_LOCK_SECONDS })
+            await adminRedisClient.del(attemptKey)
+        }
+        await recordAuthOrSystemAudit({
+            req,
+            actorType: "admin",
+            adminId: admin._id,
+            adminEmail: admin.email,
+            action: "admin.pin.failed",
+            target: { type: "stepup", id: actionDef.key },
+            status: "failed",
+            error: `Invalid step-up PIN attempt ${attemptNum}/${MAX_PIN_ATTEMPTS}`
+        })
+        const remaining = Math.max(0, MAX_PIN_ATTEMPTS - attemptNum)
+        const err = new Error(
+            remaining > 0
+                ? `Invalid PIN. ${remaining} attempt(s) remaining.`
+                : "Invalid PIN. Step-up locked for 15 minutes."
+        )
+        err.statusCode = remaining > 0 ? 400 : 429
+        throw err
+    }
+
+    await adminRedisClient.del(attemptKey)
+
+    const targetHash = hashTarget(target)
+    const stepUpToken = crypto.randomBytes(32).toString("hex")
+    const tokenHash = hashStepUpToken(stepUpToken)
+
+    await adminRedisClient.set(
+        `${TOKEN_KEY_PREFIX}${tokenHash}`,
+        JSON.stringify({
+            adminId: adminIdStr,
+            sessionId: String(req?.adminSessionId || ""),
+            action: actionDef.key,
+            targetHash
+        }),
+        { EX: TOKEN_TTL_SECONDS }
+    )
+
+    await recordAuthOrSystemAudit({
+        req,
+        actorType: "admin",
+        adminId: admin._id,
+        adminEmail: admin.email,
+        action: "admin.pin.verified",
+        target: { type: "stepup", id: actionDef.key },
+        status: "done"
+    })
+
+    return {
+        stepUpToken,
+        expiresAt: new Date(Date.now() + TOKEN_TTL_SECONDS * 1000).toISOString()
     }
 }
 
@@ -408,7 +532,9 @@ export const consumeStepUpToken = async ({ token, adminId, sessionId = "", actio
 }
 
 export default {
+    isStepUpPinConfigured,
     requestStepUpOtp,
+    verifyStepUpPin,
     verifyStepUpOtp,
     consumeStepUpToken
 }

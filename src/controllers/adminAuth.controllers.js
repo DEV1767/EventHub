@@ -12,7 +12,7 @@ import {
     isAdminLoginLocked,
     recordAdminFailedLogin
 } from "../services/adminSession.service.js"
-import { requestStepUpOtp, verifyStepUpOtp } from "../services/stepUp.service.js"
+import { requestStepUpOtp, verifyStepUpOtp, verifyStepUpPin } from "../services/stepUp.service.js"
 import { recordAuthOrSystemAudit, withAudit } from "../services/audit.service.js"
 import { connectLogDb } from "../config/logDb.js"
 import { getAdminAuditModel } from "../models/log/adminAudit.model.js"
@@ -43,13 +43,21 @@ const loginSchema = Joi.object({
 
 const stepUpRequestSchema = Joi.object({
     action: Joi.string().trim().required(),
-    target: Joi.alternatives().try(Joi.object(), Joi.string()).required()
+    target: Joi.alternatives().try(Joi.object(), Joi.string()).required(),
+    mode: Joi.string().valid("auto", "pin", "otp").optional()
 })
 
-const stepUpVerifySchema = Joi.object({
-    stepUpId: Joi.string().trim().required(),
-    code: Joi.string().pattern(/^\d{6}$/).required()
-})
+const stepUpVerifySchema = Joi.alternatives().try(
+    Joi.object({
+        stepUpId: Joi.string().trim().required(),
+        code: Joi.string().pattern(/^\d{6}$/).required()
+    }),
+    Joi.object({
+        action: Joi.string().trim().required(),
+        target: Joi.alternatives().try(Joi.object(), Joi.string()).required(),
+        pin: Joi.string().pattern(/^\d{4,8}$/).required()
+    })
+)
 
 export const adminLogin = asyncHandler(async (req, res) => {
     const { error, value } = loginSchema.validate(req.body)
@@ -204,10 +212,12 @@ export const requestStepUp = asyncHandler(async (req, res) => {
         admin: req.admin,
         action: value.action,
         target: value.target,
+        mode: value.mode || "auto",
         req
     })
 
-    return res.status(200).json(new ApiResponse(200, result, "Step-up OTP sent"))
+    const message = result?.mode === "pin" ? "Enter admin security PIN" : "Step-up OTP sent"
+    return res.status(200).json(new ApiResponse(200, result, message))
 })
 
 export const verifyStepUp = asyncHandler(async (req, res) => {
@@ -216,14 +226,24 @@ export const verifyStepUp = asyncHandler(async (req, res) => {
         throw new ApiError(400, error.details[0].message)
     }
 
-    const result = await verifyStepUpOtp({
-        admin: req.admin,
-        stepUpId: value.stepUpId,
-        code: value.code,
-        req
-    })
+    const result = value.pin
+        ? await verifyStepUpPin({
+            admin: req.admin,
+            action: value.action,
+            target: value.target,
+            pin: value.pin,
+            req
+        })
+        : await verifyStepUpOtp({
+            admin: req.admin,
+            stepUpId: value.stepUpId,
+            code: value.code,
+            req
+        })
 
-    return res.status(200).json(new ApiResponse(200, result, "Step-up OTP verified"))
+    return res.status(200).json(
+        new ApiResponse(200, result, value.pin ? "Admin PIN verified" : "Step-up OTP verified")
+    )
 })
 
 export const getAdminAuditLogs = asyncHandler(async (req, res) => {
