@@ -16,9 +16,9 @@ envVarGroups:
       - key: LOG_IGNORE_ROUTES
         value: /,/health,/healthz,/favicon.ico,/robots.txt,/api/v1/webhooks/log-flush,/api/v1/public/status
       - key: CORS_ORIGIN
-        value: https://eventhub-eight-delta.vercel.app
+        value: https://eventhub--web.vercel.app,https://eventhub-eight-delta.vercel.app
       - key: FRONTEND_URL
-        value: https://eventhub-eight-delta.vercel.app
+        value: https://eventhub--web.vercel.app
       - key: CLIENT_ORIGIN
         value: https://eventhubadmin.vercel.app
       - key: ADMIN_DASHBOARD_URL

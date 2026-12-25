@@ -59,7 +59,8 @@ const allowedOrigins = [
         "http://localhost:3000"
     ]),
     "https://eduhub-eta-coral.vercel.app",
-    "https://eventhub-eight-delta.vercel.app"
+    "https://eventhub-eight-delta.vercel.app",
+    "https://eventhub--web.vercel.app"
 ].filter(Boolean)
 
 app.use(helmet())
