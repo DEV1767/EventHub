@@ -1,8 +1,8 @@
 export const ENABLE_TEAM_QUOTA_LOCK = process.env.ENABLE_TEAM_QUOTA_LOCK === "true"
 export const DEFAULT_FREE_TEAM_LIMIT = 15
-export const DEFAULT_COMMISSION_PERCENT = 5
+export const DEFAULT_COMMISSION_PERCENT = 4
 export const COMMISSION_TIER_THRESHOLD = 1500
-export const HIGH_FEE_COMMISSION_PERCENT = 2.5
+export const HIGH_FEE_COMMISSION_PERCENT = 2
 
 export function resolveCommissionPercent(registrationFee, billingConfig = null) {
     const fee = Math.max(0, Number(registrationFee) || 0)

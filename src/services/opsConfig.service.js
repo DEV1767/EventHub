@@ -46,8 +46,8 @@ export const DEFAULT_ALERT_CONFIG = {
 
 export const DEFAULT_BILLING_CONFIG = {
     defaultFreeTeamLimit: 15,
-    lowFeeCommissionPercent: 5,
-    highFeeCommissionPercent: 2.5,
+    lowFeeCommissionPercent: 4,
+    highFeeCommissionPercent: 2,
     commissionThreshold: 1500
 }
 
