@@ -48,7 +48,8 @@ export const DEFAULT_BILLING_CONFIG = {
     defaultFreeTeamLimit: 15,
     lowFeeCommissionPercent: 4,
     highFeeCommissionPercent: 2,
-    commissionThreshold: 1500
+    commissionThreshold: 1500,
+    hallPassResendLimit: 3
 }
 
 let cachedSnapshot = null
@@ -235,6 +236,13 @@ const refreshOpsSnapshotFromRedis = async () => {
                 rawBilling.commissionThreshold,
                 DEFAULT_BILLING_CONFIG.commissionThreshold,
                 1
+            ),
+            hallPassResendLimit: Math.floor(
+                parseNum(
+                    rawBilling.hallPassResendLimit,
+                    DEFAULT_BILLING_CONFIG.hallPassResendLimit,
+                    1
+                )
             )
         }
 

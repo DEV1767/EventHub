@@ -151,6 +151,13 @@ const TeamSchema=new mongoose.Schema({
         type: String,
         default: ""
     },
+    hallPassResendCount: {
+        type: Number,
+        default: 0
+    },
+    hallPassLastResentAt: {
+        type: Date
+    },
     checkedIn: {
         type: Boolean,
         default: false
@@ -250,6 +257,10 @@ const TeamSchema=new mongoose.Schema({
         emailSentBy: {
             type: mongoose.Schema.Types.ObjectId,
             ref: "User"
+        },
+        emailSentCount: {
+            type: Number,
+            default: 0
         }
     },
     finalPayment: {

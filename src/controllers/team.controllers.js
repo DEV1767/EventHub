@@ -842,8 +842,14 @@ export const getEventTeams = asyncHandler(async (req, res) => {
                 } else {
                     res.setHeader("X-Total-Count", String(cachedObj.teams.length))
                 }
+                const liveSnap = await getOpsSnapshot().catch(() => null)
+                const liveResendLimit = Math.max(1, Number(liveSnap?.billing?.hallPassResendLimit || 3))
+                const teamsWithLimit = cachedObj.teams.map((t) => ({
+                    ...t,
+                    hallPassResendLimit: liveResendLimit
+                }))
                 return res.status(200).json(
-                    new ApiResponse(200, cachedObj.teams, "Event teams fetched successfully")
+                    new ApiResponse(200, teamsWithLimit, "Event teams fetched successfully")
                 )
             }
         } catch {
@@ -869,7 +875,8 @@ export const getEventTeams = asyncHandler(async (req, res) => {
 
     const skipAlreadyDone = true
     const teamsQuery = Team.find(filter)
-        .populate("leaderId", "name email phonenumber collegename department")
+        .populate("leaderId", "name email phonenumber collegename department idCard")
+        .populate("members.userId", "name email idCard")
         .populate("verifiedBy", "name email")
         .populate("checkedInBy", "name email")
         .sort({ createdAt: -1 })
@@ -890,10 +897,68 @@ export const getEventTeams = asyncHandler(async (req, res) => {
         res.setHeader("X-Total-Count", String(teams.length))
     }
 
+    const opsSnapForTeams = await getOpsSnapshot().catch(() => null)
+    const liveHallPassResendLimit = Math.max(1, Number(opsSnapForTeams?.billing?.hallPassResendLimit || 3))
+
+    // Single batched lookup to attach ID card URLs for teammates registered by email
+    const emailsNeedingIdCard = new Set()
+    for (const doc of teams) {
+        if (ENABLE_TEAM_QUOTA_LOCK && doc.detailsUnlocked === false) continue
+        if (Array.isArray(doc.members)) {
+            for (const m of doc.members) {
+                if (!m?.userId?.idCard?.url && m?.email) {
+                    emailsNeedingIdCard.add(String(m.email).trim().toLowerCase())
+                }
+            }
+        }
+    }
+    const emailIdCardMap = new Map()
+    if (emailsNeedingIdCard.size > 0) {
+        const matchedUsers = await User.find({
+            email: { $in: Array.from(emailsNeedingIdCard) },
+            "idCard.url": { $exists: true, $ne: "" }
+        })
+            .select("email idCard")
+            .lean()
+        for (const u of matchedUsers) {
+            if (u?.email && u?.idCard?.url) {
+                emailIdCardMap.set(String(u.email).trim().toLowerCase(), u.idCard.url)
+            }
+        }
+    }
+
     const sanitizedTeams = teams.map((doc) => {
         const plain = typeof doc.toObject === "function" ? doc.toObject() : { ...doc }
         if (!ENABLE_TEAM_QUOTA_LOCK || plain.detailsUnlocked !== false) {
-            return { ...plain, detailsLocked: false }
+            const resolvedLeaderIdCardUrl =
+                plain.leaderIdCard?.url || plain.leaderId?.idCard?.url || ""
+            const leaderEmailLower = String(plain.leaderId?.email || "").trim().toLowerCase()
+            const enrichedMembers = Array.isArray(plain.members)
+                ? plain.members.map((m, idx) => {
+                    const mEmailLower = String(m?.email || "").trim().toLowerCase()
+                    const isLead =
+                        idx === 0 ||
+                        String(m?.role || "").toLowerCase().includes("lead") ||
+                        (leaderEmailLower && mEmailLower === leaderEmailLower)
+                    const memberCardUrl =
+                        m?.userId?.idCard?.url ||
+                        emailIdCardMap.get(mEmailLower) ||
+                        (isLead ? resolvedLeaderIdCardUrl : "")
+                    return {
+                        ...m,
+                        idCardUrl: memberCardUrl || ""
+                    }
+                })
+                : []
+            return {
+                ...plain,
+                leaderIdCard: resolvedLeaderIdCardUrl
+                    ? { ...(plain.leaderIdCard || {}), url: resolvedLeaderIdCardUrl }
+                    : plain.leaderIdCard || { url: "", public_id: "" },
+                members: enrichedMembers,
+                detailsLocked: false,
+                hallPassResendLimit: liveHallPassResendLimit
+            }
         }
         return {
             _id: plain._id,
@@ -1180,6 +1245,9 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
 
     const existingEmailSentAt = team.submissionReview?.emailSentAt
     const existingEmailSentBy = team.submissionReview?.emailSentBy
+    const existingEmailSentCount = Number(
+        team.submissionReview?.emailSentCount ?? (existingEmailSentAt ? 1 : 0)
+    )
 
     team.submissionStatus = status
     team.submissionReview = {
@@ -1187,7 +1255,8 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
         reviewedBy: req.user._id,
         reviewedAt: new Date(),
         ...(existingEmailSentAt && { emailSentAt: existingEmailSentAt }),
-        ...(existingEmailSentBy && { emailSentBy: existingEmailSentBy })
+        ...(existingEmailSentBy && { emailSentBy: existingEmailSentBy }),
+        emailSentCount: existingEmailSentCount
     }
 
     const finalFee = event.submissionSettings?.finalParticipationFee || 0
@@ -1213,7 +1282,7 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
             }
         }
 
-        if (sendEmail && team.leaderId?.email) {
+        if (sendEmail && team.leaderId?.email && existingEmailSentCount < 3) {
             const isConfirmedPass = team.registrationStatus === "confirmed"
             const passEnabled = isTeamEligibleForHallPass(team, event)
             const regNo = team.registrationNumber || team._id.toString()
@@ -1255,6 +1324,7 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
             if (emailRes?.success) {
                 team.submissionReview.emailSentAt = new Date()
                 team.submissionReview.emailSentBy = req.user._id
+                team.submissionReview.emailSentCount = existingEmailSentCount + 1
             }
         }
     } else if (status === "rejected") {
@@ -1281,6 +1351,7 @@ export const reviewTeamSubmission = asyncHandler(async (req, res) => {
 })
 
 export const sendShortlistEmails = asyncHandler(async (req, res) => {
+    const MAX_SHORTLIST_EMAILS_PER_TEAM = 3
     const { eventId } = req.params
     const { teamIds, sendAllShortlisted = false, customMessage = "", resendAlreadySent = false } = req.body
 
@@ -1321,11 +1392,25 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
 
     let sentCount = 0
     let skippedCount = 0
+    let limitReachedCount = 0
     let failedCount = 0
     const failedTeams = []
     const updatedTeamIds = []
+    const updatedCounts = {}
 
     for (const team of teams) {
+        const currentSentCount = Number(
+            team.submissionReview?.emailSentCount ?? (team.submissionReview?.emailSentAt ? 1 : 0)
+        )
+        if (currentSentCount >= MAX_SHORTLIST_EMAILS_PER_TEAM) {
+            limitReachedCount++
+            failedTeams.push({
+                teamId: team._id,
+                teamName: team.teamName,
+                reason: `Max email limit reached (${MAX_SHORTLIST_EMAILS_PER_TEAM}/${MAX_SHORTLIST_EMAILS_PER_TEAM})`
+            })
+            continue
+        }
         if (!resendAlreadySent && team.submissionReview?.emailSentAt) {
             skippedCount++
             continue
@@ -1382,14 +1467,17 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
         })
 
         if (emailResult?.success) {
+            const nextCount = currentSentCount + 1
             team.submissionReview = {
                 ...(team.submissionReview?.toObject ? team.submissionReview.toObject() : team.submissionReview || {}),
                 emailSentAt: new Date(),
-                emailSentBy: req.user._id
+                emailSentBy: req.user._id,
+                emailSentCount: nextCount
             }
             await team.save()
             sentCount++
             updatedTeamIds.push(team._id)
+            updatedCounts[String(team._id)] = nextCount
         } else {
             failedCount++
             failedTeams.push({
@@ -1407,15 +1495,20 @@ export const sendShortlistEmails = asyncHandler(async (req, res) => {
                 totalMatched: teams.length,
                 sentCount,
                 skippedCount,
+                limitReachedCount,
+                maxEmailsPerTeam: MAX_SHORTLIST_EMAILS_PER_TEAM,
                 failedCount,
                 failedTeams,
-                updatedTeamIds
+                updatedTeamIds,
+                updatedCounts
             },
             sentCount > 0
-                ? `Sent shortlist confirmation email to ${sentCount} team leader${sentCount === 1 ? "" : "s"}`
-                : skippedCount > 0
-                    ? "Selected teams were already notified"
-                    : "Failed to send confirmation emails"
+                ? `Sent shortlist confirmation email to ${sentCount} team leader${sentCount === 1 ? "" : "s"}${limitReachedCount > 0 ? ` (${limitReachedCount} skipped — 3/3 limit reached)` : ""}`
+                : limitReachedCount > 0
+                    ? `Selected team(s) already reached the max limit of ${MAX_SHORTLIST_EMAILS_PER_TEAM} confirmation emails`
+                    : skippedCount > 0
+                        ? "Selected teams were already notified"
+                        : "Failed to send confirmation emails"
         )
     )
 })
@@ -2522,10 +2615,19 @@ export const resendTeamHallPass = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Team leader email address is missing")
     }
 
+    const opsSnap = await getOpsSnapshot().catch(() => null)
+    const maxResends = Math.max(1, Number(opsSnap?.billing?.hallPassResendLimit || 3))
+    const currentResendCount = Number(team.hallPassResendCount || 0)
+    if (currentResendCount >= maxResends) {
+        throw new ApiError(
+            429,
+            `Hall pass resend limit reached (${currentResendCount}/${maxResends}) for this team. Ask an admin to increase the limit if needed.`
+        )
+    }
+
     const regNo = team.registrationNumber || team._id.toString()
     if (!team.qrCode) {
         team.qrCode = await generateRegistrationQR(team._id, regNo, event._id)
-        await team.save()
     }
 
     const sendRes = await sendTeamHallPassDirect({
@@ -2540,6 +2642,11 @@ export const resendTeamHallPass = asyncHandler(async (req, res) => {
         throw new ApiError(502, sendRes?.error || "Failed to resend hall pass email")
     }
 
+    const nextResendCount = currentResendCount + 1
+    team.hallPassResendCount = nextResendCount
+    team.hallPassLastResentAt = new Date()
+    await team.save()
+
     return res.status(200).json(
         new ApiResponse(
             200,
@@ -2548,9 +2655,11 @@ export const resendTeamHallPass = asyncHandler(async (req, res) => {
                 teamName: team.teamName,
                 registrationNumber: regNo,
                 sentTo: leaderEmail,
-                provider: sendRes.provider || "email"
+                provider: sendRes.provider || "email",
+                resendCount: nextResendCount,
+                resendLimit: maxResends
             },
-            `Hall Pass emailed to ${leaderEmail}`
+            `Hall Pass emailed to ${leaderEmail} (${nextResendCount}/${maxResends})`
         )
     )
 })

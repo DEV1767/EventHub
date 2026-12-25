@@ -71,6 +71,14 @@ const getEmailWebhookUrl = () => (process.env.EMAIL_WEBHOOK_URL || "").trim()
 
 const brevoCooldownUntil = new Map()
 const BREVO_QUOTA_COOLDOWN_MS = 30 * 60 * 1000
+let brevoRoundRobinCursor = 0
+
+const rotateBrevoAccounts = (accounts) => {
+    if (accounts.length <= 1) return accounts
+    const start = brevoRoundRobinCursor % accounts.length
+    brevoRoundRobinCursor = (brevoRoundRobinCursor + 1) % accounts.length
+    return [...accounts.slice(start), ...accounts.slice(0, start)]
+}
 
 const getBrevoAccounts = () => {
     const defaultSender = (process.env.BREVO_SENDER_EMAIL || process.env.APP_EMAIL || "").trim()
@@ -230,7 +238,9 @@ export const sendDirectEmail = async ({ to, subject, html, attachments = [], tel
     }
 
     const brevoAccounts = getBrevoAccounts()
-    const readyBrevo = brevoAccounts.filter((acc) => (brevoCooldownUntil.get(acc.label) || 0) <= now)
+    const readyBrevo = rotateBrevoAccounts(
+        brevoAccounts.filter((acc) => (brevoCooldownUntil.get(acc.label) || 0) <= now)
+    )
     const cooledBrevo = brevoAccounts.filter((acc) => (brevoCooldownUntil.get(acc.label) || 0) > now)
 
     for (const account of [...readyBrevo, ...cooledBrevo]) {

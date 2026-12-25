@@ -530,6 +530,7 @@ const billingUpdateSchema = Joi.object({
     lowFeeCommissionPercent: Joi.number().min(0).max(50).required(),
     highFeeCommissionPercent: Joi.number().min(0).max(50).required(),
     commissionThreshold: Joi.number().min(1).max(1000000).required(),
+    hallPassResendLimit: Joi.number().integer().min(1).max(100).optional(),
     reason: Joi.string().trim().allow("").optional()
 })
 
